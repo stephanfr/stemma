@@ -1,0 +1,157 @@
+// Uses every construct of Core. adapters/cpp/test/write_sample.cpp writes the
+// same package in binary form, and build.sh checks that the two are equal.
+core 0
+adapter "sample" "0.1"
+language "c++"
+target "aarch64-none-elf" little pointer 64
+revision "53dee45"
+config "0101010101010101010101010101010101010101010101010101010101010101" {
+  "std" = "c++20"
+  "note" = "a \"quote\", a \\ and\na line"
+}
+
+check cpp.signed-overflow "Signed arithmetic does not overflow"
+check cpp.unreachable "Control does not get here"
+
+record Pair "demo::Pair" size 16 align 8 {
+  first: bv32 offset 0
+  second: ptr offset 8
+}
+record "demo::Box<int>" "demo::Box<int>" {
+  pair: rec Pair
+  items: seq<int>
+}
+object Node "Node" {
+  next: ref
+  offset: int
+}
+
+symbol "c:@F@all" function "all"
+  signature "int all(int, int)"
+  at "src/all.cpp" 3:1-9:2
+  hash "0202020202020202020202020202020202020202020202020202020202020202"
+symbol "c:@F@other" function "other"
+  signature "int other(int)"
+  at "src/all.cpp" 1:1-1:20
+  hash "0303030303030303030303030303030303030303030303030303030303030303"
+symbol "c:@S@Pair" type "Pair"
+  signature "struct Pair"
+  at "src/all.cpp" 2:1-2:9
+  hash "0404040404040404040404040404040404040404040404040404040404040404"
+symbol "c:@S@Pair@FI@first" field "first"
+  signature "int first"
+  at "src/all.cpp" 2:3-2:9
+  hash "0505050505050505050505050505050505050505050505050505050505050505"
+symbol "c:@table" global "table"
+  signature "const char table[4]"
+  at "src/all.cpp" 1:30-1:40
+  hash "0606060606060606060606060606060606060606060606060606060606060606"
+
+global table "const char[4]" size 4 align 1 constant "00ff107f"
+global counter "int" size 4 align 4
+
+source 1 "src/all.cpp" 4:3-4:20
+source 2 "src/all.cpp" 5:3-5:9 synthesized
+
+gap 1 cpp.inline-asm "Inline assembly" at "src/all.cpp" 6:3-6:9 symbol "c:@F@all" program "statements"
+gap 2 cpp.exceptions "The function throws" at "src/all.cpp" 7:3-7:9 symbol "c:@F@other"
+
+declare "_Z5otheri" symbol "c:@F@other" (bv32) returns bv32 raises cpp.exception(int), rust.panic
+declare "_Z4nonev" symbol "c:@F@other" () returns {}
+
+program "statements" symbol "c:@F@all" {
+  view    safety
+  build   "0707070707070707070707070707070707070707070707070707070707070707"
+  params  a: bv32 as "a", p: ptr, n: bv64
+  returns bv32
+  raises  cpp.exception(int), rust.panic
+
+  locals  x: bv32 as "x", "x.addr": ptr, r: ref, i: int, m: mem16
+
+  block entry:
+    assert !sadd_overflows(a, 1:bv32)  check cpp.signed-overflow  @1
+    x := bvadd(a, 1:bv32)  @1
+    havoc i  @1
+    assume aligned(p, 4:bv64)  reason abi  @2
+    assume ule(x, 1:bv32)  reason type-range  @2
+    assume live(p)  reason allocation  @2
+    "x.addr" := alloc 16:bv64, 8, stack  @2
+    "x.addr" := alloc n, 1, heap  @2
+    "x.addr" := alloc n, 1, global  @2
+    store bv32, "x.addr", x  @1
+    m := load mem16, "x.addr"  @1
+    copy "x.addr", p, n  @1
+    fill "x.addr", 0:bv8, 16:bv64  @1
+    free "x.addr"  @1
+    r := new Node  @1
+    set r.offset in Node := i + 1  @1
+    i := get r.offset in Node  @1
+    call "_Z4nonev"()  @1
+    x := call "_Z5otheri"(x) raises to handler  @1
+    x := call "_Z5otheri"(x)  @1
+    call indirect p(a, n)  @1
+    x := call indirect (ptr_add(p, 8:bv64))() raises to handler  @1
+    gap 1  @1
+    goto head  @1
+
+  block head loop "c:@F@all/0":
+    if ult(x, 10:bv32) then body else done  @1
+
+  block body:
+    x := bvadd(x, 1:bv32)  @1
+    goto head  @1
+
+  block done:
+    switch x { 0: zero, 7: never, else: finish }  @1
+
+  block zero:
+    raise "rust.panic", {}  @1
+
+  block never:
+    unreachable check cpp.unreachable  @1
+
+  block finish:
+    return x  @2
+
+  block handler:
+    if raised_kind() == "cpp.exception" then rethrow else zero  @1
+
+  block rethrow:
+    raise "cpp.exception", raised_value("cpp.exception")  @1
+}
+
+program "expressions" symbol "c:@F@all" {
+  params  a: bv32, b: bv32, i: int, s: seq<int>, t: bool, p: ptr, m: mem8, q: rec Pair, x: rec "demo::Box<int>"
+  returns {}
+  raises  none
+
+  locals  v: bv32, w: bv64, y: bool, j: int, z: seq<int>, e: ptr, n: mem8, k: rec Pair, l: rec "demo::Box<int>", o: ref
+
+  block entry:
+    v := bvsub(bvmul(a, b), bvneg(a))  @1
+    v := udiv(urem(a, b), sdiv(srem(a, b), 4294967295:bv32))  @1
+    v := bvand(bvor(a, b), bvxor(a, bvnot(b)))  @1
+    v := shl(lshr(a, b), ashr(a, b))  @1
+    y := ult(a, b) && ule(a, b) || slt(a, b) && sle(a, b)  @1
+    w := concat(trunc<8>(zext<64>(a)), extract<55, 0>(sext<64>(a)))  @1
+    y := uadd_overflows(a, b) ==> usub_overflows(a, b)  @1
+    y := ssub_overflows(a, b) == umul_overflows(a, b)  @1
+    y := smul_overflows(a, b) != sdiv_overflows(a, b)  @1
+    v := bv<32>(uint(a) + sint(b) * -5)  @1
+    j := ite(!t, div(i, 2) - mod(i, 3), 0)  @1
+    y := (i < 1 || i <= 2) == (i > 3 || i >= 4)  @1
+    y := true && !(false ==> t)  @1
+    z := update(slice(s, 0, len(s)) ++ seq<int>[1, -2, i], 0, at(s, 0))  @1
+    n := mem_concat(mem_slice<0, 4>(m), bv_to_mem(a))  @1
+    n := ptr_to_mem(mem_to_ptr(m))  @1
+    w := mem_to_bv(m)  @1
+    y := mem_initialized(m) && live(p) && in_bounds(p, 4:bv64)  @1
+    y := aligned(p, 4:bv64) && initialized(p, 4:bv64)  @1
+    e := ptr_add(global(table), offset(p))  @1
+    y := region(p) == region(null:ptr) && addr(p) == 0:bv64  @1
+    o := null:ref  @1
+    k := rec Pair { first: a, second: p }  @1
+    k := q with { first: x.pair.first }  @1
+    l := x with { pair: k with { second: null:ptr } }  @1
+    return {}  @1
+}

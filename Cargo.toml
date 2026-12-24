@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+stemma-core = { path = "crates/core" }
+clap = { version = "=4.6.10", features = ["derive"] }
+num-bigint = "=0.5.1"
+proptest = "=1.12.0"
+prost = "=0.14.6"
+prost-build = "=0.14.6"
+protox = "=0.10.0"
+sha2 = "=0.11.3"
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid"] }
+thiserror = "=2.0.24"
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "macros"] }
+uuid = "=1.30.0"
+z3 = "=0.25.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

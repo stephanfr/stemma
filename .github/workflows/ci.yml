@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Everything outside adapters/, on a machine without Clang or LLVM.
+  core:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install git
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: tools/install-tools.sh base rust solvers postgres
+      - name: Make sure there is no Clang or LLVM
+        run: |
+          if dpkg -l | grep -E '^ii +(clang|llvm|libllvm|libclang)' || command -v clang; then
+            echo "Clang or LLVM is installed" >&2
+            exit 1
+          fi
+      - name: Build and test
+        # PostgreSQL refuses to run as root.
+        run: |
+          useradd --create-home builder
+          chown -R builder .
+          su builder -c 'export PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup; ./build.sh core'
+
+  # A clean checkout, in the dev container, with one command.
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the dev container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .devcontainer/Dockerfile
+          target: dev
+          load: true
+          tags: stemma-dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build and test
+        run: |
+          chmod -R a+rwX .
+          docker run --rm --user vscode -v "$PWD:/workspaces/stemma" -w /workspaces/stemma stemma-dev ./build.sh

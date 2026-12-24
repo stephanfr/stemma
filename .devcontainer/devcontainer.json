@@ -1,0 +1,15 @@
+{
+  "name": "Stemma",
+  "build": { "dockerfile": "Dockerfile", "context": "..", "target": "dev" },
+  "remoteUser": "vscode",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.cmake-tools",
+        "anthropic.claude-code",
+        "rust-lang.rust-analyzer"
+      ]
+    }
+  }
+}

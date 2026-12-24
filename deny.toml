@@ -1,0 +1,13 @@
+# Which licenses a Rust dependency may have. All of these are compatible with
+# distributing Stemma under the MIT license. See docs/LICENSES.md.
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Zlib"]
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

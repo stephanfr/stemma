@@ -1,0 +1,8 @@
+# LLVM's packages install an older Z3 as well, and pkg-config finds that one.
+# These settings turn that lookup off and select the pinned Z3 from tools/versions.env. A test in
+# crates/solver fails if the loaded library is any other version.
+[env]
+Z3_NO_PKG_CONFIG = "1"
+Z3_LIBRARY_PATH_OVERRIDE = "/usr/local/lib"
+Z3_SYS_Z3_HEADER = "/usr/local/include/z3.h"
+Z3_SYS_Z3_VERSION = "5.5.0"

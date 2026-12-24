@@ -1,0 +1,412 @@
+// Core packages, format version 0. See docs/CORE.md.
+//
+// Reading rules that Protocol Buffers cannot express are enforced by
+// crates/core. Indexes written as @n or `gap n` count from 1, so 0 always
+// means "missing" and is rejected.
+syntax = "proto3";
+
+package stemma.core.v0;
+
+message Package {
+  Header header = 1;
+  repeated Check checks = 2;
+  repeated TypeDef types = 3;
+  repeated Symbol symbols = 4;
+  repeated Global globals = 5;
+  repeated Declaration declarations = 6;
+  repeated Program programs = 7;
+  repeated SourceEntry source_map = 8;
+  repeated Gap gaps = 9;
+}
+
+message Header {
+  uint32 format_version = 1;
+  string adapter_name = 2;
+  string adapter_version = 3;
+  string language = 4;
+  string target = 5;
+  ByteOrder byte_order = 6;
+  uint32 pointer_width = 7;
+  repeated Setting build_config = 8;
+  bytes build_config_hash = 9;
+  string revision = 10;
+}
+
+enum ByteOrder {
+  BYTE_ORDER_UNSPECIFIED = 0;
+  BYTE_ORDER_LITTLE = 1;
+  BYTE_ORDER_BIG = 2;
+}
+
+message Setting {
+  string key = 1;
+  string value = 2;
+}
+
+message Check {
+  string id = 1;
+  string description = 2;
+}
+
+// A record (a value) or an object (has identity).
+message TypeDef {
+  string name = 1;
+  string source_name = 2;
+  bool is_object = 3;
+  Layout layout = 4;  // only for records in byte memory
+  repeated Field fields = 5;
+}
+
+message Layout {
+  uint64 size = 1;
+  uint64 align = 2;
+}
+
+message Field {
+  string name = 1;
+  Type type = 2;
+  optional uint64 offset = 3;  // present exactly when the record has a layout
+}
+
+message Type {
+  oneof kind {
+    Unit unit = 1;
+    Unit bool = 2;
+    uint32 bv = 3;
+    Unit int = 4;
+    Type seq = 5;
+    string rec = 6;
+    Unit ptr = 7;
+    uint32 mem = 8;
+    Unit ref = 9;
+  }
+}
+
+message Unit {}
+
+message Symbol {
+  string id = 1;
+  SymbolKind kind = 2;
+  string name = 3;
+  string signature = 4;
+  Location location = 5;
+  bytes source_hash = 6;
+}
+
+enum SymbolKind {
+  SYMBOL_KIND_UNSPECIFIED = 0;
+  SYMBOL_KIND_FUNCTION = 1;
+  SYMBOL_KIND_TYPE = 2;
+  SYMBOL_KIND_FIELD = 3;
+  SYMBOL_KIND_GLOBAL = 4;
+}
+
+message Location {
+  string file = 1;
+  uint32 begin_line = 2;
+  uint32 begin_column = 3;
+  uint32 end_line = 4;
+  uint32 end_column = 5;
+}
+
+message Global {
+  string name = 1;
+  string source_type = 2;
+  uint64 size = 3;
+  uint64 align = 4;
+  optional bytes constant = 5;  // present exactly when the global is constant
+}
+
+// A function that is called but has no program in this package.
+message Declaration {
+  string instance = 1;
+  string symbol = 2;
+  repeated Type params = 3;
+  Type returns = 4;
+  repeated Raise raises = 5;
+}
+
+message Raise {
+  string kind = 1;
+  Type payload = 2;
+}
+
+message Program {
+  string instance = 1;
+  string symbol = 2;
+  View view = 3;
+  bytes build_hash = 4;  // empty if the adapter has no use for it
+  repeated Variable params = 5;
+  Type returns = 6;
+  repeated Raise raises = 7;
+  repeated Variable locals = 8;
+  repeated Block blocks = 9;
+}
+
+enum View {
+  VIEW_UNSPECIFIED = 0;
+  VIEW_SAFETY = 1;
+  VIEW_CONTRACT = 2;
+  VIEW_BOTH = 3;
+}
+
+message Variable {
+  string name = 1;
+  Type type = 2;
+  string source_name = 3;  // empty if the source has no name for it
+}
+
+message Block {
+  string name = 1;
+  string loop = 2;  // stable loop ID; empty if this is not a loop head
+  repeated Statement statements = 3;
+  Ending ending = 4;
+}
+
+message Statement {
+  uint32 source = 1;
+  oneof kind {
+    Assign assign = 2;
+    string havoc = 3;
+    Assert assert = 4;
+    Assume assume = 5;
+    Call call = 6;
+    Load load = 7;
+    Store store = 8;
+    Alloc alloc = 9;
+    Copy copy = 10;
+    Fill fill = 11;
+    Expr free = 12;
+    Get get = 13;
+    Set set = 14;
+    New new = 15;
+    uint32 gap = 16;
+  }
+}
+
+message Assign {
+  string target = 1;
+  Expr value = 2;
+}
+message Assert {
+  Expr condition = 1;
+  string check = 2;
+}
+message Assume {
+  Expr condition = 1;
+  AssumeReason reason = 2;
+}
+enum AssumeReason {
+  ASSUME_REASON_UNSPECIFIED = 0;
+  ASSUME_REASON_TYPE_RANGE = 1;
+  ASSUME_REASON_ABI = 2;
+  ASSUME_REASON_ALLOCATION = 3;
+}
+message Call {
+  string target = 1;  // empty if the result is not used
+  oneof callee {
+    string direct = 2;
+    Expr indirect = 3;
+  }
+  repeated Expr args = 4;
+  string raises_to = 5;  // empty if exceptional exits leave the caller too
+}
+message Load {
+  string target = 1;
+  Type type = 2;
+  Expr pointer = 3;
+}
+message Store {
+  Type type = 1;
+  Expr pointer = 2;
+  Expr value = 3;
+}
+message Alloc {
+  string target = 1;
+  Expr size = 2;
+  uint64 align = 3;
+  RegionKind kind = 4;
+}
+enum RegionKind {
+  REGION_KIND_UNSPECIFIED = 0;
+  REGION_KIND_STACK = 1;
+  REGION_KIND_HEAP = 2;
+  REGION_KIND_GLOBAL = 3;
+}
+message Copy {
+  Expr destination = 1;
+  Expr source = 2;
+  Expr count = 3;
+}
+message Fill {
+  Expr destination = 1;
+  Expr byte = 2;
+  Expr count = 3;
+}
+message Get {
+  string target = 1;
+  Expr reference = 2;
+  string object = 3;
+  string field = 4;
+}
+message Set {
+  Expr reference = 1;
+  string object = 2;
+  string field = 3;
+  Expr value = 4;
+}
+message New {
+  string target = 1;
+  string object = 2;
+}
+
+message Ending {
+  uint32 source = 1;
+  oneof kind {
+    string goto = 2;
+    If if = 3;
+    Switch switch = 4;
+    Expr return = 5;
+    RaiseExit raise = 6;
+    string unreachable = 7;  // the check
+  }
+}
+message If {
+  Expr condition = 1;
+  string then = 2;
+  string else = 3;
+}
+message Switch {
+  Expr value = 1;
+  repeated Case cases = 2;
+  string else = 3;
+}
+message Case {
+  string value = 1;  // unsigned decimal
+  string block = 2;
+}
+message RaiseExit {
+  string kind = 1;
+  Expr payload = 2;
+}
+
+// One flat message, so that each level of nesting costs one level of
+// Protocol Buffers' recursion limit. Which fields are used depends on op.
+message Expr {
+  Op op = 1;
+  repeated Expr args = 2;
+  repeated uint32 index = 3;    // widths, bit positions, byte positions
+  string name = 4;              // variable, global, record, field or kind
+  string value = 5;             // decimal, for constants
+  Type type = 6;                // element type of a sequence literal
+  repeated string fields = 7;   // field names of a record literal
+}
+
+enum Op {
+  OP_UNSPECIFIED = 0;
+
+  OP_VAR = 1;            // name
+  OP_TRUE = 2;
+  OP_FALSE = 3;
+  OP_BV = 4;             // value, index = [width]
+  OP_INT = 5;            // value
+  OP_UNIT = 6;
+  OP_NULL_PTR = 7;
+  OP_NULL_REF = 8;
+  OP_GLOBAL = 9;         // name
+  OP_SEQ = 10;           // type, args
+  OP_RECORD = 11;        // name, fields, args
+  OP_FIELD = 12;         // args = [record], name = field
+  OP_WITH = 13;          // args = [record, value], name = field
+  OP_RAISED_IS = 14;     // name = kind
+  OP_RAISED_VALUE = 15;  // name = kind
+
+  OP_BVADD = 20;
+  OP_BVSUB = 21;
+  OP_BVMUL = 22;
+  OP_BVNEG = 23;
+  OP_UDIV = 24;
+  OP_UREM = 25;
+  OP_SDIV = 26;
+  OP_SREM = 27;
+  OP_BVAND = 28;
+  OP_BVOR = 29;
+  OP_BVXOR = 30;
+  OP_BVNOT = 31;
+  OP_SHL = 32;
+  OP_LSHR = 33;
+  OP_ASHR = 34;
+  OP_ULT = 35;
+  OP_ULE = 36;
+  OP_SLT = 37;
+  OP_SLE = 38;
+  OP_ZEXT = 39;     // index = [new width]
+  OP_SEXT = 40;     // index = [new width]
+  OP_TRUNC = 41;    // index = [new width]
+  OP_CONCAT = 42;   // first argument is the high part
+  OP_EXTRACT = 43;  // index = [high bit, low bit], both included
+  OP_UADD_OVERFLOWS = 44;
+  OP_SADD_OVERFLOWS = 45;
+  OP_USUB_OVERFLOWS = 46;
+  OP_SSUB_OVERFLOWS = 47;
+  OP_UMUL_OVERFLOWS = 48;
+  OP_SMUL_OVERFLOWS = 49;
+  OP_SDIV_OVERFLOWS = 50;
+  OP_UINT = 51;
+  OP_SINT = 52;
+  OP_INT_TO_BV = 53;  // index = [width]
+
+  OP_EQ = 60;
+  OP_NE = 61;
+  OP_NOT = 62;
+  OP_AND = 63;
+  OP_OR = 64;
+  OP_IMPLIES = 65;
+  OP_ITE = 66;
+
+  OP_ADD = 70;
+  OP_SUB = 71;
+  OP_MUL = 72;
+  OP_DIV = 73;
+  OP_MOD = 74;
+  OP_LT = 75;
+  OP_LE = 76;
+  OP_GT = 77;
+  OP_GE = 78;
+
+  OP_LEN = 80;
+  OP_AT = 81;
+  OP_SLICE = 82;  // sequence, start, end (not included)
+  OP_APPEND = 83;
+  OP_UPDATE = 84;
+
+  OP_MEM_SLICE = 90;  // index = [first byte, count]
+  OP_MEM_CONCAT = 91;  // first argument is at the lower address
+  OP_MEM_INITIALIZED = 92;
+  OP_MEM_TO_BV = 93;
+  OP_BV_TO_MEM = 94;
+  OP_MEM_TO_PTR = 95;
+  OP_PTR_TO_MEM = 96;
+
+  OP_PTR_ADD = 100;
+  OP_REGION = 101;
+  OP_OFFSET = 102;
+  OP_ADDR = 103;
+  OP_LIVE = 104;
+  OP_IN_BOUNDS = 105;
+  OP_ALIGNED = 106;
+  OP_INITIALIZED = 107;
+}
+
+message SourceEntry {
+  Location location = 1;
+  bool synthesized = 2;  // made up by the compiler; location is the nearest source
+}
+
+message Gap {
+  string reason = 1;       // stable code, such as cpp.inline-asm
+  string explanation = 2;
+  Location location = 3;
+  string symbol = 4;       // the function it belongs to
+  string instance = 5;     // empty if the whole function was not translated
+}

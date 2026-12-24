@@ -1,0 +1,12 @@
+[package]
+name = "stemma-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+z3.workspace = true
