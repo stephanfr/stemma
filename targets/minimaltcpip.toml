@@ -1,0 +1,17 @@
+# See minimalstdlib.toml for how the flags differ from the project's Makefile.
+# No minimaltcpip_config.h is given, so the limits are the defaults.
+repository = "minimaltcpip"
+sources = "src/*.cpp"
+include = ["minimaltcpip/include", "minimalclib/include", "minimalstdio/include", "minimalstdlib/include"]
+flags = [
+  "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mstrict-align", "-mno-outline-atomics",
+  "-std=c++20", "-Wall", "-ffreestanding", "-nostdlibinc",
+  "-fno-rtti", "-fno-exceptions", "-fno-unwind-tables", "-fno-threadsafe-statics", "-fno-stack-protector",
+  "-Og", "-fno-inline",
+]
+
+[commits]
+minimaltcpip = "53dee45bf27b716cc8ae9246e02bf82520ae55da"
+minimalstdlib = "61339dc0f5bcc6c3f99b39e6343a49bf19e95c3e"
+minimalclib = "c6a565909101a173214be6f93d2f3bf45f9d30e9"
+minimalstdio = "f518ff60c223926e08b0f1467a673ad205f69ff2"

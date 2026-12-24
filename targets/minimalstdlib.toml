@@ -1,0 +1,17 @@
+# The flags are those of Makefile.toolchain.aarch64.mk, with two differences:
+#  - the target is named, because Clang is one compiler for all targets
+#  - -nostdlibinc replaces -nostdinc and the Arm GCC include directories, so
+#    <stddef.h> and <stdint.h> are Clang's own
+repository = "minimalstdlib"
+sources = "src/*.cpp"
+include = ["minimalclib/include", "minimalstdlib/include"]
+flags = [
+  "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mstrict-align", "-mno-outline-atomics",
+  "-std=c++20", "-Wall", "-ffreestanding", "-nostdlibinc",
+  "-fno-rtti", "-fno-exceptions", "-fno-unwind-tables", "-fno-threadsafe-statics", "-fno-stack-protector",
+  "-Og", "-fno-inline",
+]
+
+[commits]
+minimalstdlib = "61339dc0f5bcc6c3f99b39e6343a49bf19e95c3e"
+minimalclib = "c6a565909101a173214be6f93d2f3bf45f9d30e9"

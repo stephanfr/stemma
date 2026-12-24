@@ -4,6 +4,7 @@
 #   ./build.sh          everything
 #   ./build.sh core     everything outside adapters/; needs no Clang or LLVM
 #   ./build.sh cpp      the C++ adapter, and its exchange of packages with Rust
+#   ./build.sh targets  compile the verified projects to IR; downloads them once
 #
 # Tools come from the dev container, or from tools/install-tools.sh.
 set -euo pipefail
@@ -50,9 +51,18 @@ cpp() {
     package compare build/cpp/sample.corepkg tests/core/sample.core
 }
 
+targets() {
+  step "Verified projects: compile_commands.json and IR"
+  local name
+  for name in minimalstdlib minimaltcpip; do
+    adapters/cpp/target.py fetch "$name" --root build/checkouts
+    echo "$name: $(adapters/cpp/target.py ir "$name" --root build/checkouts)"
+  done
+}
+
 case "${1:-all}" in
-  all) core; cpp ;;
-  core | cpp) "$1" ;;
-  *) sed -n '2,8p' "$0"; exit 1 ;;
+  all) core; cpp; targets ;;
+  core | cpp | targets) "$1" ;;
+  *) sed -n '2,9p' "$0"; exit 1 ;;
 esac
 step "All checks passed"
