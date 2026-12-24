@@ -20,7 +20,7 @@ namespace {
                            std::generic_category().message(errno));
 }
 
-bool write_all(int file, const core::v0::Package &package) {
+bool write_all(int file, const google::protobuf::MessageLite &package) {
   google::protobuf::io::FileOutputStream output(file);
   {
     google::protobuf::io::CodedOutputStream coded(&output);
@@ -33,7 +33,7 @@ bool write_all(int file, const core::v0::Package &package) {
 
 } // namespace
 
-void write_package(const core::v0::Package &package,
+void write_package(const google::protobuf::MessageLite &package,
                    const std::filesystem::path &path) {
   // In the same directory, since a rename cannot cross file systems.
   std::string temporary = path.string() + ".XXXXXX";

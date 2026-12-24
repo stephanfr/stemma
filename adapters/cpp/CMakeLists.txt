@@ -19,10 +19,25 @@ if(NOT Protobuf_VERSION MATCHES "(^|\\.)${PIN_PROTOBUF_VERSION}(\\.|$)")
 endif()
 
 set(schema_dir ${CMAKE_CURRENT_SOURCE_DIR}/../../schema)
-add_library(core_package STATIC ${schema_dir}/core.proto src/package_writer.cpp)
+add_library(core_package STATIC
+  ${schema_dir}/core.proto ${schema_dir}/listing.proto src/package_writer.cpp)
 protobuf_generate(TARGET core_package IMPORT_DIRS ${schema_dir})
 target_include_directories(core_package PUBLIC src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(core_package PUBLIC protobuf::libprotobuf)
+
+find_package(Clang CONFIG REQUIRED)
+if(NOT LLVM_PACKAGE_VERSION MATCHES "^${PIN_LLVM_VERSION}(\\.|$)")
+  message(FATAL_ERROR "LLVM ${PIN_LLVM_VERSION} is pinned, found ${LLVM_PACKAGE_VERSION}")
+endif()
+
+add_executable(stemma-adapter-cpp
+  src/main.cpp src/ingest.cpp src/translation_unit.cpp src/source_text.cpp)
+target_include_directories(stemma-adapter-cpp SYSTEM PRIVATE
+  ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
+target_compile_definitions(stemma-adapter-cpp PRIVATE
+  STEMMA_CLANG_VERSION="${LLVM_PACKAGE_VERSION}")
+target_compile_options(stemma-adapter-cpp PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(stemma-adapter-cpp PRIVATE core_package clang-cpp LLVM)
 
 enable_testing()
 add_executable(write_sample test/write_sample.cpp)

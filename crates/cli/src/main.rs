@@ -1,9 +1,15 @@
-use std::error::Error;
-use std::path::{Path, PathBuf};
+mod anchors;
+mod files;
+mod ingest;
+mod show;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use stemma_core::ast::Package;
+
+/// `true` if the answer is yes: the packages are equal, the function was found.
+type Result<T = bool> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
 #[command(name = "stemma", version, about = "Proves properties of unmodified source code")]
@@ -14,6 +20,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a language adapter and write its package to a file
+    Ingest(ingest::Ingest),
+    /// Replay a project's git history and report how anchors to its code fare
+    Anchors(anchors::Anchors),
+    /// Print a function's source lines beside the code compiled from them
+    Show(show::Show),
     /// Work with Core packages (`.corepkg`) and their text form (`.core`)
     #[command(subcommand)]
     Package(PackageCommand),
@@ -31,7 +43,8 @@ enum PackageCommand {
 
 fn main() -> ExitCode {
     match run(Args::parse().command) {
-        Ok(code) => code,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("stemma: {error}");
             ExitCode::from(2)
@@ -39,16 +52,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
-    let Command::Package(command) = command;
+fn run(command: Command) -> Result {
+    match command {
+        Command::Ingest(command) => command.run(),
+        Command::Show(command) => command.run(),
+        Command::Anchors(command) => command.run(),
+        Command::Package(command) => package(command),
+    }
+}
+
+fn package(command: PackageCommand) -> Result {
     match command {
         PackageCommand::Check { file } => {
-            read(&file)?;
+            files::package(&file)?;
             println!("{}: valid", file.display());
         }
-        PackageCommand::Print { file } => print!("{}", stemma_core::print(&read(&file)?)),
+        PackageCommand::Print { file } => {
+            print!("{}", stemma_core::print(&files::package(&file)?.0))
+        }
         PackageCommand::Compare { left, right } => {
-            let (a, b) = (read(&left)?, read(&right)?);
+            let (a, b) = (files::package(&left)?.0, files::package(&right)?.0);
             if a != b {
                 let (a, b) = (stemma_core::print(&a), stemma_core::print(&b));
                 let differs = |(_, (a, b)): &(usize, (&str, &str))| a != b;
@@ -59,20 +82,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                     }
                     None => println!("one package continues where the other ends"),
                 }
-                return Ok(ExitCode::FAILURE);
+                return Ok(false);
             }
             println!("the packages are equal");
         }
     }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Reads and validates a package. Text files end in `.core`.
-fn read(path: &Path) -> Result<Package, Box<dyn Error>> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let package = match path.extension().is_some_and(|extension| extension == "core") {
-        true => stemma_core::read_text(std::str::from_utf8(&bytes)?),
-        false => stemma_core::read_binary(&bytes),
-    };
-    package.map_err(|e| format!("{}: {e}", path.display()).into())
+    Ok(true)
 }

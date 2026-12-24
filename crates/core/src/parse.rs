@@ -445,14 +445,22 @@ impl Parser {
             ("type", SymbolKind::Type),
             ("field", SymbolKind::Field),
             ("global", SymbolKind::Global),
+            ("loop", SymbolKind::Loop),
         ])?;
         let name = self.text()?;
+        let owner = match self.is_word("in") {
+            true => {
+                self.next();
+                Some(self.text()?)
+            }
+            false => None,
+        };
         self.expect_word("signature")?;
         let signature = self.text()?;
         self.expect_word("at")?;
         let location = self.location()?;
         self.expect_word("hash")?;
-        Ok(Symbol { id, kind, name, signature, location, source_hash: self.hash()? })
+        Ok(Symbol { id, kind, name, signature, location, source_hash: self.hash()?, owner })
     }
 
     fn global(&mut self) -> Result<Global> {

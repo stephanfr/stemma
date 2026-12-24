@@ -1,6 +1,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rerun-if-changed=../../schema/core.proto");
-    let files = protox::compile(["../../schema/core.proto"], ["../../schema"])?;
+    let schemas = ["../../schema/core.proto", "../../schema/listing.proto"];
+    schemas.iter().for_each(|schema| println!("cargo:rerun-if-changed={schema}"));
+    let files = protox::compile(schemas, ["../../schema"])?;
     prost_build::Config::new().compile_fds(files)?;
     Ok(())
 }

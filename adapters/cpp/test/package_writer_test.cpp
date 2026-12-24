@@ -1,3 +1,4 @@
+#include "core.pb.h"
 #include "package_writer.h"
 
 #include <cstdio>

@@ -38,7 +38,7 @@ symbol "c:@S@Pair" type "Pair"
   signature "struct Pair"
   at "src/all.cpp" 2:1-2:9
   hash "0404040404040404040404040404040404040404040404040404040404040404"
-symbol "c:@S@Pair@FI@first" field "first"
+symbol "c:@S@Pair@FI@first" field "first" in "c:@S@Pair"
   signature "int first"
   at "src/all.cpp" 2:3-2:9
   hash "0505050505050505050505050505050505050505050505050505050505050505"
@@ -46,6 +46,10 @@ symbol "c:@table" global "table"
   signature "const char table[4]"
   at "src/all.cpp" 1:30-1:40
   hash "0606060606060606060606060606060606060606060606060606060606060606"
+symbol "c:@F@all/0" loop "while" in "c:@F@all"
+  signature ""
+  at "src/all.cpp" 4:3-6:4
+  hash "0808080808080808080808080808080808080808080808080808080808080808"
 
 global table "const char[4]" size 4 align 1 constant "00ff107f"
 global counter "int" size 4 align 4

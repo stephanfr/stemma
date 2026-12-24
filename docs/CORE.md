@@ -190,7 +190,7 @@ A package is one Protocol Buffers message, defined in `schema/core.proto`.
 | Header | Format version, adapter name and version, language, target, byte order, pointer width, build configuration and its hash, repository revision |
 | Checks | Each check the adapter can emit, with an ID and a one-line description |
 | Types | Records and objects, with source names. Byte-view records include size, alignment and field offsets |
-| Symbols | Stable ID, kind, signature, location and normalized source hash |
+| Symbols | Functions, types, fields, globals and loops: stable ID, kind, signature, location and normalized source hash. A loop names its function as `owner`, and a field its type |
 | Globals | Constants with their bytes. Other globals with type, size and alignment only |
 | Declarations | Signature and symbol of each function that is called but has no program in the package |
 | Programs | The programs, each with its symbol, instance ID, view and `build_hash` |
@@ -211,8 +211,12 @@ A contract is shown as *proved* only when every check in the `safety` view is pr
 All hashes are SHA-256.
 
 - `core_hash` is not stored. The Rust side computes it, so that all adapters share one implementation. It covers a program in canonical form: blocks in reverse postorder, variables and blocks renumbered, and source locations, display names and gap explanations removed. Callees appear by symbol and instance ID.
-- `source_hash` covers the function's tokens, without comments and white space.
+- `source_hash` covers the symbol's tokens, without comments and white space. For a type it covers the head and the fields, not the member functions, which have symbols of their own.
 - `build_hash` covers the starting IR, without debug information. Only the optimizer uses it.
+
+Files in locations are named relative to the repository. `@name/path` is a file of another repository that the project includes, and `@compiler/name` a header of the compiler.
+
+A loop's ID is its function's ID and its place: `<function>/1.0` is the first loop inside the function's second loop. Where Clang gives several definitions one ID, the C++ adapter adds `~2`, `~3` and so on, in the order they are written.
 
 Protocol Buffers does not promise the same bytes for the same message, so hashes are computed from the canonical form and never from the serialized file.
 
@@ -248,12 +252,13 @@ An adapter is a program named `stemma-adapter-<language>`.
 | Command | Input | Output |
 | --- | --- | --- |
 | `describe` | None | Language, versions, checks and supported features |
-| `ingest --config FILE --out FILE` | Repository path, revision and build settings | A package |
+| `ingest --config FILE --out FILE [--listing FILE]` | Repository path, revision and build settings | A package, and a listing if asked |
 | `run --package FILE --program ID` | Argument values on standard input, one set per line | For each line, the return value, exceptional exit or trap |
 | `replay --package FILE --counterexample FILE --out FILE` | A counterexample | A test in the source language, or the reason none could be built |
 
 - `describe` and `run` write JSON to standard output. Messages for people go to standard error.
 - Exit code 0 means the command finished, even if the package has gaps. Exit code 1 means bad input, and 2 means the adapter itself failed.
+- A listing is the compiler's code as text, each instruction with its source line or the reason it has none. It is defined in `schema/listing.proto` and is for people only: nothing that decides whether a contract is proved may read it.
 - Output files are written under a temporary name and renamed when complete, so a crash never leaves half a package.
 - `ingest` gives the same package for the same input, whatever the directory or time.
 - `run` executes code built for the package's own target. On a different machine it uses an emulator.

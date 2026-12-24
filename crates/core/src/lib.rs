@@ -8,6 +8,7 @@ pub mod ast;
 mod binary;
 mod hash;
 pub mod limits;
+pub mod listing;
 mod ops;
 mod parse;
 mod print;
@@ -24,6 +25,10 @@ pub use validate::validate;
 #[allow(clippy::all)]
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/stemma.core.v0.rs"));
+
+    pub mod listing {
+        include!(concat!(env!("OUT_DIR"), "/stemma.listing.v0.rs"));
+    }
 }
 
 /// The only package format this version reads and writes.

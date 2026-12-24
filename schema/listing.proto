@@ -1,0 +1,30 @@
+// The code a compiler produced, as text for people, beside the source lines it
+// came from. Written by `ingest --listing`. Only `stemma show` and reports use
+// it: nothing that decides whether a contract is proved may read it.
+syntax = "proto3";
+
+package stemma.listing.v0;
+
+message Listing {
+  uint32 format_version = 1;
+  bytes package_hash = 2;      // SHA-256 of the package file written with it
+  string code = 3;             // what the lines are, such as "LLVM IR"
+  repeated string files = 4;   // named as in the package's locations
+  repeated Function functions = 5;
+}
+
+message Function {
+  string instance = 1;
+  string symbol = 2;  // in the package; empty if the compiler made it up
+  string name = 3;    // for people
+  repeated Line lines = 4;
+}
+
+message Line {
+  string text = 1;
+  bool instruction = 2;  // false for labels, which need no source line
+  uint32 file = 3;       // index into files, from 1; 0 if there is no source line
+  uint32 line = 4;
+  uint32 column = 5;     // 0 if unknown
+  string note = 6;       // why there is no source line, or how it was found
+}

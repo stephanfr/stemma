@@ -91,14 +91,17 @@ pub struct Symbol {
     pub signature: String,
     pub location: Location,
     pub source_hash: Hash,
+    /// The function of a loop, or the type of a field. Others have none.
+    pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SymbolKind {
     Function,
     Type,
     Field,
     Global,
+    Loop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,7 +4,8 @@
 #   ./build.sh          everything
 #   ./build.sh core     everything outside adapters/; needs no Clang or LLVM
 #   ./build.sh cpp      the C++ adapter, and its exchange of packages with Rust
-#   ./build.sh targets  compile the verified projects to IR; downloads them once
+#   ./build.sh targets  compile and ingest the verified projects; downloads them once
+#   ./build.sh history  replay their git history and report how anchors fare
 #
 # Tools come from the dev container, or from tools/install-tools.sh.
 set -euo pipefail
@@ -41,7 +42,7 @@ cpp() {
   "$llvm/clang-format" --dry-run --Werror \
     $(find adapters/cpp -name '*.cpp' -o -name '*.h')
   cmake -S adapters/cpp -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER="$llvm/clang++" -DCMAKE_PREFIX_PATH=/opt/protobuf
+    -DCMAKE_CXX_COMPILER="$llvm/clang++" -DCMAKE_PREFIX_PATH="/opt/protobuf;/usr/lib/llvm-$LLVM_MAJOR"
   cmake --build build/cpp
   ctest --test-dir build/cpp --output-on-failure
 
@@ -49,20 +50,46 @@ cpp() {
   build/cpp/write_sample build/cpp/sample.corepkg
   cargo run --locked --quiet --bin stemma -- \
     package compare build/cpp/sample.corepkg tests/core/sample.core
+
+  step "Ingest, show and anchors, on a small project"
+  adapters/cpp/test/ingest_test.py target/debug/stemma build/cpp/stemma-adapter-cpp "$llvm/clang++"
 }
 
 targets() {
-  step "Verified projects: compile_commands.json and IR"
-  local name
+  step "Verified projects: IR, packages and source lines"
+  cargo build --locked --quiet --release --bin stemma
+  local name out
   for name in minimalstdlib minimaltcpip; do
+    out="build/targets/$name"
     adapters/cpp/target.py fetch "$name" --root build/checkouts
     echo "$name: $(adapters/cpp/target.py ir "$name" --root build/checkouts)"
+    adapters/cpp/target.py config "$name" --root build/checkouts
+    target/release/stemma ingest --adapter build/cpp/stemma-adapter-cpp \
+      --config "$out/ingest.json" --out "$out/$name.corepkg" --listing "$out/$name.listing"
+    target/release/stemma show --coverage --at-least 95 \
+      --package "$out/$name.corepkg" --listing "$out/$name.listing"
+  done
+}
+
+history() {
+  step "Verified projects: anchors through their git history"
+  cargo build --locked --quiet --release --bin stemma
+  local name first pin
+  for name in minimalstdlib minimaltcpip; do
+    adapters/cpp/target.py fetch-history "$name" --root build/history
+    pin=$(sed -n "s/^$name = \"\(.*\)\"/\1/p" "targets/$name.toml")
+    first=$(git -C "build/history/$name" rev-list --first-parent "$pin" | tail -1)
+    target/release/stemma anchors --history "$first..$pin" --repository "build/history/$name" \
+      --adapter build/cpp/stemma-adapter-cpp \
+      --configure "$PWD/adapters/cpp/target.py history-config $name --root $PWD/build/history" \
+      --work "build/anchors/$name" --details "build/anchors/$name.tsv" 2>"build/anchors-$name.log" ||
+      { tail -20 "build/anchors-$name.log" >&2; return 1; }
   done
 }
 
 case "${1:-all}" in
-  all) core; cpp; targets ;;
-  core | cpp | targets) "$1" ;;
-  *) sed -n '2,9p' "$0"; exit 1 ;;
+  all) core; cpp; targets; history ;;
+  core | cpp | targets | history) "$1" ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
 esac
 step "All checks passed"

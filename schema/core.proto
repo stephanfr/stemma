@@ -91,6 +91,7 @@ message Symbol {
   string signature = 4;
   Location location = 5;
   bytes source_hash = 6;
+  string owner = 7;  // the function of a loop, or the type of a field; else empty
 }
 
 enum SymbolKind {
@@ -99,6 +100,7 @@ enum SymbolKind {
   SYMBOL_KIND_TYPE = 2;
   SYMBOL_KIND_FIELD = 3;
   SYMBOL_KIND_GLOBAL = 4;
+  SYMBOL_KIND_LOOP = 5;
 }
 
 message Location {

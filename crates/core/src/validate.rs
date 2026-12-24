@@ -27,9 +27,13 @@ pub fn validate(package: &Package) -> Result<(), Error> {
         context.type_def(t).map_err(at(format!("type {:?}", t.name)))?;
     }
     context.record_nesting().map_err(at("types".into()))?;
+    let kinds: HashMap<_, _> = package.symbols.iter().map(|s| (s.id.as_str(), s.kind)).collect();
     for s in &package.symbols {
-        let check =
-            name(&s.id).and(text(&s.name)).and(text(&s.signature)).and(location(&s.location));
+        let check = name(&s.id)
+            .and(text(&s.name))
+            .and(text(&s.signature))
+            .and(location(&s.location))
+            .and(owner(s, &kinds));
         check.map_err(at(format!("symbol {:?}", s.id)))?;
     }
     for g in &package.globals {
@@ -77,6 +81,17 @@ fn location(l: &Location) -> Check {
     let counted = l.begin.line >= 1 && l.begin.column >= 1 && l.end.column >= 1;
     ensure(counted, || "lines and columns are counted from 1".into())?;
     ensure(l.begin <= l.end, || "a location ends before it begins".into())
+}
+
+/// Anchors follow a loop or a field through its owner.
+fn owner(s: &Symbol, kinds: &HashMap<&str, SymbolKind>) -> Check {
+    let (wanted, what) = match s.kind {
+        SymbolKind::Loop => (SymbolKind::Function, "function"),
+        SymbolKind::Field => (SymbolKind::Type, "type"),
+        _ => return ensure(s.owner.is_none(), || "only loops and fields have an owner".into()),
+    };
+    let found = s.owner.as_deref().and_then(|owner| kinds.get(owner));
+    ensure(found == Some(&wanted), || format!("its owner is not a {what} symbol"))
 }
 
 fn global(g: &Global) -> Check {

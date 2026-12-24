@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 
+#include "core.pb.h"
 #include "package_writer.h"
 
 using namespace stemma::core::v0;
@@ -175,14 +176,18 @@ void add_tables(Package &package) {
       *symbol(package, "c:@S@Pair", SYMBOL_KIND_TYPE, "Pair", "struct Pair", 4)
            .mutable_location(),
       2, 1, 2, 9);
-  locate(*symbol(package, "c:@S@Pair@FI@first", SYMBOL_KIND_FIELD, "first",
-                 "int first", 5)
-              .mutable_location(),
-         2, 3, 2, 9);
+  Symbol &first = symbol(package, "c:@S@Pair@FI@first", SYMBOL_KIND_FIELD,
+                         "first", "int first", 5);
+  locate(*first.mutable_location(), 2, 3, 2, 9);
+  first.set_owner("c:@S@Pair");
   locate(*symbol(package, "c:@table", SYMBOL_KIND_GLOBAL, "table",
                  "const char table[4]", 6)
               .mutable_location(),
          1, 30, 1, 40);
+  Symbol &loop =
+      symbol(package, "c:@F@all/0", SYMBOL_KIND_LOOP, "while", "", 8);
+  locate(*loop.mutable_location(), 4, 3, 6, 4);
+  loop.set_owner("c:@F@all");
 
   Global &table = *package.add_globals();
   table.set_name("table");

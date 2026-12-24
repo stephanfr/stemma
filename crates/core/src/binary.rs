@@ -157,6 +157,7 @@ fn symbol(s: p::Symbol) -> Result<Symbol> {
             p::SymbolKind::Type => SymbolKind::Type,
             p::SymbolKind::Field => SymbolKind::Field,
             p::SymbolKind::Global => SymbolKind::Global,
+            p::SymbolKind::Loop => SymbolKind::Loop,
             p::SymbolKind::Unspecified => return bad("missing or unknown symbol kind"),
         },
         id: s.id,
@@ -164,6 +165,7 @@ fn symbol(s: p::Symbol) -> Result<Symbol> {
         signature: s.signature,
         location: location(s.location)?,
         source_hash: hash(s.source_hash, "a source hash")?,
+        owner: (!s.owner.is_empty()).then_some(s.owner),
     })
 }
 
@@ -422,11 +424,13 @@ fn package_out(k: &Package) -> p::Package {
                     SymbolKind::Type => p::SymbolKind::Type,
                     SymbolKind::Field => p::SymbolKind::Field,
                     SymbolKind::Global => p::SymbolKind::Global,
+                    SymbolKind::Loop => p::SymbolKind::Loop,
                 } as i32,
                 name: s.name.clone(),
                 signature: s.signature.clone(),
                 location: Some(location_out(&s.location)),
                 source_hash: s.source_hash.to_vec(),
+                owner: s.owner.clone().unwrap_or_default(),
             })
             .collect(),
         globals: k

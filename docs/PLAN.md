@@ -509,10 +509,12 @@ Build in this order. M0 to M8 deliver C++; M9 to M11 add languages, and can star
 
 ### M1: Correlate and anchor
 
-- [ ] C++ adapter `describe` and `ingest`, producing symbols, types and source maps
-- [ ] `stemma ingest` runs an adapter and writes its package to a local file. The command line works on local package files, without a server or database, until M3
-- [ ] `stemma show <function>` prints source lines beside their IR
-- [ ] `stemma anchors --history <range>` replays git history and reports how anchors fare
+- [x] C++ adapter `describe` and `ingest`, producing symbols, types and source maps
+- [x] `stemma ingest` runs an adapter and writes its package to a local file. The command line works on local package files, without a server or database, until M3
+- [x] `stemma show <function>` prints source lines beside their IR
+- [x] `stemma anchors --history <range>` replays git history and reports how anchors fare
+
+Results: [M1-RESULTS.md](M1-RESULTS.md).
 
 **Accept when** at least 95% of non-debug instructions in the targets map to a source line, the rest are explained, and no anchor in a hand-checked sample attaches to the wrong code. Record the survival rate. If many anchors are lost, revisit the design before continuing.
 
@@ -659,7 +661,7 @@ Plan this one in detail after M7.
 - [ ] Must someone other than the author approve a contract? Until decided, authors may approve their own, and reports flag it.
 - [ ] How do users sign in: local accounts, or an identity provider through OpenID Connect?
 - [x] Which minimaltcpip functions implement checksum, IPv4 parsing and sequence comparison? At commit `53dee45`: `internet_checksum` in `include/net_bytes.h`, `ipv4_header::parse` in `src/ipv4.cpp`, and the `tcp_sequence` comparison in `include/tcp.h`.
-- [ ] Does Concord’s Clang correlator contain code worth reusing in M1?
+- [x] Does Concord’s Clang correlator contain code worth reusing in M1? Decided on 2026-12-24: no, M1 was written fresh.
 
 ## Working rules for Claude Code
 

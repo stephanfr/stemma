@@ -286,8 +286,13 @@ fn write_package(out: &mut String, k: &Package) -> fmt::Result {
             SymbolKind::Type => "type",
             SymbolKind::Field => "field",
             SymbolKind::Global => "global",
+            SymbolKind::Loop => "loop",
         };
-        writeln!(out, "symbol {} {kind} {}", Quoted(&s.id), Quoted(&s.name))?;
+        write!(out, "symbol {} {kind} {}", Quoted(&s.id), Quoted(&s.name))?;
+        if let Some(owner) = &s.owner {
+            write!(out, " in {}", Quoted(owner))?;
+        }
+        writeln!(out)?;
         writeln!(out, "  signature {}", Quoted(&s.signature))?;
         writeln!(out, "  at {}", s.location)?;
         writeln!(out, "  hash {}", Hex(&s.source_hash))

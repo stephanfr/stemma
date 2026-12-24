@@ -77,6 +77,11 @@ fn invalid_packages_are_rejected() {
         ("call \"_Z4nonev\"()", "call \"nope\"()", "neither a program nor a declaration"),
         ("symbol \"c:@F@other\" ()", "symbol \"c:@S@Pair\" ()", "no function symbol"),
         ("raised_kind() == \"cpp.exception\"", "raised_kind() == \"no\"", "nothing"),
+        // Owners
+        ("\"first\" in \"c:@S@Pair\"", "\"first\"", "not a type symbol"),
+        ("\"first\" in \"c:@S@Pair\"", "\"first\" in \"c:@F@all\"", "not a type symbol"),
+        ("\"while\" in \"c:@F@all\"", "\"while\" in \"c:@F@nope\"", "not a function symbol"),
+        ("global \"table\"", "global \"table\" in \"c:@F@all\"", "only loops and fields"),
         // Types
         ("x := bvadd(a, 1:bv32)", "x := bvadd(a, 1:bv64)", "not bv32"),
         ("havoc i", "havoc a", "cannot be assigned"),
