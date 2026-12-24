@@ -204,6 +204,8 @@ A C++ function can have more than one program, because UB checks and contract pr
 | `safety` | IR with checks inserted, before any optimization pass | Built-in checks |
 | `contract` | IR after SROA | Contracts |
 
+Until contracts arrive with M3, the C++ adapter writes only the `safety` view.
+
 A contract is shown as *proved* only when every check in the `safety` view is proved too. A language that needs one view uses it for both.
 
 ### Hashes
@@ -245,6 +247,17 @@ The text form shown above holds everything the binary form does, and tests are w
 - A name that is not a plain word, or is a reserved word, is written in quotes: `"x.addr"`.
 - `@n` and `gap n` count from 1, and the entries they refer to are numbered in the file.
 
+## How the C++ adapter fills the safety view
+
+- It compiles each file a second time with `-fsanitize=undefined -fsanitize-trap=undefined`. A branch to one of Clang's traps becomes an assertion.
+- It also asserts each rule at the operation itself, such as the divisor before `sdiv`. A check that Clang leaves out is then still made.
+- No value is therefore ever poison. What remains of decision 1 is a flag beside each variable that is not clearly written before it is read. Each read asserts it. This is stricter than C++ for copies of an uninitialized `unsigned char`.
+- A variable whose address is not used becomes a local. Anything else in memory is a gap, as are loops, until M4 and M5.
+- A function that two files compile differently, that is weak, or that is marked `no_sanitize` is a gap.
+- Every function without a program has at least one gap that says why.
+
+Clang's sanitizer does not see every kind of undefined behavior. Two changes of one variable without an order between them, for example, are not found.
+
 ## Adapter commands
 
 An adapter is a program named `stemma-adapter-<language>`.
@@ -253,10 +266,13 @@ An adapter is a program named `stemma-adapter-<language>`.
 | --- | --- | --- |
 | `describe` | None | Language, versions, checks and supported features |
 | `ingest --config FILE --out FILE [--listing FILE]` | Repository path, revision and build settings | A package, and a listing if asked |
-| `run --package FILE --program ID` | Argument values on standard input, one set per line | For each line, the return value, exceptional exit or trap |
-| `replay --package FILE --counterexample FILE --out FILE` | A counterexample | A test in the source language, or the reason none could be built |
+| `run --config FILE --program ID` | Argument values on standard input, one set per line | For each line, the return value, exceptional exit or trap |
+| `replay --config FILE --counterexample FILE --out FILE` | A counterexample | A test in the source language, or the reason none could be built |
 
-- `describe` and `run` write JSON to standard output. Messages for people go to standard error.
+- `run` and `replay` take the configuration given to `ingest`, since a package does not hold the source.
+- `describe`, `run` and `replay` write JSON to standard output, `run` one object per line. Messages for people go to standard error.
+- `describe` lists each check with `traps`, which says whether the compiled code stops when the check fails, and each reason for a gap.
+- `run` reads whole numbers as unsigned decimals. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. It also runs the optimized code, and adds `"optimized"` if that returned something else.
 - Exit code 0 means the command finished, even if the package has gaps. Exit code 1 means bad input, and 2 means the adapter itself failed.
 - A listing is the compiler's code as text, each instruction with its source line or the reason it has none. It is defined in `schema/listing.proto` and is for people only: nothing that decides whether a contract is proved may read it.
 - Output files are written under a temporary name and renamed when complete, so a crash never leaves half a package.

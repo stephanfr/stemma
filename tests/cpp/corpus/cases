@@ -1,0 +1,51 @@
+# The cases of corpus.cpp for `stemma conformance`.
+# See tests/conformance/README.md for the format.
+
+check cpp.signed-overflow broken::average fixed::average
+check cpp.signed-overflow broken::difference fixed::difference
+check cpp.signed-overflow broken::negate fixed::negate
+check cpp.signed-overflow broken::square fixed::square
+check cpp.signed-overflow broken::increment fixed::increment
+check cpp.signed-overflow broken::constant fixed::constant
+check cpp.signed-overflow broken::product fixed::product
+check cpp.signed-overflow broken::wide fixed::wide
+check cpp.signed-overflow broken::opposite_ratio fixed::opposite_ratio
+check cpp.signed-overflow broken::remainder fixed::remainder
+check cpp.signed-overflow broken::doubled_sum fixed::doubled_sum
+check cpp.signed-overflow broken::middles fixed::middles
+check cpp.signed-overflow broken::checked_add fixed::checked_add
+check cpp.signed-overflow broken::port fixed::port
+check cpp.signed-overflow broken::likely fixed::likely
+check cpp.signed-overflow broken::skipped fixed::skipped
+check cpp.division-by-zero broken::ratio fixed::ratio
+check cpp.division-by-zero broken::share fixed::share
+check cpp.division-by-zero broken::by_zero fixed::by_zero
+check cpp.shift-range broken::bit fixed::bit
+check cpp.shift-range broken::scale_down fixed::scale_down
+check cpp.shift-range broken::too_far fixed::too_far
+check cpp.missing-return broken::sign fixed::sign
+check cpp.unreachable broken::weight fixed::weight
+check cpp.uninitialized-read broken::larger fixed::larger
+check cpp.uninitialized-read broken::out_of_scope fixed::out_of_scope
+check cpp.invalid-value broken::paint fixed::paint
+check cpp.assumption broken::half_of_even fixed::half_of_even
+check cpp.assumption broken::clamp fixed::clamp
+
+gap cpp.loop unsupported::loop
+gap cpp.memory unsupported::pointer
+gap cpp.memory unsupported::array
+gap cpp.class-value unsupported::class_value
+gap cpp.floating-point unsupported::floating
+gap cpp.atomic unsupported::atomic
+gap cpp.exception unsupported::throws
+gap cpp.inline-asm unsupported::assembly
+gap cpp.indirect-call unsupported::indirect
+gap cpp.undefined-callee unsupported::undefined
+gap cpp.enum-range unsupported::color_number
+gap cpp.unsupported unsupported::other
+gap cpp.unsupported unsupported::unchecked
+gap cpp.unsupported unsupported::replaceable
+gap cpp.not-compiled unsupported::never_used
+
+unsupported unsupported::through
+unsupported unsupported::recursive

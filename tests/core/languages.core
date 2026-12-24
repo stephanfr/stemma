@@ -1,0 +1,179 @@
+// One small function each from Rust, Python and Go, translated by hand as an
+// adapter would, to show that Core fits languages other than C++. In each, a
+// broken version has a fault that the corrected one does not.
+core 0
+adapter "handwritten" "0"
+language "mixed"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+check python.result "The function returns what its docstring says"
+check go.result "The function returns what its comment says"
+check rust.result "The function returns what its documentation says"
+
+record "(uint8, error)" "(uint8, error)" {
+  value: bv8
+  failed: bool
+}
+
+symbol "rust:average" function "average"
+  signature "fn average(a: u32, b: u32) -> u32"
+  at "average.rs" 1:1-3:2
+  hash "0000000000000000000000000000000000000000000000000000000000000001"
+symbol "python:days_left" function "days_left"
+  signature "def days_left(today: int, due: int) -> int"
+  at "days.py" 1:1-9:15
+  hash "0000000000000000000000000000000000000000000000000000000000000002"
+symbol "python:reminder" function "reminder"
+  signature "def reminder(today: int, due: int) -> int"
+  at "days.py" 11:1-15:17
+  hash "0000000000000000000000000000000000000000000000000000000000000003"
+symbol "go:Percent" function "Percent"
+  signature "func Percent(part, whole uint8) (uint8, error)"
+  at "percent.go" 1:1-8:2
+  hash "0000000000000000000000000000000000000000000000000000000000000004"
+
+source 1 "average.rs" 2:5-2:16
+source 2 "average.rs" 2:5-2:10
+source 3 "days.py" 3:8-3:19
+source 4 "days.py" 4:9-4:32
+source 5 "days.py" 5:5-5:23
+source 6 "days.py" 13:16-13:37
+source 7 "days.py" 14:5-14:22
+source 8 "days.py" 15:9-15:17
+source 9 "percent.go" 3:5-3:15
+source 10 "percent.go" 4:9-4:20
+source 11 "percent.go" 6:9-6:33
+
+// fn average(a: u32, b: u32) -> u32 { (a + b) / 2 }
+// Rust panics when `a + b` overflows in a checked build.
+program "broken.rust.average" symbol "rust:average" {
+  params  a: bv32 as "a", b: bv32 as "b"
+  returns bv32
+  raises  rust.panic
+  block entry:
+    if uadd_overflows(a, b) then panic else ok  @2
+  block panic:
+    raise "rust.panic", {}  @2
+  block ok:
+    return udiv(bvadd(a, b), 2:bv32)  @1
+}
+// { a / 2 + b / 2 + (a % 2 + b % 2) / 2 }, with every addition checked.
+program "fixed.rust.average" symbol "rust:average" {
+  params  a: bv32 as "a", b: bv32 as "b"
+  returns bv32
+  raises  rust.panic
+  locals  half: bv32, rest: bv32, sum: bv32
+  block entry:
+    if uadd_overflows(udiv(a, 2:bv32), udiv(b, 2:bv32)) then panic else first  @2
+  block first:
+    half := bvadd(udiv(a, 2:bv32), udiv(b, 2:bv32))  @2
+    if uadd_overflows(urem(a, 2:bv32), urem(b, 2:bv32)) then panic else second  @2
+  block second:
+    rest := udiv(bvadd(urem(a, 2:bv32), urem(b, 2:bv32)), 2:bv32)  @2
+    if uadd_overflows(half, rest) then panic else done  @1
+  block panic:
+    raise "rust.panic", {}  @2
+  block done:
+    sum := bvadd(half, rest)  @1
+    // In 33 bits, where the sum always fits. The same with mathematical
+    // integers is true as well, but Z3 finds no answer in time.
+    assert zext<33>(sum) == udiv(bvadd(zext<33>(a), zext<33>(b)), 2:bv33)  check rust.result  @1
+    return sum  @1
+}
+
+// def days_left(today: int, due: int) -> int:
+//     """How many days remain. Raises ValueError if the date has passed."""
+//     if due < today:
+//         raise ValueError(today - due)
+//     return due - today
+program "days_left" symbol "python:days_left" {
+  params  today: int as "today", due: int as "due"
+  returns int
+  raises  python.ValueError(int)
+  block entry:
+    if due < today then late else ok  @3
+  block late:
+    raise "python.ValueError", today - due  @4
+  block ok:
+    return due - today  @5
+}
+// def reminder(today: int, due: int) -> int:
+//     """Days until the reminder, a week before; 0 if that has passed."""
+//     return max(days_left(today, due) - 7, 0)
+program "broken.python.reminder" symbol "python:reminder" {
+  params  today: int as "today", due: int as "due"
+  returns int
+  raises  python.ValueError(int)
+  locals  days: int
+  block entry:
+    days := call "days_left"(today, due)  @6
+    return ite(days - 7 > 0, days - 7, 0)  @6
+}
+//     try:
+//         return max(days_left(today, due) - 7, 0)
+//     except ValueError:
+//         return 0
+program "fixed.python.reminder" symbol "python:reminder" {
+  params  today: int as "today", due: int as "due"
+  returns int
+  raises  python.ValueError(int)
+  locals  days: int
+  block entry:
+    days := call "days_left"(today, due) raises to handler  @6
+    days := ite(days - 7 > 0, days - 7, 0)  @6
+    assert days >= 0 && (days == 0 || today + days + 7 == due)  check python.result  @6
+    return days  @6
+  block handler:
+    if raised_kind() == "python.ValueError" then except else again  @7
+  block except:
+    return 0  @8
+  block again:
+    raise "python.ValueError", raised_value("python.ValueError")  @7
+}
+
+// func Percent(part, whole uint8) (uint8, error) {
+//     if whole == 0 { return 0, errZero }
+//     return part * 100 / whole, nil
+// }
+// Go's arithmetic wraps, so nothing panics, but the result is wrong. The check
+// calculates in 16 bits, where 255 * 100 fits.
+program "broken.go.Percent" symbol "go:Percent" {
+  params  part: bv8 as "part", whole: bv8 as "whole"
+  returns rec "(uint8, error)"
+  raises  go.panic
+  locals  result: bv8
+  block entry:
+    if whole == 0:bv8 then zero else more  @9
+  block zero:
+    return rec "(uint8, error)" { value: 0:bv8, failed: true }  @10
+  block more:
+    if whole == 0:bv8 then panic else ok  @11
+  block panic:
+    raise "go.panic", {}  @11
+  block ok:
+    result := udiv(bvmul(part, 100:bv8), whole)  @11
+    assert ult(whole, part) || zext<16>(result) == udiv(bvmul(zext<16>(part), 100:bv16), zext<16>(whole))  check go.result  @11
+    return rec "(uint8, error)" { value: result, failed: false }  @11
+}
+//     return uint8(uint16(part) * 100 / uint16(whole)), nil
+program "fixed.go.Percent" symbol "go:Percent" {
+  params  part: bv8 as "part", whole: bv8 as "whole"
+  returns rec "(uint8, error)"
+  raises  go.panic
+  locals  result: bv8
+  block entry:
+    if whole == 0:bv8 then zero else more  @9
+  block zero:
+    return rec "(uint8, error)" { value: 0:bv8, failed: true }  @10
+  block more:
+    if zext<16>(whole) == 0:bv16 then panic else ok  @11
+  block panic:
+    raise "go.panic", {}  @11
+  block ok:
+    result := trunc<8>(udiv(bvmul(zext<16>(part), 100:bv16), zext<16>(whole)))  @11
+    assert ult(whole, part) || zext<16>(result) == udiv(bvmul(zext<16>(part), 100:bv16), zext<16>(whole))  check go.result  @11
+    return rec "(uint8, error)" { value: result, failed: false }  @11
+}

@@ -44,24 +44,26 @@ impl Ingest {
     }
 }
 
+/// The command that starts an adapter.
+pub fn adapter(adapter: &str) -> Result<Command> {
+    if adapter.contains('/') {
+        return Ok(Command::new(adapter));
+    }
+    let name = format!("stemma-adapter-{adapter}");
+    let beside = std::env::current_exe()?.with_file_name(&name);
+    Ok(if beside.exists() { Command::new(beside) } else { Command::new(name) })
+}
+
 /// Runs an adapter. What it wrote is not checked yet.
-pub fn run_adapter(adapter: &str, config: &Path, out: &Path, listing: Option<&Path>) -> Result<()> {
-    let program = match adapter.contains('/') {
-        true => PathBuf::from(adapter),
-        false => {
-            let name = format!("stemma-adapter-{adapter}");
-            let beside = std::env::current_exe()?.with_file_name(&name);
-            if beside.exists() { beside } else { name.into() }
-        }
-    };
-    let mut command = Command::new(&program);
+pub fn run_adapter(name: &str, config: &Path, out: &Path, listing: Option<&Path>) -> Result<()> {
+    let mut command = adapter(name)?;
     command.arg("ingest").arg("--config").arg(config).arg("--out").arg(out);
     if let Some(listing) = listing {
         command.arg("--listing").arg(listing);
     }
-    let status = command.status().map_err(|e| format!("{}: {e}", program.display()))?;
+    let status = command.status().map_err(|e| format!("{name}: {e}"))?;
     match status.success() {
         true => Ok(()),
-        false => Err(format!("{} failed: {status}", program.display()).into()),
+        false => Err(format!("{name} failed: {status}").into()),
     }
 }

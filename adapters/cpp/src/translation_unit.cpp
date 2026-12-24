@@ -2,24 +2,16 @@
 
 #include <set>
 
-#include <clang/AST/ASTConsumer.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Mangle.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/RecursiveASTVisitor.h>
-#include <clang/CodeGen/ModuleBuilder.h>
-#include <clang/Frontend/CompilerInstance.h>
-#include <clang/Frontend/FrontendActions.h>
-#include <clang/Frontend/MultiplexConsumer.h>
-#include <clang/Frontend/TextDiagnosticPrinter.h>
-#include <clang/Tooling/Tooling.h>
+#include <clang/Basic/TargetInfo.h>
 #include <clang/UnifiedSymbolResolution/USRGeneration.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DebugProgramInstruction.h>
 #include <llvm/IR/Instructions.h>
-#include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/Module.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 
 namespace stemma {
@@ -89,13 +81,6 @@ public:
     f->print(signature, policy);
 
     const std::string id = symbol->id();
-    core::Gap gap;
-    gap.set_reason("cpp.not-translated");
-    gap.set_explanation("This version does not translate functions to Core");
-    *gap.mutable_location() = symbol->location();
-    gap.set_symbol(id);
-    out.gaps.push_back(std::move(gap));
-
     std::vector<const clang::Stmt *> parts;
     if (const auto *constructor = llvm::dyn_cast<clang::CXXConstructorDecl>(f))
       for (const clang::CXXCtorInitializer *init : constructor->inits())
@@ -595,118 +580,110 @@ private:
   std::map<std::string, uint32_t> file_indexes;
 };
 
-/// Runs after the code generator, on the same syntax tree.
-class ReadConsumer : public clang::ASTConsumer {
-public:
-  ReadConsumer(clang::CodeGenerator &generator, const std::vector<Root> &roots,
-               TranslationUnit &out)
-      : generator(generator), roots(roots), out(out) {}
-
-  void HandleTranslationUnit(clang::ASTContext &context) override {
-    if (context.getDiagnostics().hasErrorOccurred())
-      return;
-    const clang::TargetInfo &target = context.getTargetInfo();
-    out.target = target.getTriple().str();
-    out.little_endian = target.isLittleEndian();
-    out.pointer_width =
-        static_cast<unsigned>(target.getPointerWidth(clang::LangAS::Default));
-
-    FileNames files(context.getSourceManager(), roots);
-    Reader reader(context, files, out);
-    reader.TraverseDecl(context.getTranslationUnitDecl());
-
-    const llvm::Module *module = generator.GetModule();
-    if (!module)
-      return;
-    Lister lister(*module, files, out);
-    clang::PrintingPolicy policy = context.getPrintingPolicy();
-    policy.TerseOutput = true;
-    for (const llvm::Function &f : *module) {
-      if (f.isDeclaration())
-        continue;
-      listing::Function result = lister.function(f);
-      const std::string mangled = f.getName().str();
-      result.set_instance(
-          f.hasLocalLinkage() ? mangled + reader.internal_suffix() : mangled);
-      result.set_name(mangled);
-      if (const auto *decl = llvm::dyn_cast_or_null<clang::FunctionDecl>(
-              generator.GetDeclForMangledName(mangled))) {
-        std::string name;
-        llvm::raw_string_ostream stream(name);
-        decl->getNameForDiagnostic(stream, policy, true);
-        result.set_name(name);
-        const clang::FunctionDecl *source = source_function(decl);
-        const clang::FunctionDecl *definition = nullptr;
-        if (source->hasBody(definition))
-          source = definition;
-        if (const std::string id = reader.symbol_id(source); !id.empty())
-          result.set_symbol(id);
-      }
-      out.functions.push_back(std::move(result));
-    }
-    // Last, since it can lay out types the code generator never needed.
-    reader.types();
-  }
-
-private:
-  clang::CodeGenerator &generator;
-  const std::vector<Root> &roots;
-  TranslationUnit &out;
-};
-
-class ReadAction : public clang::ASTFrontendAction {
-public:
-  ReadAction(llvm::LLVMContext &llvm, const std::vector<Root> &roots,
-             TranslationUnit &out)
-      : llvm(llvm), roots(roots), out(out) {}
-
-  std::unique_ptr<clang::ASTConsumer>
-  CreateASTConsumer(clang::CompilerInstance &compiler,
-                    llvm::StringRef file) override {
-    std::unique_ptr<clang::CodeGenerator> generator =
-        clang::CreateLLVMCodeGen(compiler, file, llvm);
-    auto reader = std::make_unique<ReadConsumer>(*generator, roots, out);
-    std::vector<std::unique_ptr<clang::ASTConsumer>> both;
-    both.push_back(std::move(generator));
-    both.push_back(std::move(reader));
-    return std::make_unique<clang::MultiplexConsumer>(std::move(both));
-  }
-
-private:
-  llvm::LLVMContext &llvm;
-  const std::vector<Root> &roots;
-  TranslationUnit &out;
-};
+/// What the translator needs to know about a function's declaration.
+FunctionInfo describe(const clang::FunctionDecl *decl, const Reader &reader,
+                      const clang::PrintingPolicy &policy, FileNames &files) {
+  FunctionInfo info;
+  llvm::raw_string_ostream name(info.name);
+  decl->getNameForDiagnostic(name, policy, true);
+  const clang::FunctionDecl *source = source_function(decl);
+  const clang::FunctionDecl *definition = nullptr;
+  if (source->hasBody(definition))
+    source = definition;
+  info.symbol = reader.symbol_id(source);
+  // Its definition may be in another file of the project, which is known once
+  // all of them are read.
+  if (info.symbol.empty() && !definition)
+    info.symbol = usr(*source);
+  const clang::ASTContext &context = source->getASTContext();
+  if (const clang::CharSourceRange range =
+          written_range(source->getSourceRange(), context.getSourceManager(),
+                        context.getLangOpts());
+      range.isValid())
+    info.location = location(range, context.getSourceManager(), files);
+  info.returns_class = decl->getReturnType()->isRecordType();
+  info.unchecked = decl->hasAttr<clang::NoSanitizeAttr>() ||
+                   source->hasAttr<clang::NoSanitizeAttr>();
+  info.has_open_enum =
+      llvm::any_of(decl->parameters(), [](const clang::ParmVarDecl *p) {
+        const auto *e = p->getType()->getAsEnumDecl();
+        return e && !e->isFixed();
+      });
+  return info;
+}
 
 } // namespace
 
+std::string instance_id(const llvm::Function &function,
+                        const std::string &main_file) {
+  const std::string mangled = function.getName().str();
+  return function.hasLocalLinkage() ? mangled + " in " + main_file : mangled;
+}
+
 TranslationUnit read_translation_unit(const CompileCommand &command,
-                                      const std::vector<Root> &roots) {
-  std::vector<std::string> arguments = command.arguments;
-  // Values keep their source names, which changes nothing else.
-  arguments.insert(arguments.end(), {"-g", "-fno-discard-value-names", "-w",
-                                     "-Xclang", "-disable-llvm-passes"});
+                                      const std::vector<Root> &roots,
+                                      bool translated) {
+  TranslationUnit out;
+  FunctionInfos infos;
+  std::string errors = compile(
+      command, {},
+      [&](clang::ASTContext &context, clang::CodeGenerator &generator,
+          llvm::Module &module) {
+        const clang::TargetInfo &target = context.getTargetInfo();
+        out.target = target.getTriple().str();
+        out.little_endian = target.isLittleEndian();
+        out.pointer_width = static_cast<unsigned>(
+            target.getPointerWidth(clang::LangAS::Default));
 
-  TranslationUnit result;
-  llvm::LLVMContext llvm;
-  clang::FileSystemOptions directory;
-  directory.WorkingDir = command.directory;
-  llvm::IntrusiveRefCntPtr<clang::FileManager> files(
-      new clang::FileManager(directory));
-  clang::tooling::ToolInvocation invocation(
-      arguments, std::make_unique<ReadAction>(llvm, roots, result),
-      files.get());
+        FileNames files(context.getSourceManager(), roots);
+        Reader reader(context, files, out);
+        reader.TraverseDecl(context.getTranslationUnitDecl());
 
-  std::string errors;
-  llvm::raw_string_ostream stream(errors);
-  clang::DiagnosticOptions options;
-  clang::TextDiagnosticPrinter printer(stream, options);
-  invocation.setDiagnosticConsumer(&printer);
-  if (!invocation.run()) {
-    result = {};
-    result.errors = errors.empty() ? "the compiler failed" : errors;
+        const std::string main_file =
+            files.name(context.getSourceManager().getMainFileID());
+        Lister lister(module, files, out);
+        clang::PrintingPolicy policy = context.getPrintingPolicy();
+        policy.TerseOutput = true;
+        for (const llvm::Function &f : module) {
+          FunctionInfo info;
+          const std::string mangled = f.getName().str();
+          if (const auto *decl = llvm::dyn_cast_or_null<clang::FunctionDecl>(
+                  generator.GetDeclForMangledName(mangled)))
+            info = describe(decl, reader, policy, files);
+          info.instance = instance_id(f, main_file);
+          infos[mangled] = info;
+          if (f.isDeclaration())
+            continue;
+          ::stemma::listing::v0::Function result = lister.function(f);
+          result.set_instance(info.instance);
+          result.set_name(info.name.empty() ? mangled : info.name);
+          result.set_symbol(info.symbol);
+          out.functions.push_back(std::move(result));
+        }
+        // Last, since it can lay out types the code generator never needed.
+        reader.types();
+      });
+  if (errors.empty() && translated)
+    errors = compile(
+        command, safety_flags,
+        [&](clang::ASTContext &context, clang::CodeGenerator &,
+            llvm::Module &module) {
+          FileNames files(context.getSourceManager(), roots);
+          SourceMap sources(context.getSourceManager(), context.getLangOpts(),
+                            files, out.source_map);
+          for (const llvm::Function &f : module) {
+            const auto info = infos.find(f.getName().str());
+            // Only functions of the project have a symbol.
+            if (!f.isDeclaration() && info != infos.end() &&
+                !info->second.symbol.empty())
+              out.translated.push_back(translate(f, infos, sources));
+          }
+        });
+  if (!errors.empty()) {
+    out = {};
+    out.errors = errors;
   }
-  return result;
+  return out;
 }
 
 } // namespace stemma

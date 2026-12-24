@@ -2,6 +2,15 @@
 
 #include <filesystem>
 #include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "compile.h"
+#include "source_text.h"
+
+#include <llvm/Support/JSON.h>
 
 namespace stemma {
 
@@ -12,6 +21,18 @@ struct BadInput : std::runtime_error {
 
 inline constexpr const char *adapter_name = "stemma-adapter-cpp";
 inline constexpr const char *adapter_version = "0.1.0";
+
+struct Config {
+  std::vector<Root> roots;
+  std::vector<CompileCommand> commands;
+  /// Files to leave out, with a message, if they do not compile.
+  std::set<std::string> may_fail;
+  /// Leave out the programs, which halves the work.
+  bool symbols_only = false;
+};
+
+llvm::json::Value read_json(const std::string &path);
+Config read_config(const std::string &path);
 
 /// Compiles the files a configuration names and writes one package, and a
 /// listing if asked. The same input gives the same files, whatever the

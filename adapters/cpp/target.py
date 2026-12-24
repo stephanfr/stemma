@@ -131,6 +131,8 @@ def config(target, root, out, may_fail=False):
         # a file that stops compiling counts as orphaned.
         commands = json.loads((out / "compile_commands.json").read_text())
         content["may_fail"] = [c["file"] for c in commands]
+        # Anchors need no programs.
+        content["symbols_only"] = True
     (out / "ingest.json").write_text(json.dumps(content, indent=2) + "\n")
 
 

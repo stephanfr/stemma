@@ -1,0 +1,184 @@
+#include "replay.h"
+
+#include <fstream>
+
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
+#include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/JSON.h>
+
+#include "checks.h"
+#include "ingest.h"
+#include "translation_unit.h"
+
+namespace stemma {
+
+namespace {
+
+/// Why a test in another file cannot call the function, or an empty string.
+std::string cannot_call(const clang::FunctionDecl &function) {
+  if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&function)) {
+    if (method->getParent()->isLambda())
+      return "it is a lambda";
+    if (!method->isStatic())
+      return "it is a member function of an object";
+  }
+  for (const clang::DeclContext *outer = function.getDeclContext(); outer;
+       outer = outer->getParent())
+    if (outer->isFunctionOrMethod())
+      return "it is inside another function";
+  return "";
+}
+
+/// A constant of any type that is an integer to the compiler.
+std::string literal(const llvm::APInt &value, clang::QualType type,
+                    const clang::ASTContext &context) {
+  if (type->isBooleanType())
+    return value.isZero() ? "false" : "true";
+  const bool is_signed = type->isSignedIntegerOrEnumerationType();
+  const std::string name =
+      type.getCanonicalType().getUnqualifiedType().getAsString(
+          context.getPrintingPolicy());
+  if (value.getBitWidth() > 64) {
+    const std::string high =
+        llvm::toString(value.lshr(64).trunc(64), 10, false);
+    const std::string low = llvm::toString(value.trunc(64), 10, false);
+    return "static_cast<" + name + ">((static_cast<unsigned __int128>(" + high +
+           "u) << 64) | " + low + "u)";
+  }
+  // `-2147483648` is not one literal but the negation of one that is too big.
+  std::string digits = is_signed && value.isMinSignedValue()
+                           ? "(" + llvm::toString(value + 1, 10, true) + " - 1)"
+                           : llvm::toString(value, 10, is_signed);
+  if (value.getBitWidth() == 64 && !is_signed)
+    digits += "u";
+  if (context.hasSameType(type.getUnqualifiedType(), context.IntTy))
+    return digits;
+  return "static_cast<" + name + ">(" + digits + ")";
+}
+
+std::string joined(const std::vector<std::string> &words) {
+  return llvm::join(words, " ");
+}
+
+} // namespace
+
+void replay(const std::filesystem::path &config_file,
+            const std::filesystem::path &counterexample,
+            const std::filesystem::path &out) {
+  const Config config = read_config(config_file.string());
+  const auto bad = [&](const std::string &what) {
+    return BadInput(counterexample.string() + ": " + what);
+  };
+  const llvm::json::Value value = read_json(counterexample.string());
+  const llvm::json::Object *object = value.getAsObject();
+  const auto program = object ? object->getString("program") : std::nullopt;
+  const auto check = object ? object->getString("check") : std::nullopt;
+  const llvm::json::Array *inputs =
+      object ? object->getArray("inputs") : nullptr;
+  if (!program || !check || !inputs)
+    throw bad("needs `program`, `check` and `inputs`");
+  const auto *known = llvm::find_if(
+      checks, [&](const CheckInfo &info) { return *check == info.id; });
+  if (known == std::end(checks))
+    throw bad("there is no check " + check->str());
+
+  std::string call, reason;
+  bool found = false;
+  const auto read = [&](clang::ASTContext &context,
+                        clang::CodeGenerator &generator, llvm::Module &module) {
+    FileNames files(context.getSourceManager(), config.roots);
+    const std::string main_file =
+        files.name(context.getSourceManager().getMainFileID());
+    for (const llvm::Function &f : module) {
+      if (f.isDeclaration() || instance_id(f, main_file) != *program)
+        continue;
+      found = true;
+      const auto *function = llvm::dyn_cast_or_null<clang::FunctionDecl>(
+          generator.GetDeclForMangledName(f.getName()));
+      if (!function) {
+        reason = "the compiler made it up";
+        return;
+      }
+      if (reason = cannot_call(*function); !reason.empty())
+        return;
+      if (function->getNumParams() != inputs->size())
+        throw bad("the number of inputs is wrong");
+      if (module.getFunction("main")) {
+        reason = "its file has a `main` of its own";
+        return;
+      }
+      clang::PrintingPolicy policy = context.getPrintingPolicy();
+      policy.SuppressUnwrittenScope = true;
+      policy.AnonymousTagNameStyle = 0;
+      std::vector<std::string> arguments;
+      for (unsigned i = 0; i < inputs->size(); ++i) {
+        const clang::QualType type = function->getParamDecl(i)->getType();
+        const auto text = (*inputs)[i].getAsString();
+        if (!type->isIntegralOrEnumerationType()) {
+          reason = "a parameter is not an integer";
+          return;
+        }
+        llvm::APInt number(static_cast<unsigned>(context.getIntWidth(type)), 0);
+        if (text == "true")
+          number = 1;
+        else if (!text || (*text != "false" && text->getAsInteger(10, number)))
+          throw bad("an input is not a number");
+        arguments.push_back(literal(number.zextOrTrunc(static_cast<unsigned>(
+                                        context.getIntWidth(type))),
+                                    type, context));
+      }
+      llvm::raw_string_ostream name(call);
+      function->getNameForDiagnostic(name, policy, true);
+      call += "(" + llvm::join(arguments, ", ") + ")";
+      return;
+    }
+  };
+  const auto from =
+      llvm::find_if(config.commands, [&](const CompileCommand &command) {
+        const std::string errors = compile(command, {}, read);
+        if (!errors.empty() && !config.may_fail.contains(command.file))
+          throw BadInput(errors);
+        return found;
+      });
+  if (!found)
+    throw BadInput("no file has code for " + program->str());
+
+  llvm::json::Object answer;
+  if (reason.empty()) {
+    // Relative to the project, so that the test can be kept there.
+    llvm::StringRef file = from->file;
+    if (file.consume_front(config.roots.front().path))
+      file.consume_front("/");
+    std::vector<std::string> flags;
+    for (size_t i = 1; i < from->arguments.size(); ++i) {
+      const std::string &argument = from->arguments[i];
+      if (argument == "-o" || argument == "-x")
+        ++i;
+      else if (argument != "-c" && argument != from->file)
+        flags.push_back(argument);
+    }
+    std::ofstream test(out);
+    test << "// Stemma: this call fails the check " << known->id << ".\n// "
+         << known->description << ".\n//\n// Compile it with -I and the "
+         << "project's directory, and\n//   " << joined(flags) << "\n//   "
+         << joined(safety_flags) << " -fno-access-control\n// "
+         << (known->traps ? "It then ends with a trap."
+                          : "The compiler has no check for this, so it runs to "
+                            "its end.")
+         << "\n#include \"" << file.str()
+         << "\"\n\n// `main` has no special meaning with "
+            "-ffreestanding.\nextern \"C\" int main() {\n  "
+         << "static_cast<void>(" << call << ");\n  return 0;\n}\n";
+    if (!test.flush())
+      throw std::runtime_error(out.string() + ": cannot write");
+    answer["call"] = call;
+    answer["traps"] = known->traps;
+  } else {
+    answer["reason"] = reason;
+  }
+  llvm::outs() << llvm::json::Value(std::move(answer)) << "\n";
+}
+
+} // namespace stemma

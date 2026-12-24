@@ -1,0 +1,347 @@
+// Pairs of programs for the engine. In each pair, `broken.*` has a check that
+// can fail and `fixed.*` is its corrected twin. crates/engine/tests/corpus.rs
+// says how each broken one must fail.
+core 0
+adapter "handwritten" "0"
+language "none"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+check overflow "Signed arithmetic does not overflow"
+check division "No division by zero"
+check index "An index is in range"
+check missing-case "Control does not get here"
+check result "The result is right"
+
+record Pair "Pair" {
+  low: bv32
+  high: bv32
+}
+
+symbol "f" function "f"
+  signature "f"
+  at "engine.core" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000000"
+
+source 1 "engine.core" 1:1-1:2
+source 2 "engine.core" 2:1-2:2
+source 3 "engine.core" 3:1-3:2
+
+gap 1 other.construct "A construct that was not translated" at "engine.core" 1:1-1:2 symbol "f" program "unsupported.gap"
+gap 2 other.whole "A function that was not translated" at "engine.core" 1:1-1:2 symbol "f"
+
+declare "external" symbol "f" (bv32) returns bv32
+
+// An assertion that depends on both inputs.
+program "broken.average" symbol "f" {
+  params  a: bv32, b: bv32
+  returns bv32
+  raises  none
+  block entry:
+    assert !sadd_overflows(a, b)  check overflow  @1
+    return sdiv(bvadd(a, b), 2:bv32)  @2
+}
+program "fixed.average" symbol "f" {
+  params  a: bv32, b: bv32
+  returns bv32
+  raises  none
+  locals  s: bv33
+  block entry:
+    s := bvadd(sext<33>(a), sext<33>(b))  @1
+    assert !sadd_overflows(sext<33>(a), sext<33>(b))  check overflow  @1
+    return trunc<32>(sdiv(s, 2:bv33))  @2
+}
+
+// A path condition that is off by one.
+program "broken.guard" symbol "f" {
+  params  i: bv64, n: bv64
+  returns bool
+  raises  none
+  block entry:
+    if ule(i, n) then inside else outside  @1
+  block inside:
+    assert ult(i, n)  check index  @2
+    return true  @2
+  block outside:
+    return false  @3
+}
+program "fixed.guard" symbol "f" {
+  params  i: bv64, n: bv64
+  returns bool
+  raises  none
+  block entry:
+    if ult(i, n) then inside else outside  @1
+  block inside:
+    assert ult(i, n)  check index  @2
+    return true  @2
+  block outside:
+    return false  @3
+}
+
+// Two paths meet, and only one of them set the right value.
+program "broken.merge" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  d: bv32
+  block entry:
+    d := a  @1
+    if slt(a, 0:bv32) then negative else done  @1
+  block negative:
+    d := 1:bv32  @2
+    goto done  @2
+  block done:
+    assert d != 0:bv32  check division  @3
+    return udiv(100:bv32, d)  @3
+}
+program "fixed.merge" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  d: bv32
+  block entry:
+    d := a  @1
+    if sle(a, 0:bv32) then negative else done  @1
+  block negative:
+    d := 1:bv32  @2
+    goto done  @2
+  block done:
+    assert d != 0:bv32  check division  @3
+    return udiv(100:bv32, d)  @3
+}
+
+// A switch that forgets a case.
+program "broken.switch" symbol "f" {
+  params  a: bv8
+  returns bv8
+  raises  none
+  block entry:
+    switch bvand(a, 3:bv8) { 0: one, 1: one, 2: one, else: never }  @1
+  block one:
+    return 1:bv8  @2
+  block never:
+    unreachable check missing-case  @3
+}
+program "fixed.switch" symbol "f" {
+  params  a: bv8
+  returns bv8
+  raises  none
+  block entry:
+    switch bvand(a, 3:bv8) { 0: one, 1: one, 2: one, 3: one, else: never }  @1
+  block one:
+    return 1:bv8  @2
+  block never:
+    unreachable check missing-case  @3
+}
+
+// The check sits in a callee and fails only for one of the two calls.
+program "divide" symbol "f" {
+  params  a: bv32, b: bv32
+  returns bv32
+  raises  none
+  block entry:
+    assert b != 0:bv32  check division  @1
+    return udiv(a, b)  @1
+}
+program "broken.inline" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := call "divide"(a, 7:bv32)  @2
+    y := call "divide"(a, x)  @3
+    return y  @3
+}
+program "fixed.inline" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := call "divide"(a, 7:bv32)  @2
+    y := call "divide"(a, bvor(x, 1:bv32))  @3
+    return y  @3
+}
+
+// An exception that is caught for one kind only.
+program "raiser" symbol "f" {
+  params  a: int
+  returns int
+  raises  bad.value(int), bad.sign
+  block entry:
+    if a < 0 then negative else more  @1
+  block negative:
+    raise "bad.sign", {}  @1
+  block more:
+    if a > 100 then large else fine  @1
+  block large:
+    raise "bad.value", a - 100  @1
+  block fine:
+    return a  @1
+}
+program "broken.catch" symbol "f" {
+  params  a: int
+  returns int
+  raises  bad.value(int), bad.sign
+  locals  x: int
+  block entry:
+    x := call "raiser"(a) raises to handler  @2
+    return x  @2
+  block handler:
+    if raised_kind() == "bad.value" then value else other  @3
+  block value:
+    return raised_value("bad.value")  @3
+  block other:
+    raise "bad.sign", {}  @3
+}
+program "fixed.catch" symbol "f" {
+  params  a: int
+  returns int
+  raises  none
+  locals  x: int
+  block entry:
+    x := call "raiser"(a) raises to handler  @2
+    return x  @2
+  block handler:
+    if raised_kind() == "bad.value" then value else other  @3
+  block value:
+    x := raised_value("bad.value")  @3
+    assert x > 0 && x == a - 100  check result  @3
+    return x  @3
+  block other:
+    return 0  @3
+}
+
+// An arbitrary value is not a zero.
+program "broken.havoc" symbol "f" {
+  params  a: bv16
+  returns bv16
+  raises  none
+  locals  x: bv16
+  block entry:
+    havoc x  @1
+    assert bvand(x, a) == 0:bv16  check result  @2
+    return x  @2
+}
+program "fixed.havoc" symbol "f" {
+  params  a: bv16
+  returns bv16
+  raises  none
+  locals  x: bv16
+  block entry:
+    havoc x  @1
+    assert bvand(bvand(x, a), bvnot(a)) == 0:bv16  check result  @2
+    return x  @2
+}
+
+// Records are values: changing a copy leaves the original alone.
+program "broken.record" symbol "f" {
+  params  p: rec Pair
+  returns rec Pair
+  raises  none
+  locals  q: rec Pair
+  block entry:
+    q := p with { low: 1:bv32 }  @1
+    assert p.low == 1:bv32  check result  @2
+    return q  @2
+}
+program "fixed.record" symbol "f" {
+  params  p: rec Pair
+  returns rec Pair
+  raises  none
+  locals  q: rec Pair
+  block entry:
+    q := p with { low: 1:bv32 }  @1
+    assert q.low == 1:bv32 && q.high == p.high  check result  @2
+    return q  @2
+}
+
+// Division of mathematical integers rounds so that the remainder is positive.
+program "broken.euclid" symbol "f" {
+  params  a: int
+  returns int
+  raises  none
+  block entry:
+    assert mod(a, 7) != 3 || div(a, 7) * 7 < a - 3  check result  @1
+    return div(a, 7)  @1
+}
+program "fixed.euclid" symbol "f" {
+  params  a: int
+  returns int
+  raises  none
+  block entry:
+    assert div(a, 7) * 7 + mod(a, 7) == a && mod(a, 7) >= 0  check result  @1
+    return div(a, 7)  @1
+}
+
+// These must never be proved, although nothing in them can be refuted.
+program "unsupported.gap" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  block entry:
+    gap 1  @1
+    return a  @1
+}
+program "unsupported.external" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := call "external"(a)  @1
+    return x  @1
+}
+program "unsupported.recursive" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    if a == 0:bv32 then zero else more  @1
+  block zero:
+    return a  @1
+  block more:
+    x := call "unsupported.recursive"(bvsub(a, 1:bv32))  @1
+    return x  @1
+}
+program "unsupported.loop" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := a  @1
+    goto head  @1
+  block head loop "l":
+    if x == 0:bv32 then done else body  @1
+  block body:
+    x := bvsub(x, 1:bv32)  @1
+    goto head  @1
+  block done:
+    return x  @1
+}
+program "unsupported.contradiction" symbol "f" {
+  params  a: bv32
+  returns bv32
+  raises  none
+  block entry:
+    assume ult(a, 5:bv32)  reason type-range  @1
+    assume ult(7:bv32, a)  reason type-range  @1
+    assert a == 0:bv32  check result  @2
+    return a  @2
+}
+
+// Fails only for the factors of a product of two primes, which no solver finds
+// within a millisecond.
+program "hard.factor" symbol "f" {
+  params  a: bv64, b: bv64
+  returns {}
+  raises  none
+  block entry:
+    assert ule(a, 1:bv64) || ule(b, 1:bv64) || bvmul(zext<128>(a), zext<128>(b)) != 4951760154835678088235319297:bv128  check result  @1
+    return {}  @1
+}

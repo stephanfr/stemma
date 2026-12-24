@@ -14,5 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+num-bigint.workspace = true
 stemma-core.workspace = true
+stemma-engine.workspace = true
 stemma-store.workspace = true

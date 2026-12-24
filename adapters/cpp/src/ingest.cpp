@@ -11,19 +11,14 @@
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include "checks.h"
 #include "package_writer.h"
+#include "programs.h"
 #include "translation_unit.h"
 
 namespace stemma {
 
 namespace {
-
-struct Config {
-  std::vector<Root> roots;
-  std::vector<CompileCommand> commands;
-  /// Files to leave out, with a message, if they do not compile.
-  std::set<std::string> may_fail;
-};
 
 std::string read_file(const std::string &path) {
   auto buffer = llvm::MemoryBuffer::getFile(path);
@@ -31,6 +26,8 @@ std::string read_file(const std::string &path) {
     throw BadInput(path + ": " + buffer.getError().message());
   return (*buffer)->getBuffer().str();
 }
+
+} // namespace
 
 llvm::json::Value read_json(const std::string &path) {
   llvm::Expected<llvm::json::Value> value = llvm::json::parse(read_file(path));
@@ -68,6 +65,8 @@ Config read_config(const std::string &path) {
     for (const llvm::json::Value &file : *files)
       config.may_fail.insert(file.getAsString().value_or("").str());
 
+  config.symbols_only = object->getBoolean("symbols_only").value_or(false);
+
   const llvm::json::Value database = read_json(commands->str());
   const llvm::json::Array *entries = database.getAsArray();
   if (!entries || entries->empty())
@@ -88,6 +87,8 @@ Config read_config(const std::string &path) {
   }
   return config;
 }
+
+namespace {
 
 /// The arguments that decide what is compiled and how, without the directory
 /// the project happens to be in.
@@ -115,7 +116,8 @@ std::vector<TranslationUnit> read_all(const Config &config) {
   std::atomic<size_t> next = 0;
   const auto work = [&] {
     for (size_t i; (i = next++) < units.size();)
-      units[i] = read_translation_unit(config.commands[i], config.roots);
+      units[i] = read_translation_unit(config.commands[i], config.roots,
+                                       !config.symbols_only);
   };
   std::vector<std::jthread> threads;
   const size_t count = std::min<size_t>(
@@ -138,9 +140,6 @@ public:
       else if (package.symbols(known->second).source_hash() !=
                symbol.source_hash())
         conflicts.push_back("symbol " + symbol.id());
-    for (core::v0::Gap &gap : unit.gaps)
-      if (gaps.insert(gap.symbol()).second)
-        *package.add_gaps() = std::move(gap);
     for (core::v0::TypeDef &type : unit.types)
       if (const auto [known, added] =
               types.try_emplace(type.name(), type.SerializeAsString());
@@ -164,6 +163,24 @@ public:
         line.set_file(files_here.at(line.file()));
       *listing.add_functions() = std::move(function);
     }
+    for (TranslatedFunction &function : unit.translated)
+      programs.add(std::move(function), unit.source_map);
+  }
+
+  /// After the last unit.
+  void finish(bool symbols_only) {
+    if (symbols_only) {
+      for (const core::v0::Symbol &symbol : package.symbols())
+        if (symbol.kind() == core::v0::SYMBOL_KIND_FUNCTION) {
+          core::v0::Gap &gap = *package.add_gaps();
+          gap.set_reason("cpp.not-translated");
+          gap.set_explanation("The configuration asks for symbols only");
+          *gap.mutable_location() = symbol.location();
+          gap.set_symbol(symbol.id());
+        }
+    } else {
+      programs.finish(package);
+    }
   }
 
   core::v0::Package package;
@@ -175,7 +192,8 @@ private:
   std::map<std::string, int> symbols;
   std::map<std::string, std::string> types;
   std::map<std::string, uint32_t> files;
-  std::set<std::string> gaps, functions;
+  std::set<std::string> functions;
+  Programs programs;
 };
 
 } // namespace
@@ -253,6 +271,7 @@ void ingest(const std::filesystem::path &config_file,
     throw BadInput(message);
   }
 
+  merger.finish(config.symbols_only);
   write_package(merger.package, package_file);
   if (listing_file) {
     const std::string written = read_file(package_file.string());
@@ -264,8 +283,9 @@ void ingest(const std::filesystem::path &config_file,
         std::string(written_hash.begin(), written_hash.end()));
     write_package(merger.listing, *listing_file);
   }
-  llvm::errs() << units.size() << " files, " << merger.package.symbols_size()
-               << " symbols, " << merger.package.types_size() << " types, "
+  llvm::errs() << units.size() << " files, " << merger.package.programs_size()
+               << " programs, " << merger.package.symbols_size() << " symbols, "
+               << merger.package.types_size() << " types, "
                << merger.listing.functions_size() << " compiled functions\n";
 }
 

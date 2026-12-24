@@ -520,18 +520,18 @@ Results: [M1-RESULTS.md](M1-RESULTS.md).
 
 ### M2: First proofs, no specs needed
 
-- [ ] Engine for loop-free integer Core, with normal and exceptional exits
-- [ ] Core-level inlining of small, non-recursive callees
-- [ ] C++ adapter translates loop-free integer functions to Core
-- [ ] `stemma check` for the UB classes that apply
-- [ ] `stemma diff <old> <new>` proves two versions equivalent or shows a differing input
-- [ ] Counterexamples in C++ terms, replayed as tests
-- [ ] Adapter conformance suite, run against the C++ adapter
-- [ ] Handwritten Core for one small function each in Rust, Python and Go, including a panic and an exception
+- [x] Engine for loop-free integer Core, with normal and exceptional exits
+- [x] Core-level inlining of small, non-recursive callees
+- [x] C++ adapter translates loop-free integer functions to Core
+- [x] `stemma check` for the UB classes that apply
+- [x] `stemma diff <old> <new>` proves two versions equivalent or shows a differing input
+- [x] Counterexamples in C++ terms, replayed as tests
+- [x] Adapter conformance suite, run against the C++ adapter
+- [x] Handwritten Core for one small function each in Rust, Python and Go, including a panic and an exception
 
 **Accept when** the broken corpus is fully refuted, its corrected twins are proved, and differential testing finds no mismatch over one million random inputs. The handwritten Rust, Python and Go examples must also be checked correctly with no language-specific code in the engine. If they fit badly, change Core now, while it is cheap.
 
-**Memory experiment, before M3:** write the checksum loop and an IPv4 header check in Core by hand and send their queries to Z3. The code is thrown away. Record solver times and use them to decide early whether the back end should be Boogie.
+**Memory experiment, before M3:** write the checksum loop and an IPv4 header check in Core by hand and send their queries to Z3. The code is thrown away. Record solver times and use them to decide early whether the back end should be Boogie. *Done: see `docs/M2-RESULTS.md`.*
 
 ### M3: Spec language and store
 

@@ -52,7 +52,11 @@ cpp() {
     package compare build/cpp/sample.corepkg tests/core/sample.core
 
   step "Ingest, show and anchors, on a small project"
-  adapters/cpp/test/ingest_test.py target/debug/stemma build/cpp/stemma-adapter-cpp "$llvm/clang++"
+  adapters/cpp/test/ingest_test.py target/debug/stemma "$PWD/build/cpp/stemma-adapter-cpp" "$llvm/clang++"
+
+  step "Conformance suite, check, replay and diff, on the corpus"
+  cargo build --locked --quiet --release --bin stemma
+  adapters/cpp/test/check_test.py target/release/stemma "$PWD/build/cpp/stemma-adapter-cpp" "$llvm/clang++" 1000000
 }
 
 targets() {
@@ -68,6 +72,11 @@ targets() {
       --config "$out/ingest.json" --out "$out/$name.corepkg" --listing "$out/$name.listing"
     target/release/stemma show --coverage --at-least 95 \
       --package "$out/$name.corepkg" --listing "$out/$name.listing"
+    # Most functions are unsupported until M5, so only the count of the others
+    # says something. None may be refuted or unknown.
+    { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } |
+      tee "$out/check.txt"
+    grep -q ' proved, 0 refuted, 0 unknown, ' "$out/check.txt"
   done
 }
 

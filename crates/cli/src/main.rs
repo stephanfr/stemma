@@ -1,6 +1,11 @@
 mod anchors;
+mod check;
+mod conformance;
+mod diff;
 mod files;
 mod ingest;
+mod json;
+mod replay;
 mod show;
 
 use std::path::PathBuf;
@@ -26,6 +31,12 @@ enum Command {
     Anchors(anchors::Anchors),
     /// Print a function's source lines beside the code compiled from them
     Show(show::Show),
+    /// Prove that the checks in a package's functions cannot fail
+    Check(check::Check),
+    /// Prove that two versions of a function do the same, or show where they differ
+    Diff(diff::Diff),
+    /// Test an adapter, which must pass before its proofs count
+    Conformance(conformance::Conformance),
     /// Work with Core packages (`.corepkg`) and their text form (`.core`)
     #[command(subcommand)]
     Package(PackageCommand),
@@ -57,6 +68,9 @@ fn run(command: Command) -> Result {
         Command::Ingest(command) => command.run(),
         Command::Show(command) => command.run(),
         Command::Anchors(command) => command.run(),
+        Command::Check(command) => command.run(),
+        Command::Diff(command) => command.run(),
+        Command::Conformance(command) => command.run(),
         Command::Package(command) => package(command),
     }
 }

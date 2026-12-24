@@ -1563,7 +1563,9 @@ name = "stemma-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "num-bigint",
  "stemma-core",
+ "stemma-engine",
  "stemma-store",
 ]
 
@@ -1578,6 +1580,16 @@ dependencies = [
  "protox",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "stemma-engine"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "proptest",
+ "stemma-core",
+ "stemma-solver",
 ]
 
 [[package]]
