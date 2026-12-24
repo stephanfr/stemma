@@ -12,6 +12,7 @@ workspace = true
 num-bigint.workspace = true
 stemma-core.workspace = true
 stemma-solver.workspace = true
+stemma-spec.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

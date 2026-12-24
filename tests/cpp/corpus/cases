@@ -17,6 +17,11 @@ check cpp.signed-overflow broken::checked_add fixed::checked_add
 check cpp.signed-overflow broken::port fixed::port
 check cpp.signed-overflow broken::likely fixed::likely
 check cpp.signed-overflow broken::skipped fixed::skipped
+check cpp.signed-overflow broken::length fixed::length
+check cpp.signed-overflow broken::previous fixed::previous
+check cpp.signed-overflow broken::doubled fixed::doubled
+check cpp.signed-overflow broken::through_calls fixed::through_calls
+check cpp.signed-overflow broken::combined fixed::combined
 check cpp.division-by-zero broken::ratio fixed::ratio
 check cpp.division-by-zero broken::share fixed::share
 check cpp.division-by-zero broken::by_zero fixed::by_zero
@@ -27,6 +32,7 @@ check cpp.missing-return broken::sign fixed::sign
 check cpp.unreachable broken::weight fixed::weight
 check cpp.uninitialized-read broken::larger fixed::larger
 check cpp.uninitialized-read broken::out_of_scope fixed::out_of_scope
+check cpp.uninitialized-read broken::half_set fixed::half_set
 check cpp.invalid-value broken::paint fixed::paint
 check cpp.assumption broken::half_of_even fixed::half_of_even
 check cpp.assumption broken::clamp fixed::clamp
@@ -35,6 +41,8 @@ gap cpp.loop unsupported::loop
 gap cpp.memory unsupported::pointer
 gap cpp.memory unsupported::array
 gap cpp.class-value unsupported::class_value
+gap cpp.class-value unsupported::partly_set
+gap cpp.memory unsupported::reached_by_pointer
 gap cpp.floating-point unsupported::floating
 gap cpp.atomic unsupported::atomic
 gap cpp.exception unsupported::throws

@@ -17,6 +17,8 @@ Each adapter brings a small project, a configuration for `ingest`, and a file wi
 5. **Counterexamples are real.** `run` executes the compiled function on every counterexample, and it must trap for the reason given. `replay` must write a test for it.
 6. **Core means what the code does.** Each function that can run gets random inputs, one million in total by default. Core, read by the interpreter, and the compiled code must return the same value or fail the same check. The optimized code must agree wherever Core returns a value.
 
+A record travels to and from the adapter as its fields in order, such as `{1,2}`. Memory between the fields has no defined value, so an adapter fills it with something other than zeros before it runs a function.
+
 For a check that the compiled code cannot notice, such as a read of an uninitialized variable, `describe` says `"traps": false`. Points 5 and 6 then leave out the inputs that fail it.
 
 ## The file with cases

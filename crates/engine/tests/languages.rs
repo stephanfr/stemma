@@ -2,7 +2,7 @@
 //! with nothing in the engine that knows these languages.
 
 use stemma_core::ast::Package;
-use stemma_engine::{Difference, Options, Outcome, Verdict, What, check, diff};
+use stemma_engine::{Contracts, Difference, Options, Outcome, Verdict, What, check, diff};
 
 fn package() -> Package {
     stemma_core::read_text(include_str!("../../../tests/core/languages.core")).unwrap()
@@ -12,7 +12,8 @@ fn verdict(instance: &str) -> (Verdict, Vec<(What, Vec<String>)>) {
     let package = package();
     let program = package.programs.iter().find(|p| p.instance == instance).unwrap();
     let options = Options { cross_check: true, ..Options::default() };
-    let report = check(&package, program, &options);
+    let contracts = Contracts::new();
+    let report = check(&package, program, &contracts, &options);
     let refuted = report.findings.into_iter().filter_map(|f| match f.outcome {
         Outcome::Refuted(c) => {
             Some((f.what, c.inputs.iter().map(|(_, v)| v.to_string()).collect()))

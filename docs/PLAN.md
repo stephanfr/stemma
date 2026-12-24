@@ -175,9 +175,10 @@ A chapter alternates prose with formal blocks. This one covers TCP sequence numb
 > Sequence numbers wrap around, so “less than” means “a short distance behind”. At exactly half the number space the order is ambiguous. TCP’s window limit keeps valid traffic away from that point, so we leave it unspecified.
 
 ```text
-define ahead = uint32(b - a)
+define distance(a: uint32, b: uint32) = uint32(b - a)
 
-seq_lt(a, b)
+contract seq_lt(a: uint32, b: uint32)
+  let ahead = distance(a, b)
   when ahead == 0:          returns false
   when 0 < ahead < 2^31:    returns true
   when ahead == 2^31:       unspecified
@@ -188,7 +189,8 @@ seq_lt(a, b)
 
 | Construct | Meaning |
 | --- | --- |
-| `define name = expr` | A named concept, reusable in any contract in scope |
+| `define name(a: type) = expr` | A named concept, reusable in any contract in scope |
+| `let name = expr` | A name for a value within one contract |
 | `requires expr` | What the caller must guarantee |
 | `when expr: …` / `otherwise: …` | One outcome per case |
 | `returns expr` | Constrains the return value |
@@ -535,8 +537,10 @@ Results: [M1-RESULTS.md](M1-RESULTS.md).
 
 ### M3: Spec language and store
 
-- [ ] Handwrite the sequence number chapter and agree that it reads well, **before** writing a parser
-- [ ] Parser, name resolution and checks for exhaustive, non-overlapping cases
+- [x] Handwrite the sequence number chapter and agree that it reads well, **before** writing a parser: `docs/chapters/sequence-numbers.md`. The language it settled on is in `docs/SPEC.md`
+- [x] Moved here from M5: the C++ adapter translates classes that hold only integers, fit in one register, and are passed by value and never reached through a pointer. The TCP operators need it
+- [x] Parser, name resolution and checks for exhaustive, non-overlapping cases
+- [x] Contracts in the engine: proved for a function, and used instead of its code at every call. `stemma check --spec FILE` works on local files
 - [ ] Server with sign-in, workspaces and roles
 - [ ] Table for ingested packages, with a migration, and `stemma ingest` sending packages to the server
 - [ ] Versioned store with drafts, commit, branch, diff, merge, log and export

@@ -77,6 +77,15 @@ targets() {
     { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } |
       tee "$out/check.txt"
     grep -q ' proved, 0 refuted, 0 unknown, ' "$out/check.txt"
+    if [ "$name" = minimaltcpip ]; then
+      # The chapter is about this code, so each of its contracts is proved.
+      { target/release/stemma check --cross-check --spec docs/chapters/sequence-numbers.md \
+        "$out/$name.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
+      [ "$(grep -c '^proved ' "$out/contracts.txt")" = 5 ]
+      if grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"; then
+        return 1
+      fi
+    fi
   done
 }
 

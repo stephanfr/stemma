@@ -1,0 +1,15 @@
+[package]
+name = "stemma-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+stemma-core.workspace = true
+thiserror.workspace = true
+

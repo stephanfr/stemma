@@ -58,10 +58,14 @@ pub fn describe(adapter: &str) -> Result<Json> {
     Ok(Json::parse(&String::from_utf8(output.stdout)?)?)
 }
 
-/// The value as adapters read it.
+/// The value as adapters read it: a record as its fields in order, `{1,2}`.
 pub fn plain(value: &Value) -> String {
     match value {
         Value::Bv(_, number) => number.to_string(),
+        Value::Rec(_, fields) => {
+            let fields: Vec<_> = fields.iter().map(|(_, value)| plain(value)).collect();
+            format!("{{{}}}", fields.join(","))
+        }
         other => other.to_string(),
     }
 }

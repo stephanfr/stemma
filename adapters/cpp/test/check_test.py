@@ -68,7 +68,40 @@ def replayed(test, project):
     return traps
 
 
+def contracts(scratch):
+    """Functions against the contracts of a chapter."""
+    directory = CORPUS.parent / "contracts"
+    _, _, package = ingest(scratch / "contracts", {"sequence.cpp": (directory / "sequence.cpp").read_text()})
+    chapter = directory / "sequence.md"
+    check = [STEMMA, "check", package, "--all", "--cross-check", "--spec"]
+    result = run(*check, chapter, ok=False)
+    found = dict(reversed(line.split(maxsplit=1)) for line in result.stdout.splitlines()
+                 if line.startswith(("proved ", "refuted ", "unknown ", "unsupported ")))
+    names = ["before", "order", "slot_of"]
+    for name in names:
+        expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
+        expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
+    for name in ["operator<", "broken::slot", "fixed::slot"]:
+        expect(found.get(name) == "proved", f"{name}\n{result.stdout}")
+    expect(result.returncode == 1, "broken functions passed")
+
+    # A contract that is wrong itself is never used.
+    text = chapter.read_text()
+    changed = scratch / "changed.md"
+    changed.write_text(text.replace("define opposite(a: uint32, b: uint32) = distance(a, b) == 2^31",
+                                    "define opposite(a: uint32, b: uint32) = distance(a, b) == 2^30"))
+    result = run(*check, changed, ok=False)
+    expect(result.returncode == 1 and "refuted      operator<" in result.stdout, result.stdout)
+    changed.write_text(text.replace("  when before(b.value_, a.value_):  returns 1\n  otherwise:  ",
+                                    "  when before(b.value_, a.value_):  returns 1\n  when true:  "))
+    result = run(*check, changed, ok=False)
+    expect(result.returncode == 1 and "apply at once" in result.stdout and "proved  " not in result.stdout,
+           result.stdout)
+    print(f"contracts: {len(names)} broken functions refuted, their twins proved")
+
+
 def main(scratch):
+    contracts(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 
@@ -86,7 +119,9 @@ def main(scratch):
     written = sorted(tests.glob("*.cpp"))
     with ThreadPoolExecutor() as pool:
         trapped = sum(pool.map(lambda test: replayed(test, project), written))
-    expect(len(written) > 30 and trapped >= len(written) - 2, f"{trapped} of {len(written)} tests trap")
+    # Compiled code does not notice the reads of variables without a value.
+    unnoticed = (CORPUS / "cases").read_text().count("check cpp.uninitialized-read")
+    expect(len(written) > 30 and trapped >= len(written) - unnoticed, f"{trapped} of {len(written)} tests trap")
     print(f"{len(written)} tests written in C++: {trapped} trap, as they should")
 
     # Only a full proof counts as success.

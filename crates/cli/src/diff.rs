@@ -68,12 +68,12 @@ impl Diff {
                     equivalent += 1;
                     println!("{:<12} {name}", "equivalent");
                 }
-                Some(Difference::Differs { inputs: found, old: a, new: b }) => {
+                Some(Difference::Differs { inputs: found, old: a }) => {
                     differ += 1;
                     println!("{:<12} {name}", "differs");
                     println!("    for {}", inputs(&found));
                     println!("    the old one {}", ending(&old, &a));
-                    println!("    the new one {}", ending(&new, &b));
+                    println!("    the new one {}", ending(&new, &found.end));
                 }
                 Some(Difference::Unknown(reason)) => {
                     open += 1;
@@ -127,13 +127,18 @@ fn code(package: &Package, program: &Program) -> HashMap<String, Option<[u8; 32]
     found
 }
 
-fn ending(package: &Package, end: &End) -> String {
+pub fn ending(package: &Package, end: &End) -> String {
     match end {
         End::Returned(value) => format!("returns {value}"),
         End::Raised { kind, payload } => format!("raises {kind} with {payload}"),
         End::Failed { check, source } => {
             format!("fails the check {check} at {}", place(package, *source))
         }
+        End::Unmet { callee, condition, source } => format!(
+            "does not meet condition {} of {callee} at {}",
+            condition + 1,
+            place(package, *source)
+        ),
         End::Impossible => "cannot run".into(),
         End::Unsupported(what) => format!("cannot be run: {what}"),
     }

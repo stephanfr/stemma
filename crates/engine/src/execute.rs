@@ -2,14 +2,16 @@
 //! Where paths meet, their values are merged under the conditions that lead
 //! there.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use stemma_core::ast::*;
 use stemma_solver::z3::ast::{Bool, Int};
+use stemma_spec::checked::{Contract, Outcome};
 
 use crate::check::Options;
+use crate::contract::{self, Contracts};
 use crate::encode::{self, Term, bv};
-use crate::interpret::{Site, statement_name};
+use crate::interpret::{Site, payload, promise, statement_name};
 
 /// Something the engine cannot handle, which makes the function unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,24 @@ pub enum What {
     Check(String),
     /// The function ends with an exception that no contract allows.
     Raises(String),
+    /// A call meets a condition that the callee's contract requires.
+    Requires {
+        callee: String,
+        /// Counted from 0.
+        condition: usize,
+    },
+    /// The function does what this case of its contract says. Counted from 0.
+    Case(usize),
+}
+
+/// What a value is that nothing determines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Free {
+    Havoc,
+    /// The result of a call, as far as the callee's contract leaves it open.
+    Result(String),
+    /// What the call raises.
+    Raised(String),
 }
 
 /// The ways a program can end, each with the condition for it.
@@ -63,7 +83,10 @@ pub struct Execution<'a> {
     /// the paths that reach it.
     pub facts: Vec<Bool>,
     pub obligations: Vec<Obligation>,
-    pub choices: Vec<(Site, Term)>,
+    pub choices: Vec<(Site, Free, Term)>,
+    contracts: &'a Contracts<'a>,
+    /// The functions whose contracts were used instead of their code.
+    pub relies_on: BTreeSet<String>,
     /// The assumptions met, with their reasons and places.
     pub assumptions: Vec<(AssumeReason, String, u32)>,
     path: Vec<(String, usize)>,
@@ -95,7 +118,7 @@ pub fn programs_by_view(package: &Package) -> HashMap<(&str, bool), &Program> {
 }
 
 impl<'a> Execution<'a> {
-    pub fn new(package: &'a Package, options: &'a Options) -> Self {
+    pub fn new(package: &'a Package, contracts: &'a Contracts<'a>, options: &'a Options) -> Self {
         Execution {
             package,
             options,
@@ -103,6 +126,8 @@ impl<'a> Execution<'a> {
             facts: vec![],
             obligations: vec![],
             choices: vec![],
+            contracts,
+            relies_on: BTreeSet::new(),
             assumptions: vec![],
             path: vec![],
             active: vec![],
@@ -149,7 +174,7 @@ impl<'a> Execution<'a> {
                         let term = Term::fresh(target, ty, self.package);
                         let term = term.map_err(|r| at(Some(source), r))?;
                         let site = (self.path.clone(), block.name.clone(), i);
-                        self.choices.push((site, term.clone()));
+                        self.choices.push((site, Free::Havoc, term.clone()));
                         state.variables.insert(target, term);
                     }
                     StatementKind::Assert { condition, check } => {
@@ -174,19 +199,29 @@ impl<'a> Execution<'a> {
                         };
                         let args = args.iter().map(|a| eval(&state, a)).collect::<Run<_>>()?;
                         let safety = program.view != View::Contract;
-                        let callee = self.programs.get(&(name.as_str(), safety)).copied();
-                        let Some(callee) = callee else {
-                            let reason = self.no_program(name);
-                            return Err(at(Some(source), reason));
-                        };
-                        if self.active.contains(&name.as_str()) {
-                            return Err(at(Some(source), format!("a recursive call of {name}")));
-                        }
-                        if self.active.len() > self.options.depth {
-                            return Err(at(Some(source), "calls nested too deeply".into()));
-                        }
                         self.path.push((block.name.clone(), i));
-                        let exits = self.run(callee, args, state.when.clone())?;
+                        let (exits, returns) =
+                            if let Some(&promised) = self.contracts.get(name.as_str()) {
+                                let here = (program.instance.as_str(), source);
+                                let exits = self.promised(promised, args, &state.when, here);
+                                (exits.map_err(|r| at(Some(source), r))?, &promised.returns)
+                            } else {
+                                let callee = self.programs.get(&(name.as_str(), safety)).copied();
+                                let Some(callee) = callee else {
+                                    let reason = self.no_program(name);
+                                    return Err(at(Some(source), reason));
+                                };
+                                if self.active.contains(&name.as_str()) {
+                                    return Err(at(
+                                        Some(source),
+                                        format!("a recursive call of {name}"),
+                                    ));
+                                }
+                                if self.active.len() > self.options.depth {
+                                    return Err(at(Some(source), "calls nested too deeply".into()));
+                                }
+                                (self.run(callee, args, state.when.clone())?, &callee.returns)
+                            };
                         self.path.pop();
 
                         if !exits.raised.is_empty() {
@@ -215,7 +250,7 @@ impl<'a> Execution<'a> {
                                 // block is still read to its end.
                                 state.when = Bool::from_bool(false);
                                 if let Some(target) = target {
-                                    let term = Term::fresh(target, &callee.returns, self.package);
+                                    let term = Term::fresh(target, returns, self.package);
                                     let term = term.map_err(|r| at(Some(source), r))?;
                                     state.variables.insert(target, term);
                                 }
@@ -259,7 +294,7 @@ impl<'a> Execution<'a> {
                         go(block, &hit);
                         none.push(hit.not());
                     }
-                    go(otherwise, &Bool::and(&none));
+                    go(otherwise, &encode::all(&none));
                 }
                 EndingKind::Return(e) => returned.push((state.when.clone(), eval(&state, e)?)),
                 EndingKind::Raise { kind, payload } => raised.push(Raised {
@@ -287,6 +322,58 @@ impl<'a> Execution<'a> {
             (Bool::or(&[a, b]), value)
         });
         Ok(Exits { returned, raised })
+    }
+
+    /// A call of a function with a contract. The code is not looked at, so a
+    /// function may also call itself: if every call it makes keeps the contract,
+    /// then so does it, whenever it returns.
+    fn promised(
+        &mut self,
+        contract: &Contract,
+        args: Vec<Term>,
+        when: &Bool,
+        (instance, source): (&str, u32),
+    ) -> encode::Encoded<Exits> {
+        let callee = &contract.instance;
+        self.relies_on.insert(callee.clone());
+        for (condition, (_, t)) in contract.requires.iter().enumerate() {
+            let met = contract::truth(t, &args);
+            self.obligations.push(Obligation {
+                fails: Bool::and(&[when, &met.not()]),
+                facts: self.facts.len(),
+                what: What::Requires { callee: callee.clone(), condition },
+                instance: instance.into(),
+                source,
+            });
+            self.facts.push(when.implies(&met));
+        }
+        let result = Term::fresh("result", &contract.returns, self.package)?;
+        let free = Free::Result(callee.clone());
+        self.choices.push((promise(&self.path, 0), free, result.clone()));
+        let mut raised = vec![];
+        for (i, case) in contract.cases.iter().enumerate() {
+            let applies = Bool::and(&[when, &contract::truth(&case.when, &args)]);
+            match &case.outcome {
+                Outcome::Unspecified => {}
+                Outcome::Returns(v) => {
+                    let value = contract::value(v, &args);
+                    self.facts.push(applies.implies(result.equals(&value)));
+                }
+                Outcome::Raises(kind) => {
+                    let ty = payload(self.package, callee, kind);
+                    let payload = Term::fresh("raised", ty, self.package)?;
+                    let free = Free::Raised(callee.clone());
+                    self.choices.push((promise(&self.path, i + 1), free, payload.clone()));
+                    raised.push(Raised { when: applies, kind: kind.clone(), payload, source });
+                }
+            }
+        }
+        let mut returns = when.clone();
+        if !raised.is_empty() {
+            let any: Vec<Bool> = raised.iter().map(|r| r.when.clone()).collect();
+            returns = Bool::and(&[when, &Bool::or(&any).not()]);
+        }
+        Ok(Exits { returned: Some((returns, result)), raised })
     }
 
     /// Why a function has no program: the gap says it better than "missing".
@@ -384,7 +471,7 @@ fn eval(state: &State, e: &Expr) -> encode::Encoded<Term> {
         }
         Expr::RaisedIs(kind) => {
             let these = state.raised.iter().filter(|r| r.kind == *kind);
-            Term::Bool(Bool::or(&these.map(|r| r.when.clone()).collect::<Vec<_>>()))
+            Term::Bool(encode::any(&these.map(|r| r.when.clone()).collect::<Vec<_>>()))
         }
         Expr::RaisedValue(kind) => {
             let these = state.raised.iter().filter(|r| r.kind == *kind);

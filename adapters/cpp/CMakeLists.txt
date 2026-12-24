@@ -31,7 +31,7 @@ if(NOT LLVM_PACKAGE_VERSION MATCHES "^${PIN_LLVM_VERSION}(\\.|$)")
 endif()
 
 add_executable(stemma-adapter-cpp
-  src/main.cpp src/compile.cpp src/ingest.cpp src/programs.cpp src/replay.cpp
+  src/main.cpp src/classes.cpp src/compile.cpp src/ingest.cpp src/programs.cpp src/replay.cpp
   src/run.cpp src/source_text.cpp src/translate.cpp src/translation_unit.cpp)
 target_include_directories(stemma-adapter-cpp SYSTEM PRIVATE
   ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})

@@ -7,6 +7,7 @@
 #include <clang/Basic/SourceManager.h>
 #include <llvm/IR/Function.h>
 
+#include "classes.h"
 #include "core.pb.h"
 #include "source_text.h"
 
@@ -26,6 +27,14 @@ struct FunctionInfo {
   /// The result is a class. Clang marks results of functions with C linkage in
   /// no way, so the code alone cannot tell.
   bool returns_class = true;
+  /// One for each parameter of the compiled function, or none if they do not
+  /// match those in the source.
+  struct Parameter {
+    std::string name;
+    std::optional<SmallClass> small;
+  };
+  std::vector<Parameter> parameters;
+  std::optional<SmallClass> small_result;
   /// Where it is written, for code without debug information.
   core::v0::Location location;
 };

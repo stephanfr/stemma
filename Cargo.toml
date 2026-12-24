@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 stemma-core = { path = "crates/core" }
 stemma-engine = { path = "crates/engine" }
+stemma-spec = { path = "crates/spec" }
 stemma-solver = { path = "crates/solver" }
 stemma-store = { path = "crates/store" }
 clap = { version = "=4.6.10", features = ["derive"] }

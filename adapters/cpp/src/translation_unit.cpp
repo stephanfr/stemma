@@ -172,6 +172,15 @@ public:
     return " in " + main;
   }
 
+  /// A small class with its record type, which this adds to the package.
+  std::optional<SmallClass> small(clang::QualType type) {
+    auto found = small_class(type, context);
+    if (found)
+      found->type = record_type(
+          *type.getCanonicalType()->getAsCXXRecordDecl()->getDefinition());
+    return found && !found->type.empty() ? found : std::nullopt;
+  }
+
 private:
   static bool is_lambda(const clang::RecordDecl *record) {
     const auto *c = llvm::dyn_cast<clang::CXXRecordDecl>(record);
@@ -581,7 +590,8 @@ private:
 };
 
 /// What the translator needs to know about a function's declaration.
-FunctionInfo describe(const clang::FunctionDecl *decl, const Reader &reader,
+FunctionInfo describe(const clang::FunctionDecl *decl,
+                      const llvm::Function &compiled, Reader &reader,
                       const clang::PrintingPolicy &policy, FileNames &files) {
   FunctionInfo info;
   llvm::raw_string_ostream name(info.name);
@@ -602,6 +612,12 @@ FunctionInfo describe(const clang::FunctionDecl *decl, const Reader &reader,
       range.isValid())
     info.location = location(range, context.getSourceManager(), files);
   info.returns_class = decl->getReturnType()->isRecordType();
+  const Passing passed = passing(*decl, compiled);
+  for (const Passing::Parameter &p : passed.parameters)
+    info.parameters.push_back(
+        {p.name, p.small ? reader.small(*p.small) : std::nullopt});
+  if (passed.result)
+    info.small_result = reader.small(*passed.result);
   info.unchecked = decl->hasAttr<clang::NoSanitizeAttr>() ||
                    source->hasAttr<clang::NoSanitizeAttr>();
   info.has_open_enum =
@@ -649,7 +665,7 @@ TranslationUnit read_translation_unit(const CompileCommand &command,
           const std::string mangled = f.getName().str();
           if (const auto *decl = llvm::dyn_cast_or_null<clang::FunctionDecl>(
                   generator.GetDeclForMangledName(mangled)))
-            info = describe(decl, reader, policy, files);
+            info = describe(decl, f, reader, policy, files);
           info.instance = instance_id(f, main_file);
           infos[mangled] = info;
           if (f.isDeclaration())

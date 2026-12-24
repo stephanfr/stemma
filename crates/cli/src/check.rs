@@ -1,14 +1,19 @@
 //! `stemma check`: proves the checks in a package's functions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clap::Args;
 use stemma_core::ast::{Package, Program};
-use stemma_engine::{Counterexample, Finding, Options, Outcome, Report, Verdict, What, check};
+use stemma_engine::{
+    Contracts, Counterexample, Finding, Free, Options, Outcome, Report, Verdict, What, check,
+};
+use stemma_spec::checked;
 
+use crate::diff::ending;
 use crate::replay::Replay;
+use crate::specs::Specs;
 use crate::{Result, files};
 
 #[derive(Args)]
@@ -22,6 +27,9 @@ pub struct Check {
     /// List every function, not only those that fail
     #[arg(long)]
     all: bool,
+    /// A chapter with contracts and definitions. Can be given more than once
+    #[arg(long = "spec", value_name = "FILE")]
+    specs: Vec<PathBuf>,
     #[command(flatten)]
     replay: Replay,
 }
@@ -29,7 +37,8 @@ pub struct Check {
 impl Check {
     pub fn run(self) -> Result {
         let (package, _) = files::package(&self.package)?;
-        let programs = match &self.function {
+        let specs = Specs::read(&self.specs, &package)?;
+        let mut programs = match &self.function {
             Some(wanted) => find(&package, wanted),
             None => package.programs.iter().collect(),
         };
@@ -52,19 +61,50 @@ impl Check {
         }
 
         let options = Options { cross_check: self.cross_check, ..Options::default() };
-        let reports = check_all(&package, &programs, &options);
-        let mut counts = [0usize; 4];
+        if !specs.examine(&package, &options) {
+            println!("nothing is proved with contracts that are wrong themselves");
+            return Ok(false);
+        }
+        let contracts = specs.by_instance();
+        let mut reports = check_all(&package, &programs, &contracts, &options);
+        // A proof counts only if the contracts it relies on are proved as well.
+        loop {
+            let known: HashSet<&str> = programs.iter().map(|p| p.instance.as_str()).collect();
+            let relied: HashSet<&str> =
+                reports.iter().flat_map(|r| &r.relies_on).map(String::as_str).collect();
+            let more: Vec<&Program> = package
+                .programs
+                .iter()
+                .filter(|p| relied.contains(&*p.instance) && !known.contains(&*p.instance))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            reports.extend(check_all(&package, &more, &contracts, &options));
+            programs.extend(more);
+        }
+        let open = unproved(&package, &reports, &contracts);
+        let mut counts = [0usize; 5];
         let mut tests = 0;
         let details = self.all || self.function.is_some();
         for (program, report) in programs.iter().zip(&reports) {
             counts[report.verdict as usize] += 1;
             let refuted = matches!(report.verdict, Verdict::Refuted | Verdict::Unknown);
-            if !details && !refuted {
+            let contract = contracts.get(program.instance.as_str());
+            if !details && !refuted && contract.is_none() && !open.contains(&*program.instance) {
                 continue;
             }
             println!("{:<12} {}", word(report.verdict), display_name(&package, program));
-            for line in describe(&package, report) {
+            for line in describe(&package, report, &specs) {
                 println!("    {line}");
+            }
+            for case in contract.iter().flat_map(|c| &c.cases) {
+                if case.outcome == checked::Outcome::Unspecified {
+                    println!("    left open by {}", specs.place(&program.instance, case.at));
+                }
+            }
+            for callee in report.relies_on.iter().filter(|c| open.contains(c.as_str())) {
+                println!("    counts only if {callee} keeps its contract, which is not proved");
             }
             for finding in &report.findings {
                 let (Outcome::Refuted(c), What::Check(check)) = (&finding.outcome, &finding.what)
@@ -84,12 +124,19 @@ impl Check {
                 reasons.iter().for_each(|reason| println!("    {reason}"));
             }
         }
-        let [proved, refuted, unknown, unsupported] = counts;
+        for (file, at, function) in &specs.untranslated {
+            println!("{file}:{}: {function} is not translated, so nothing is proved", at.line);
+        }
+        let [proved, refuted, unknown, unsupported, assumed] = counts;
+        let assumed_text = if assumed > 0 { format!(", {assumed} assumed") } else { String::new() };
         println!(
-            "{proved} proved, {refuted} refuted, {unknown} unknown, {} unsupported",
+            "{proved} proved, {refuted} refuted, {unknown} unknown, {} unsupported{assumed_text}",
             unsupported + gaps.len()
         );
-        Ok(proved == reports.len() && gaps.is_empty())
+        Ok(proved + assumed == reports.len()
+            && gaps.is_empty()
+            && open.is_empty()
+            && specs.untranslated.is_empty())
     }
 }
 
@@ -137,8 +184,42 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) 
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-pub fn check_all(package: &Package, programs: &[&Program], options: &Options) -> Vec<Report> {
-    in_parallel(programs, |program| check(package, program, options))
+pub fn check_all(
+    package: &Package,
+    programs: &[&Program],
+    contracts: &Contracts,
+    options: &Options,
+) -> Vec<Report> {
+    in_parallel(programs, |program| check(package, program, contracts, options))
+}
+
+/// The functions for which something is still open: those not proved, and those
+/// that rely on the contract of such a function.
+fn unproved<'a>(
+    package: &'a Package,
+    reports: &'a [Report],
+    contracts: &Contracts<'a>,
+) -> HashSet<&'a str> {
+    let done = |r: &&Report| matches!(r.verdict, Verdict::Proved | Verdict::Assumed);
+    let mut open: HashSet<&str> =
+        reports.iter().filter(|r| !done(r)).map(|r| r.instance.as_str()).collect();
+    let translated = |name: &str| package.programs.iter().any(|p| p.instance == name);
+    open.extend(
+        contracts.iter().filter(|(i, c)| c.assumed.is_none() && !translated(i)).map(|c| c.0),
+    );
+    loop {
+        let relies = |r: &&Report| r.relies_on.iter().any(|c| open.contains(c.as_str()));
+        let more: Vec<&str> = reports
+            .iter()
+            .filter(relies)
+            .map(|r| r.instance.as_str())
+            .filter(|i| !open.contains(i))
+            .collect();
+        if more.is_empty() {
+            return open;
+        }
+        open.extend(more);
+    }
 }
 
 fn word(verdict: Verdict) -> &'static str {
@@ -147,6 +228,7 @@ fn word(verdict: Verdict) -> &'static str {
         Verdict::Refuted => "refuted",
         Verdict::Unknown => "unknown",
         Verdict::Unsupported => "unsupported",
+        Verdict::Assumed => "assumed",
     }
 }
 
@@ -161,36 +243,56 @@ pub fn inputs(counterexample: &Counterexample) -> String {
         .iter()
         .map(|(p, value)| format!("{} = {value}", p.source_name.as_deref().unwrap_or(&p.name)));
     let mut all: Vec<_> = named.collect();
-    for ((_, block, _), value) in &counterexample.choices {
-        all.push(format!("an arbitrary value in {block} = {value}"));
+    for (free, value) in &counterexample.choices {
+        all.push(match free {
+            Free::Havoc => format!("an arbitrary value = {value}"),
+            Free::Result(callee) => format!("the result of {callee} = {value}"),
+            Free::Raised(callee) => format!("what {callee} raises = {value}"),
+        });
     }
     if all.is_empty() { "every run".into() } else { all.join(", ") }
 }
 
-fn describe(package: &Package, report: &Report) -> Vec<String> {
+fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
     let mut lines = vec![];
     if let Some(unsupported) = &report.unsupported {
         let at = unsupported.source.map(|s| place(package, s) + ": ").unwrap_or_default();
         lines.push(format!("{at}{}", unsupported.reason));
     }
+    let contracts = specs.by_instance();
     for Finding { what, instance, source, outcome } in &report.findings {
-        let what = match what {
+        let mut at = place(package, *source);
+        let text = match what {
             What::Check(id) => {
                 let check = package.checks.iter().find(|c| c.id == *id);
                 format!("{} ({id})", check.map_or("", |c| &c.description))
             }
+            What::Raises(kind) if contracts.contains_key(report.instance.as_str()) => {
+                format!("Only what the contract allows is raised ({kind})")
+            }
             What::Raises(kind) => format!("No exception leaves the function ({kind})"),
+            What::Requires { callee, condition } => {
+                let required = contracts[callee.as_str()].requires[*condition].0;
+                format!("The call meets what {} requires", specs.place(callee, required))
+            }
+            What::Case(i) => {
+                at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);
+                "The function does what this case says".to_string()
+            }
         };
         let within = match *instance == report.instance {
             true => String::new(),
             false => format!(", in {instance}"),
         };
-        let head = format!("{}{within}: {what}", place(package, *source));
+        let head = format!("{at}{within}: {text}");
         match outcome {
             Outcome::Proved => {}
             Outcome::Refuted(c) => {
                 lines.push(head);
                 lines.push(format!("  is false for {}", inputs(c)));
+                if matches!(what, What::Case(_)) {
+                    lines.push(format!("  where it {}", ending(package, &c.end)));
+                }
             }
             Outcome::Unknown(reason) => {
                 lines.push(head);

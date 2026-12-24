@@ -7,6 +7,7 @@ mod ingest;
 mod json;
 mod replay;
 mod show;
+mod specs;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,7 +32,8 @@ enum Command {
     Anchors(anchors::Anchors),
     /// Print a function's source lines beside the code compiled from them
     Show(show::Show),
-    /// Prove that the checks in a package's functions cannot fail
+    /// Prove that the checks in a package's functions cannot fail, and that the
+    /// functions keep their contracts
     Check(check::Check),
     /// Prove that two versions of a function do the same, or show where they differ
     Diff(diff::Diff),

@@ -6,6 +6,7 @@
 #include <clang/Lex/Lexer.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DebugProgramInstruction.h>
 #include <llvm/IR/Dominators.h>
@@ -298,6 +299,12 @@ private:
     return std::nullopt;
   }
 
+  ir::Type record(const SmallClass &small) {
+    ir::Type t;
+    t.set_rec(small.type);
+    return t;
+  }
+
   /// A parameter or result. Clang marks those that must have a value. An
   /// integer that is not marked carries the bytes of a class.
   std::optional<ir::Type> passed(const llvm::Type &t, bool must_have_value,
@@ -307,6 +314,13 @@ private:
       return std::nullopt;
     }
     return type(t, what, where);
+  }
+
+  static const SmallClass *small_parameter(const FunctionInfo &about,
+                                           unsigned number) {
+    if (number >= about.parameters.size() || !about.parameters[number].small)
+      return nullptr;
+    return &*about.parameters[number].small;
   }
 
   std::optional<ir::Declaration> declaration(const llvm::Function &f,
@@ -319,17 +333,22 @@ private:
       const std::string what = whose + "parameter " +
                                (a.hasName() ? "`" + a.getName().str() + "`"
                                             : std::to_string(a.getArgNo() + 1));
-      if (const auto t =
-              passed(*a.getType(), a.hasAttribute(llvm::Attribute::NoUndef),
-                     what, where))
+      if (const SmallClass *small = small_parameter(about, a.getArgNo()))
+        *d.add_params() = record(*small);
+      else if (const auto t = passed(*a.getType(),
+                                     a.hasAttribute(llvm::Attribute::NoUndef),
+                                     what, where))
         *d.add_params() = *t;
       else
         complete = false;
     }
-    if (const auto t = passed(*f.getReturnType(),
-                              f.hasRetAttribute(llvm::Attribute::NoUndef) ||
-                                  !about.returns_class,
-                              whose + "result", where))
+    if (about.small_result)
+      *d.mutable_returns() = record(*about.small_result);
+    else if (const auto t =
+                 passed(*f.getReturnType(),
+                        f.hasRetAttribute(llvm::Attribute::NoUndef) ||
+                            !about.returns_class,
+                        whose + "result", where))
       *d.mutable_returns() = *t;
     else
       complete = false;
@@ -353,7 +372,11 @@ private:
       ir::Variable &param = *result.program.add_params();
       param.set_name(name_of(a));
       *param.mutable_type() = found->params(static_cast<int>(a.getArgNo()));
-      param.set_source_name(a.getName().str());
+      const SmallClass *small = small_parameter(result.info, a.getArgNo());
+      param.set_source_name(small ? result.info.parameters[a.getArgNo()].name
+                                  : a.getName().str());
+      if (small)
+        parts[&a] = parts_of(name_of(a), *small);
     }
     *result.program.mutable_returns() = found->returns();
     *result.program.mutable_raises() = found->raises();
@@ -436,7 +459,10 @@ private:
       cases.set_else_(name_of(*choice->getDefaultDest()));
     } else if (const auto *back = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
       if (const llvm::Value *value = back->getReturnValue())
-        *end.mutable_return_() = operand(*value, i);
+        *end.mutable_return_() =
+            result.info.small_result
+                ? whole(*value, *result.info.small_result, i)
+                : operand(*value, i);
       else
         end.mutable_return_()->set_op(ir::OP_UNIT);
     } else if (llvm::isa<llvm::UnreachableInst>(i)) {
@@ -452,6 +478,12 @@ private:
 
   /// A check of Clang's: an assertion, and on to the next block.
   void guarded(const Guard &found, const llvm::Instruction &i, uint32_t where) {
+    if (const auto known = known_value(*found.condition);
+        known && known->isOne()) {
+      current->mutable_ending()->set_source(where);
+      current->mutable_ending()->set_goto_(name_of(*found.next));
+      return;
+    }
     const std::vector<std::string> known = checks_of_trap(found.trap);
     const bool assumption = known == std::vector<std::string>{"cpp.assumption"};
     const auto assumed = [](const llvm::User *user) {
@@ -535,6 +567,14 @@ private:
   }
 
   ir::Expr operand(const llvm::Value &value, const llvm::Instruction &user) {
+    if (const auto known = known_value(value))
+      return value.getType()->isIntegerTy(1) ? boolean(known->isOne())
+                                             : bits(*known);
+    if (parts.contains(&value)) {
+      gap("cpp.class-value", "it uses the bytes of a class as a number",
+          source(user));
+      return {};
+    }
     if (const llvm::ConstantInt *known = constant(&value))
       return value.getType()->isIntegerTy(1) ? boolean(known->isOne())
                                              : bits(known->getValue());
@@ -550,6 +590,8 @@ private:
   void instruction(const llvm::Instruction &i) {
     if (llvm::isa<llvm::PHINode>(i))
       return; // assigned by the blocks before it
+    if (about_place(i))
+      return;
     if (const auto *a = llvm::dyn_cast<llvm::AllocaInst>(&i))
       return local(*a);
     if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
@@ -560,6 +602,9 @@ private:
       return this->load(*load);
     if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&i))
       return this->store(*store);
+    if (const auto *cast = llvm::dyn_cast<llvm::CastInst>(&i);
+        cast && resized(*cast))
+      return;
     if (llvm::isa<llvm::LandingPadInst>(i))
       return gap("cpp.exception", "it handles an exception", source(i));
     if (i.mayReadOrWriteMemory() || llvm::isa<llvm::GetElementPtrInst>(i))
@@ -779,17 +824,21 @@ private:
   /// Whether one store comes before every read, and no read can follow the
   /// beginning or end of the variable's life without that store in between.
   /// Then no flag is needed.
+  struct Accesses {
+    std::vector<const llvm::Instruction *> stores, loads, lifetimes;
+  };
   bool always_written(const llvm::AllocaInst &a) const {
-    std::vector<const llvm::Instruction *> loads, lifetimes;
-    std::vector<const llvm::StoreInst *> stores;
-    for (const llvm::User *user : a.users()) {
-      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user))
-        stores.push_back(store);
-      else
-        (llvm::isa<llvm::LoadInst>(user) ? loads : lifetimes)
-            .push_back(llvm::cast<llvm::Instruction>(user));
-    }
-    return llvm::any_of(stores, [&](const llvm::StoreInst *store) {
+    Accesses all;
+    for (const llvm::User *user : a.users())
+      (llvm::isa<llvm::StoreInst>(user)  ? all.stores
+       : llvm::isa<llvm::LoadInst>(user) ? all.loads
+                                         : all.lifetimes)
+          .push_back(llvm::cast<llvm::Instruction>(user));
+    return always_written(all);
+  }
+  bool always_written(const Accesses &all) const {
+    const auto &[stores, loads, lifetimes] = all;
+    return llvm::any_of(stores, [&](const llvm::Instruction *store) {
       return llvm::all_of(loads,
                           [&](const llvm::Instruction *load) {
                             return dominators.dominates(store, load);
@@ -805,6 +854,8 @@ private:
 
   void local(const llvm::AllocaInst &a) {
     const uint32_t where = source(a);
+    if (class_variable(&a))
+      return declare_fields(a, where);
     if (!is_simple(a)) {
       const auto found = source_names.find(&a);
       return gap("cpp.memory",
@@ -835,6 +886,8 @@ private:
   }
 
   void load(const llvm::LoadInst &i) {
+    if (const auto at = place_of(i.getPointerOperand()))
+      return load_fields(i, *at);
     const auto *a = llvm::dyn_cast<llvm::AllocaInst>(i.getPointerOperand());
     if (!a || !is_simple(*a))
       return gap("cpp.memory", "it reads memory", source(i));
@@ -844,12 +897,468 @@ private:
   }
 
   void store(const llvm::StoreInst &i) {
+    if (const auto at = place_of(i.getPointerOperand()))
+      return store_fields(i, *at);
     const auto *a = llvm::dyn_cast<llvm::AllocaInst>(i.getPointerOperand());
     if (!a || !is_simple(*a))
       return gap("cpp.memory", "it writes memory", source(i));
     assign(name_of(*a), operand(*i.getValueOperand(), i), source(i));
     if (const auto flag = flags.find(a); flag != flags.end())
       assign(flag->second, boolean(true), source(i));
+  }
+
+  // Classes made of integers. A variable of such a class, whose address is only
+  // used to reach its fields, becomes one variable for each field.
+
+  /// Bits of a value that hold a field.
+  struct Part {
+    uint64_t offset, width;
+    ir::Expr value;
+  };
+
+  struct Slot {
+    /// In bits, from the start of the variable.
+    uint64_t offset, width;
+    std::string name, flag;
+    Accesses accesses;
+  };
+  struct ClassVariable {
+    const llvm::AllocaInst *memory;
+    /// In bits.
+    uint64_t size;
+    std::vector<Slot> slots;
+
+    std::vector<std::pair<uint64_t, uint64_t>> layout() const {
+      std::vector<std::pair<uint64_t, uint64_t>> all;
+      for (const Slot &slot : slots)
+        all.emplace_back(slot.offset, slot.width);
+      return all;
+    }
+    Slot *exactly(uint64_t offset, uint64_t width) {
+      const auto found = llvm::find_if(slots, [&](const Slot &slot) {
+        return slot.offset == offset && slot.width == width;
+      });
+      return found == slots.end() ? nullptr : &*found;
+    }
+    /// The fields in a range of bits, or nothing if it cuts one in two.
+    std::optional<std::vector<Slot *>> inside(uint64_t offset, uint64_t width) {
+      std::vector<Slot *> found;
+      for (Slot &slot : slots) {
+        const uint64_t end = slot.offset + slot.width;
+        if (end <= offset || slot.offset >= offset + width)
+          continue;
+        if (slot.offset < offset || end > offset + width)
+          return std::nullopt;
+        found.push_back(&slot);
+      }
+      return found;
+    }
+  };
+  struct Place {
+    ClassVariable *variable;
+    /// In bits.
+    uint64_t offset;
+  };
+
+  /// The variable and constant offset that a pointer is made of.
+  std::pair<const llvm::AllocaInst *, uint64_t>
+  base_of(const llvm::Value *pointer) const {
+    const llvm::DataLayout &layout = function.getDataLayout();
+    llvm::APInt offset(layout.getIndexTypeSizeInBits(pointer->getType()), 0);
+    const auto *a = llvm::dyn_cast<llvm::AllocaInst>(
+        pointer->stripAndAccumulateInBoundsConstantOffsets(layout, offset));
+    if (!a || offset.isNegative() || offset.getActiveBits() > 32)
+      return {nullptr, 0};
+    return {a, offset.getZExtValue() * 8};
+  }
+
+  std::optional<Place> place_of(const llvm::Value *pointer) {
+    const auto [a, offset] = base_of(pointer);
+    ClassVariable *variable = class_variable(a);
+    if (!variable)
+      return std::nullopt;
+    return Place{variable, offset};
+  }
+
+  /// Null if the variable is not of such a class, or its address is used for
+  /// anything else.
+  ClassVariable *class_variable(const llvm::AllocaInst *a) {
+    if (!a)
+      return nullptr;
+    const auto [known, added] = class_variables.try_emplace(a);
+    if (added) {
+      std::optional<ClassVariable> found = fields_of(*a);
+      if (found && !uses(*a, *found))
+        found.reset();
+      known->second = std::move(found);
+    }
+    return known->second ? &*known->second : nullptr;
+  }
+
+  /// The fields, without a look at the uses.
+  std::optional<ClassVariable> fields_of(const llvm::AllocaInst &a) const {
+    if (a.isArrayAllocation() || !a.isStaticAlloca())
+      return std::nullopt;
+    const llvm::DataLayout &layout = function.getDataLayout();
+    ClassVariable variable{
+        &a, layout.getTypeSizeInBits(a.getAllocatedType()).getFixedValue(), {}};
+    if (auto *type = llvm::dyn_cast<llvm::StructType>(a.getAllocatedType())) {
+      const llvm::StructLayout *places = layout.getStructLayout(type);
+      for (unsigned i = 0; i < type->getNumElements(); ++i) {
+        const llvm::Type &held = *type->getElementType(i);
+        if (!held.isIntegerTy()) {
+          // Clang adds padding at the end as an array of bytes. If it is a
+          // field of the source after all, then any use of it is a gap.
+          const auto *bytes = llvm::dyn_cast<llvm::ArrayType>(&held);
+          if (bytes && bytes->getElementType()->isIntegerTy(8) &&
+              i + 1 == type->getNumElements())
+            continue;
+          return std::nullopt;
+        }
+        if (held.getIntegerBitWidth() % 8)
+          return std::nullopt;
+        variable.slots.push_back({places->getElementOffsetInBits(i),
+                                  held.getIntegerBitWidth(),
+                                  {},
+                                  {},
+                                  {}});
+      }
+      return variable.slots.empty() ? std::nullopt : std::optional(variable);
+    }
+    if (!a.getAllocatedType()->isIntegerTy())
+      return std::nullopt;
+    // Clang copies a class to an integer before it passes it on, if the two
+    // differ in size.
+    for (const llvm::User *user : a.users())
+      if (const auto *copy = llvm::dyn_cast<llvm::MemCpyInst>(user);
+          copy && copy->getRawDest() == &a) {
+        const auto [from, offset] = base_of(copy->getRawSource());
+        if (!from || offset || !from->getAllocatedType()->isStructTy())
+          return std::nullopt;
+        auto source = fields_of(*from);
+        if (!source ||
+            source->slots.back().offset + source->slots.back().width >
+                variable.size)
+          return std::nullopt;
+        variable.slots = source->slots;
+        return variable;
+      }
+    return std::nullopt;
+  }
+
+  /// Looks at all uses of a variable's address and lists the accesses to each
+  /// field. Returns false if some use is not one the translation covers.
+  bool uses(const llvm::AllocaInst &a, ClassVariable &variable) const {
+    std::vector<const llvm::Value *> pointers = {&a};
+    const auto range = [&](uint64_t offset, uint64_t width,
+                           std::vector<const llvm::Instruction *> Accesses::*to,
+                           const llvm::Instruction &i) {
+      const auto found = variable.inside(offset, width);
+      if (!found || found->empty() || offset + width > variable.size)
+        return false;
+      for (Slot *slot : *found)
+        (slot->accesses.*to).push_back(&i);
+      return true;
+    };
+    while (!pointers.empty()) {
+      const llvm::Value *pointer = pointers.back();
+      pointers.pop_back();
+      const uint64_t offset = base_of(pointer).second;
+      if (base_of(pointer).first != &a || offset >= variable.size)
+        return false;
+      for (const llvm::User *user : pointer->users()) {
+        if (llvm::isa<llvm::GetElementPtrInst>(user)) {
+          pointers.push_back(user);
+        } else if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+          if (!load->isSimple() || !load->getType()->isIntegerTy() ||
+              load->hasMetadata(llvm::LLVMContext::MD_range) ||
+              !range(offset, load->getType()->getIntegerBitWidth(),
+                     &Accesses::loads, *load))
+            return false;
+        } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+          const llvm::Type &type = *store->getValueOperand()->getType();
+          if (!store->isSimple() || store->getValueOperand() == pointer ||
+              !type.isIntegerTy() ||
+              !range(offset, type.getIntegerBitWidth(), &Accesses::stores,
+                     *store))
+            return false;
+        } else if (const auto *copy = llvm::dyn_cast<llvm::MemCpyInst>(user)) {
+          if (!copies(*copy, variable))
+            return false;
+          for (Slot &slot : variable.slots)
+            (base_of(copy->getRawDest()).first == &a ? slot.accesses.stores
+                                                     : slot.accesses.loads)
+                .push_back(copy);
+        } else if (const auto *call = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                   call && call->isLifetimeStartOrEnd()) {
+          if (pointer != &a)
+            return false;
+          for (Slot &slot : variable.slots)
+            slot.accesses.lifetimes.push_back(call);
+        } else if (tests_null(*user) ||
+                   (call &&
+                    call->getIntrinsicID() == llvm::Intrinsic::objectsize)) {
+          continue;
+        } else if (const auto *number =
+                       llvm::dyn_cast<llvm::PtrToIntInst>(user)) {
+          if (!llvm::all_of(number->users(), [&](const llvm::User *test) {
+                return low_bits(*test).has_value();
+              }))
+            return false;
+        } else {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /// Whether it copies the whole of one variable to another one with the same
+  /// fields.
+  bool copies(const llvm::MemCpyInst &copy,
+              const ClassVariable &variable) const {
+    const auto *length = constant(copy.getLength());
+    const auto to = base_of(copy.getRawDest()),
+               from = base_of(copy.getRawSource());
+    if (!length || copy.isVolatile() || !to.first || !from.first ||
+        to.first == from.first || to.second || from.second)
+      return false;
+    const auto a = fields_of(*to.first), b = fields_of(*from.first);
+    const uint64_t bits = length->getZExtValue() * 8;
+    return a && b && a->layout() == b->layout() && bits <= a->size &&
+           bits <= b->size &&
+           variable.slots.back().offset + variable.slots.back().width <= bits;
+  }
+
+  /// No variable is at the null address.
+  static bool tests_null(const llvm::Value &value) {
+    const auto *compare = llvm::dyn_cast<llvm::ICmpInst>(&value);
+    return compare && compare->isEquality() &&
+           llvm::isa<llvm::ConstantPointerNull>(compare->getOperand(1));
+  }
+
+  /// The value of `address & mask`, if the variable's alignment decides it.
+  std::optional<llvm::APInt> low_bits(const llvm::Value &value) const {
+    const auto *masked = llvm::dyn_cast<llvm::BinaryOperator>(&value);
+    if (!masked || masked->getOpcode() != llvm::Instruction::And)
+      return std::nullopt;
+    const auto *number =
+        llvm::dyn_cast<llvm::PtrToIntInst>(masked->getOperand(0));
+    const llvm::ConstantInt *mask = constant(masked->getOperand(1));
+    if (!number || !mask)
+      return std::nullopt;
+    const auto [a, offset] = base_of(number->getPointerOperand());
+    if (!a || mask->getValue().uge(a->getAlign().value()))
+      return std::nullopt;
+    return mask->getValue() &
+           llvm::APInt(mask->getBitWidth(), offset / 8, false, true);
+  }
+
+  /// The value of Clang's test whether a field lies inside its variable and is
+  /// aligned. Nothing for all other values.
+  std::optional<llvm::APInt> known_value(const llvm::Value &value) {
+    const auto truth = [](bool b) { return llvm::APInt(1, b); };
+    if (const auto *masked = llvm::dyn_cast<llvm::BinaryOperator>(&value);
+        masked && masked->getOpcode() == llvm::Instruction::And) {
+      if (!masked->getType()->isIntegerTy(1)) {
+        const auto *number =
+            llvm::dyn_cast<llvm::PtrToIntInst>(masked->getOperand(0));
+        return number && place_of(number->getPointerOperand()) ? low_bits(value)
+                                                               : std::nullopt;
+      }
+      const auto a = known_value(*masked->getOperand(0)),
+                 b = known_value(*masked->getOperand(1));
+      return a && b ? std::optional(*a & *b) : std::nullopt;
+    }
+    if (const auto *call = llvm::dyn_cast<llvm::IntrinsicInst>(&value);
+        call && call->getIntrinsicID() == llvm::Intrinsic::objectsize) {
+      const auto at = place_of(call->getArgOperand(0));
+      if (!at)
+        return std::nullopt;
+      return llvm::APInt(call->getType()->getIntegerBitWidth(),
+                         (at->variable->size - at->offset) / 8);
+    }
+    if (const auto *compare = llvm::dyn_cast<llvm::ICmpInst>(&value)) {
+      if (tests_null(value))
+        return place_of(compare->getOperand(0))
+                   ? std::optional(truth(compare->getPredicate() ==
+                                         llvm::CmpInst::ICMP_NE))
+                   : std::nullopt;
+      const llvm::ConstantInt *with = constant(compare->getOperand(1));
+      const auto left = with && !constant(compare->getOperand(0))
+                            ? known_value(*compare->getOperand(0))
+                            : std::nullopt;
+      if (left)
+        return truth(llvm::ICmpInst::compare(*left, with->getValue(),
+                                             compare->getPredicate()));
+    }
+    return std::nullopt;
+  }
+
+  /// Whether it only computes or tests the address of a field.
+  bool about_place(const llvm::Instruction &i) {
+    if (llvm::isa<llvm::GetElementPtrInst>(i))
+      return place_of(&i).has_value();
+    if (const auto *number = llvm::dyn_cast<llvm::PtrToIntInst>(&i))
+      return place_of(number->getPointerOperand()).has_value();
+    return known_value(i).has_value();
+  }
+
+  static std::vector<Part> parts_of(const std::string &name,
+                                    const SmallClass &small) {
+    std::vector<Part> all;
+    for (const SmallClass::Field &field : small.fields) {
+      ir::Expr value = apply(ir::OP_FIELD, {variable(name)});
+      value.set_name(field.name);
+      all.push_back({field.offset, field.width, std::move(value)});
+    }
+    return all;
+  }
+
+  /// The bits of a value that go into a field.
+  ir::Expr bits_of(const llvm::Value &value, uint64_t offset, uint64_t width,
+                   const llvm::Instruction &user) {
+    if (const auto known = parts.find(&value); known != parts.end()) {
+      for (const Part &part : known->second)
+        if (part.offset == offset && part.width == width)
+          return part.value;
+    } else if (value.getType()->isIntegerTy() &&
+               !value.getType()->isIntegerTy(1) &&
+               offset + width <= value.getType()->getIntegerBitWidth()) {
+      if (width == value.getType()->getIntegerBitWidth())
+        return operand(value, user);
+      return apply(ir::OP_EXTRACT, {operand(value, user)},
+                   {static_cast<uint32_t>(offset + width - 1),
+                    static_cast<uint32_t>(offset)});
+    }
+    gap("cpp.class-value", "it takes the bytes of a class apart", source(user));
+    return {};
+  }
+
+  /// A class as Core's record, from the integer that Clang passes.
+  ir::Expr whole(const llvm::Value &value, const SmallClass &small,
+                 const llvm::Instruction &user) {
+    ir::Expr made;
+    made.set_op(ir::OP_RECORD);
+    made.set_name(small.type);
+    for (const SmallClass::Field &field : small.fields) {
+      made.add_fields(field.name);
+      *made.add_args() = bits_of(value, field.offset, field.width, user);
+    }
+    return made;
+  }
+
+  void declare_fields(const llvm::AllocaInst &a, uint32_t where) {
+    ClassVariable &variable = *class_variable(&a);
+    for (size_t n = 0; n < variable.slots.size(); ++n) {
+      Slot &slot = variable.slots[n];
+      slot.name = beside(a, std::to_string(n).c_str());
+      ir::Type type;
+      type.set_bv(static_cast<uint32_t>(slot.width));
+      declare(slot.name, type);
+      if (slot.accesses.loads.empty() || always_written(slot.accesses))
+        continue;
+      ir::Type truth;
+      truth.mutable_bool_();
+      slot.flag = beside(a, (std::to_string(n) + ".initialized").c_str());
+      declare(slot.flag, truth);
+      // As in `local`.
+      assign(slot.name, bits(static_cast<unsigned>(slot.width), 0), where);
+      assign(slot.flag, boolean(false), where);
+    }
+  }
+
+  /// Whether the value is only given to a function or returned, as part of a
+  /// class. That interprets nothing.
+  bool passed_on(const llvm::Value &value) {
+    return llvm::any_of(value.users(), [&](const llvm::User *user) {
+      if (llvm::isa<llvm::ZExtInst>(user))
+        return passed_on(*user);
+      if (llvm::isa<llvm::ReturnInst>(user))
+        return result.info.small_result.has_value();
+      const auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+      const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+      const auto info =
+          callee ? infos.find(callee->getName().str()) : infos.end();
+      if (info == infos.end())
+        return false;
+      for (unsigned n = 0; n < call->arg_size(); ++n)
+        if (call->getArgOperand(n) == &value &&
+            small_parameter(info->second, n))
+          return true;
+      return false;
+    });
+  }
+
+  void may_be_unset(const llvm::Instruction &i) {
+    gap("cpp.class-value",
+        "it copies a class that may have a field without a value", source(i));
+  }
+
+  void load_fields(const llvm::LoadInst &i, const Place &at) {
+    const uint64_t width = i.getType()->getIntegerBitWidth();
+    if (const Slot *slot = at.variable->exactly(at.offset, width)) {
+      if (!slot->flag.empty()) {
+        if (passed_on(i))
+          return may_be_unset(i);
+        check(variable(slot->flag), "cpp.uninitialized-read", source(i));
+      }
+      return define(i, variable(slot->name));
+    }
+    // Copied, since the variable can change before the value is used.
+    std::vector<Part> all;
+    const auto fields = at.variable->inside(at.offset, width);
+    for (size_t n = 0; n < fields->size(); ++n) {
+      const Slot &slot = *(*fields)[n];
+      if (!slot.flag.empty())
+        return may_be_unset(i);
+      const std::string name = beside(i, std::to_string(n).c_str());
+      ir::Type type;
+      type.set_bv(static_cast<uint32_t>(slot.width));
+      declare(name, type);
+      assign(name, variable(slot.name), source(i));
+      all.push_back({slot.offset - at.offset, slot.width, variable(name)});
+    }
+    parts[&i] = std::move(all);
+  }
+
+  void store_fields(const llvm::StoreInst &i, const Place &at) {
+    const llvm::Value &value = *i.getValueOperand();
+    const auto fields =
+        at.variable->inside(at.offset, value.getType()->getIntegerBitWidth());
+    for (const Slot *slot : *fields) {
+      assign(slot->name,
+             bits_of(value, slot->offset - at.offset, slot->width, i),
+             source(i));
+      if (!slot->flag.empty())
+        assign(slot->flag, boolean(true), source(i));
+    }
+  }
+
+  void copy_fields(const llvm::MemCpyInst &i, const ClassVariable &to,
+                   const ClassVariable &from) {
+    for (size_t n = 0; n < to.slots.size(); ++n) {
+      if (!from.slots[n].flag.empty())
+        return may_be_unset(i);
+      assign(to.slots[n].name, variable(from.slots[n].name), source(i));
+      if (!to.slots[n].flag.empty())
+        assign(to.slots[n].flag, boolean(true), source(i));
+    }
+  }
+
+  /// A conversion that keeps the fields: Clang's way from the width of a class
+  /// to that of a register, and back.
+  bool resized(const llvm::CastInst &i) {
+    const auto known = parts.find(i.getOperand(0));
+    if (known == parts.end() || !llvm::isa<llvm::TruncInst, llvm::ZExtInst>(i))
+      return false;
+    const uint64_t width = i.getType()->getIntegerBitWidth();
+    std::vector<Part> kept;
+    for (const Part &part : known->second)
+      if (part.offset + part.width <= width)
+        kept.push_back(part);
+    parts[&i] = std::move(kept);
+    return true;
   }
 
   // Calls
@@ -892,11 +1401,18 @@ private:
     result.callees.emplace(info->second.instance, *signature);
 
     std::vector<ir::Expr> args;
-    for (const llvm::Use &arg : i.args())
-      args.push_back(operand(*arg, i));
+    for (unsigned n = 0; n < i.arg_size(); ++n) {
+      const llvm::Value &arg = *i.getArgOperand(n);
+      const SmallClass *small = small_parameter(info->second, n);
+      args.push_back(small ? whole(arg, *small, i) : operand(arg, i));
+    }
     const bool has_result = !i.getType()->isVoidTy();
-    if (has_result && !declare_value(i))
+    if (const auto &small = info->second.small_result) {
+      declare(name_of(i), record(*small));
+      parts[&i] = parts_of(name_of(i), *small);
+    } else if (has_result && !declare_value(i)) {
       return;
+    }
     ir::Call &made = *statement(where).mutable_call();
     if (has_result)
       made.set_target(name_of(i));
@@ -913,6 +1429,12 @@ private:
     };
     if (i.isLifetimeStartOrEnd()) {
       const auto *a = dyn_cast<AllocaInst>(i.getArgOperand(0));
+      if (const ClassVariable *variable = class_variable(a)) {
+        for (const Slot &slot : variable->slots)
+          if (!slot.flag.empty())
+            assign(slot.flag, boolean(false), where);
+        return;
+      }
       if (const auto flag = flags.find(a); a && flag != flags.end())
         assign(flag->second, boolean(false), where);
       return;
@@ -974,6 +1496,14 @@ private:
       return gap("cpp.memory", "it uses memory", where);
     case Intrinsic::eh_typeid_for:
       return gap("cpp.exception", "it handles an exception", where);
+    case Intrinsic::memcpy: {
+      const auto &copy = cast<MemCpyInst>(i);
+      const auto to = place_of(copy.getRawDest()),
+                 from = place_of(copy.getRawSource());
+      if (to && from)
+        return copy_fields(copy, *to->variable, *from->variable);
+      return gap("cpp.memory", "it copies or fills memory", where);
+    }
     default:
       if (i.getCalledFunction()->getName().starts_with("llvm.mem"))
         return gap("cpp.memory", "it copies or fills memory", where);
@@ -998,6 +1528,11 @@ private:
   /// Whether a variable has a value, for those that are not always written.
   std::map<const llvm::AllocaInst *, std::string> flags;
   std::map<const llvm::Value *, Overflow> overflows;
+  std::map<const llvm::AllocaInst *, std::optional<ClassVariable>>
+      class_variables;
+  /// The fields inside an integer that carries a class. Its other bits have no
+  /// defined value.
+  std::map<const llvm::Value *, std::vector<Part>> parts;
 };
 
 } // namespace

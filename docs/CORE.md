@@ -152,6 +152,8 @@ A program states which views it uses. One program may use both.
 
 The last rule matters for C++. Clang passes and returns small classes as raw integers: on AArch64 a class holding a pointer and a length travels as `[2 x i64]`. The adapter translates such a value to `mem16`, not to integers, so the pointer keeps its region and padding may stay uninitialized.
 
+A class that holds nothing but integers has no pointer to keep. If it fits in one register, the adapter translates it to a record instead, so that a contract can name its fields. Its padding is not in the record, and code that uses the padding is a gap.
+
 `load` and `store` check nothing themselves. The adapter first asserts what its language requires, using these predicates:
 
 | Predicate | True when |
@@ -204,7 +206,7 @@ A C++ function can have more than one program, because UB checks and contract pr
 | `safety` | IR with checks inserted, before any optimization pass | Built-in checks |
 | `contract` | IR after SROA | Contracts |
 
-Until contracts arrive with M3, the C++ adapter writes only the `safety` view.
+The C++ adapter writes only the `safety` view so far. Where a function has no `contract` view, its contract is proved from the `safety` view, which has lost nothing. The second view is needed once contracts are about memory.
 
 A contract is shown as *proved* only when every check in the `safety` view is proved too. A language that needs one view uses it for both.
 
@@ -252,7 +254,7 @@ The text form shown above holds everything the binary form does, and tests are w
 - It compiles each file a second time with `-fsanitize=undefined -fsanitize-trap=undefined`. A branch to one of Clang's traps becomes an assertion.
 - It also asserts each rule at the operation itself, such as the divisor before `sdiv`. A check that Clang leaves out is then still made.
 - No value is therefore ever poison. What remains of decision 1 is a flag beside each variable that is not clearly written before it is read. Each read asserts it. This is stricter than C++ for copies of an uninitialized `unsigned char`.
-- A variable whose address is not used becomes a local. Anything else in memory is a gap, as are loops, until M4 and M5.
+- A variable whose address is not used becomes a local. A variable of a class that holds only integers becomes one local for each field, if its address is only used to reach the fields. Copying such a class while a field may have no value is a gap. Anything else in memory is a gap, as are loops, until M4 and M5.
 - A function that two files compile differently, that is weak, or that is marked `no_sanitize` is a gap.
 - Every function without a program has at least one gap that says why.
 
@@ -272,7 +274,7 @@ An adapter is a program named `stemma-adapter-<language>`.
 - `run` and `replay` take the configuration given to `ingest`, since a package does not hold the source.
 - `describe`, `run` and `replay` write JSON to standard output, `run` one object per line. Messages for people go to standard error.
 - `describe` lists each check with `traps`, which says whether the compiled code stops when the check fails, and each reason for a gap.
-- `run` reads whole numbers as unsigned decimals. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. It also runs the optimized code, and adds `"optimized"` if that returned something else.
+- `run` reads whole numbers as unsigned decimals, and a record as its fields in order: `{1,2}`. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. It also runs the optimized code, and adds `"optimized"` if that returned something else.
 - Exit code 0 means the command finished, even if the package has gaps. Exit code 1 means bad input, and 2 means the adapter itself failed.
 - A listing is the compiler's code as text, each instruction with its source line or the reason it has none. It is defined in `schema/listing.proto` and is for people only: nothing that decides whether a contract is proved may read it.
 - Output files are written under a temporary name and renamed when complete, so a crash never leaves half a package.

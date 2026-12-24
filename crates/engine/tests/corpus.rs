@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use stemma_core::ast::Package;
-use stemma_engine::{Options, Outcome, Report, Verdict, What, check};
+use stemma_engine::{Contracts, Options, Outcome, Report, Verdict, What, check};
 use stemma_solver::Limits;
 
 fn package() -> Package {
@@ -13,7 +13,7 @@ fn package() -> Package {
 
 fn report(package: &Package, instance: &str, options: &Options) -> Report {
     let program = package.programs.iter().find(|p| p.instance == instance);
-    check(package, program.unwrap_or_else(|| panic!("no {instance}")), options)
+    check(package, program.unwrap_or_else(|| panic!("no {instance}")), &Contracts::new(), options)
 }
 
 fn both_solvers() -> Options {

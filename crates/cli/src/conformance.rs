@@ -13,7 +13,7 @@ use num_bigint::BigUint;
 use stemma_core::ast::{Package, Program, Type};
 use stemma_engine::interpret::{End, Interpreter};
 use stemma_engine::value::Value;
-use stemma_engine::{Options, Outcome, Report, Verdict, What};
+use stemma_engine::{Contracts, Options, Outcome, Report, Verdict, What};
 
 use crate::check::{check_all, find, in_parallel, inputs, symbol_name};
 use crate::json::Json;
@@ -89,7 +89,7 @@ impl Conformance {
         let cases = self.cases(&description, &mut problems)?;
         let programs: Vec<&Program> = package.programs.iter().collect();
         let options = Options { cross_check: self.cross_check, ..Options::default() };
-        let reports = check_all(&package, &programs, &options);
+        let reports = check_all(&package, &programs, &Contracts::new(), &options);
         let mut refuted = vec![];
         for (function, case) in &cases {
             match verdict(&package, &reports, function, case) {
@@ -230,11 +230,8 @@ impl Conformance {
         // Functions that call something without a program cannot be run as Core.
         let runs = |p: &&Program| {
             let types = p.params.iter().map(|p| &p.ty);
-            types.clone().all(|t| matches!(t, Type::Bool | Type::Bv(_)))
-                && !matches!(
-                    Interpreter::new(package).run(p, types.map(zero).collect()),
-                    End::Unsupported(_)
-                )
+            let Some(zeros) = types.map(|t| zero(package, t)).collect() else { return false };
+            !matches!(Interpreter::new(package).run(p, zeros), End::Unsupported(_))
         };
         let programs: Vec<&Program> = package.programs.iter().filter(runs).collect();
         let several = programs.iter().filter(|p| !p.params.is_empty()).count().max(1);
@@ -242,7 +239,7 @@ impl Conformance {
             let mut random = Random(self.seed ^ hash(&program.instance));
             let count = if program.params.is_empty() { 1 } else { self.inputs.div_ceil(several) };
             let rows: Vec<Vec<Value>> = (0..count)
-                .map(|_| program.params.iter().map(|p| random.value(&p.ty)).collect())
+                .map(|_| program.params.iter().map(|p| random.value(package, &p.ty)).collect())
                 .collect();
             let compiled = self.execute(&program.instance, &rows).map_err(|e| e.to_string())?;
             let mut interpreter = Interpreter::new(package);
@@ -398,11 +395,28 @@ fn verdict<'a>(
     }
 }
 
-fn zero(ty: &Type) -> Value {
+/// A value whose parts are all made by `leaf`, or nothing if the type holds
+/// something other than integers and truth values.
+fn build(package: &Package, ty: &Type, leaf: &mut dyn FnMut(&Type) -> Value) -> Option<Value> {
     match ty {
+        Type::Bool | Type::Bv(_) => Some(leaf(ty)),
+        Type::Rec(name) => {
+            let def = package.types.iter().find(|t| t.name == *name)?;
+            let mut fields = vec![];
+            for f in &def.fields {
+                fields.push((f.name.clone(), build(package, &f.ty, leaf)?));
+            }
+            Some(Value::Rec(name.clone(), fields))
+        }
+        _ => None,
+    }
+}
+
+fn zero(package: &Package, ty: &Type) -> Option<Value> {
+    build(package, ty, &mut |ty| match ty {
         Type::Bv(width) => Value::bv(*width, 0u8),
         _ => Value::Bool(false),
-    }
+    })
 }
 
 /// FNV-1a. The inputs of a function stay the same when others are added.
@@ -423,9 +437,13 @@ impl Random {
         z ^ (z >> 31)
     }
 
+    fn value(&mut self, package: &Package, ty: &Type) -> Value {
+        build(package, ty, &mut |ty| self.leaf(ty)).expect("only programs that can run")
+    }
+
     /// Half of the numbers are near 0, near a power of two or near the largest
     /// value, where faults hide.
-    fn value(&mut self, ty: &Type) -> Value {
+    fn leaf(&mut self, ty: &Type) -> Value {
         let Type::Bv(width) = ty else { return Value::Bool(self.next() & 1 == 1) };
         let near = BigUint::from(self.next() % 5);
         // Adding the whole range and reducing later avoids negative numbers.

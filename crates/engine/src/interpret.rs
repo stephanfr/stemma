@@ -2,12 +2,14 @@
 //! reading of what Core means: it shares no code with the query generator, so
 //! that each can catch mistakes in the other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::Op;
 use stemma_core::ast::*;
+use stemma_spec::checked::Outcome;
 
+use crate::contract::{Contracts, compute, holds};
 use crate::value::{Value, signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,13 @@ pub enum End {
     /// An assertion was false, or control reached an `unreachable`.
     Failed {
         check: String,
+        source: u32,
+    },
+    /// A call did not meet what the callee's contract requires.
+    Unmet {
+        callee: String,
+        /// Counted from 0.
+        condition: usize,
         source: u32,
     },
     /// An `assume` was false: this run cannot happen.
@@ -37,6 +46,11 @@ pub struct Interpreter<'a> {
     package: &'a Package,
     /// The values that `havoc` gives. Sites that are not listed get zeros.
     pub choices: HashMap<Site, Value>,
+    /// The sites of the choices that runs needed.
+    pub chosen: HashSet<Site>,
+    /// Calls of these functions do what the contract says, whatever their code
+    /// does. What it leaves open is a choice.
+    pub contracts: Contracts<'a>,
     /// Statements left before a run is given up.
     pub steps: u64,
 }
@@ -68,7 +82,14 @@ impl<'a> Interpreter<'a> {
                 programs.insert((p.instance.as_str(), false), p);
             }
         }
-        Interpreter { programs, package, choices: HashMap::new(), steps: u64::MAX }
+        Interpreter {
+            programs,
+            package,
+            choices: HashMap::new(),
+            chosen: HashSet::new(),
+            contracts: Contracts::new(),
+            steps: u64::MAX,
+        }
     }
 
     pub fn run(&mut self, program: &'a Program, args: Vec<Value>) -> End {
@@ -99,10 +120,7 @@ impl<'a> Interpreter<'a> {
                     StatementKind::Havoc { target } => {
                         let local = program.locals.iter().find(|l| l.name == *target);
                         let site = (path.clone(), block.name.clone(), i);
-                        let value = match self.choices.get(&site) {
-                            Some(value) => value.clone(),
-                            None => self.zero(&local.expect("validated").ty)?,
-                        };
+                        let value = self.choose(site, &local.expect("validated").ty)?;
                         frame.variables.insert(target, value);
                     }
                     StatementKind::Assert { condition, check } => {
@@ -120,14 +138,17 @@ impl<'a> Interpreter<'a> {
                         let Callee::Direct(name) = callee else {
                             return unsupported("indirect call");
                         };
-                        let safety = program.view != View::Contract;
-                        let Some(&callee) = self.programs.get(&(name.as_str(), safety)) else {
-                            return unsupported(format!("{name} has no program"));
-                        };
                         let args = args.iter().map(|a| self.eval(&frame, a));
                         let args = args.collect::<Run<Vec<_>>>()?;
                         path.push((block.name.clone(), i));
-                        let result = self.call(callee, args, path);
+                        let safety = program.view != View::Contract;
+                        let result = if self.contracts.contains_key(name.as_str()) {
+                            self.promised(name, &args, path, statement.source)
+                        } else if let Some(&callee) = self.programs.get(&(name.as_str(), safety)) {
+                            self.call(callee, args, path)
+                        } else {
+                            return unsupported(format!("{name} has no program"));
+                        };
                         path.pop();
                         match (result, raises_to) {
                             (Ok(value), _) => {
@@ -167,6 +188,40 @@ impl<'a> Interpreter<'a> {
                     }
                 };
             block = find(program, next);
+        }
+    }
+
+    fn choose(&mut self, site: Site, ty: &Type) -> Run<Value> {
+        let value = match self.choices.get(&site) {
+            Some(value) => value.clone(),
+            None => self.zero(ty)?,
+        };
+        self.chosen.insert(site);
+        Ok(value)
+    }
+
+    /// A call of a function with a contract. `path` leads to the call.
+    fn promised(
+        &mut self,
+        callee: &str,
+        args: &[Value],
+        path: &[(String, usize)],
+        source: u32,
+    ) -> Run<Value> {
+        let contract = self.contracts[callee];
+        if let Some(condition) = contract.requires.iter().position(|(_, t)| !holds(t, args)) {
+            return Err(Stop::End(End::Unmet { callee: callee.into(), condition, source }));
+        }
+        let case = contract.cases.iter().position(|case| holds(&case.when, args));
+        match case.map(|i| (i, &contract.cases[i].outcome)) {
+            Some((_, Outcome::Returns(v))) => Ok(compute(v, args)),
+            Some((i, Outcome::Raises(kind))) => {
+                let payload = payload(self.package, callee, kind);
+                Err(Stop::Raised(kind.clone(), self.choose(promise(path, i + 1), payload)?))
+            }
+            Some((_, Outcome::Unspecified)) | None => {
+                self.choose(promise(path, 0), &contract.returns)
+            }
         }
     }
 
@@ -248,6 +303,20 @@ impl<'a> Interpreter<'a> {
             }
         })
     }
+}
+
+/// Where a free value of a call with a contract sits: its result is number 0,
+/// and what case `n` raises is number `n + 1`.
+pub(crate) fn promise(path: &[(String, usize)], n: usize) -> Site {
+    (path.to_vec(), String::new(), n)
+}
+
+/// The type of what a function raises.
+pub(crate) fn payload<'a>(package: &'a Package, instance: &str, kind: &str) -> &'a Type {
+    let programs = package.programs.iter().filter(|p| p.instance == instance);
+    let declared = package.declarations.iter().filter(|d| d.instance == instance);
+    let mut raises = programs.flat_map(|p| &p.raises).chain(declared.flat_map(|d| &d.raises));
+    &raises.find(|r| r.kind == kind).expect("resolved").payload
 }
 
 fn find<'a>(program: &'a Program, name: &str) -> &'a Block {

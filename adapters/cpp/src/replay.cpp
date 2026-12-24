@@ -9,6 +9,7 @@
 #include <llvm/Support/JSON.h>
 
 #include "checks.h"
+#include "classes.h"
 #include "ingest.h"
 #include "translation_unit.h"
 
@@ -56,6 +57,45 @@ std::string literal(const llvm::APInt &value, clang::QualType type,
   if (context.hasSameType(type.getUnqualifiedType(), context.IntTy))
     return digits;
   return "static_cast<" + name + ">(" + digits + ")";
+}
+
+/// A constant of a class made of integers, or an empty string if a test cannot
+/// make one. The text is as in `run`: `{1,2}`.
+std::string class_literal(llvm::StringRef text, clang::QualType type,
+                          const SmallClass &small,
+                          const clang::ASTContext &context) {
+  llvm::SmallVector<llvm::StringRef, 8> values;
+  if (!text.consume_front("{") || !text.consume_back("}"))
+    throw BadInput("an input is not a class");
+  text.split(values, ',');
+  if (values.size() != small.fields.size())
+    throw BadInput("an input has the wrong number of fields");
+  const auto *record = type->getAsCXXRecordDecl()->getDefinition();
+  const std::string name =
+      type.getCanonicalType().getUnqualifiedType().getAsString(
+          context.getPrintingPolicy());
+  llvm::APInt bytes(64, 0);
+  std::vector<std::string> literals;
+  auto field = record->field_begin();
+  for (size_t i = 0; i < values.size(); ++i, ++field) {
+    const unsigned width = small.fields[i].width;
+    llvm::APInt number(width, 0);
+    if (values[i].getAsInteger(10, number) || number.getActiveBits() > width)
+      throw BadInput("an input is not a number");
+    number = number.zextOrTrunc(width);
+    literals.push_back(literal(number, field->getType(), context));
+    bytes.insertBits(number, small.fields[i].offset);
+  }
+  if (record->isAggregate())
+    return name + "{" + llvm::join(literals, ", ") + "}";
+  // Its constructors may not allow every value that its fields can have.
+  for (const clang::QualType whole :
+       {context.UnsignedCharTy, context.UnsignedShortTy, context.UnsignedIntTy,
+        context.UnsignedLongTy})
+    if (context.getTypeSize(whole) == small.size)
+      return "__builtin_bit_cast(" + name + ", " +
+             literal(bytes.trunc(small.size), whole, context) + ")";
+  return "";
 }
 
 std::string joined(const std::vector<std::string> &words) {
@@ -116,6 +156,14 @@ void replay(const std::filesystem::path &config_file,
       for (unsigned i = 0; i < inputs->size(); ++i) {
         const clang::QualType type = function->getParamDecl(i)->getType();
         const auto text = (*inputs)[i].getAsString();
+        if (const auto small = small_class(type, context); small && text) {
+          arguments.push_back(class_literal(*text, type, *small, context));
+          if (arguments.back().empty()) {
+            reason = "a test cannot make an object of a parameter's class";
+            return;
+          }
+          continue;
+        }
         if (!type->isIntegralOrEnumerationType()) {
           reason = "a parameter is not an integer";
           return;

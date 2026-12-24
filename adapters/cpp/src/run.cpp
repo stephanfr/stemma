@@ -19,6 +19,7 @@
 #include <llvm/Transforms/IPO/Internalize.h>
 
 #include "checks.h"
+#include "classes.h"
 #include "ingest.h"
 #include "translation_unit.h"
 
@@ -29,10 +30,17 @@ namespace {
 /// The bytes that each argument and result takes in the harness's files.
 constexpr unsigned slot = 16;
 
+/// How a parameter or result travels.
+struct Passed {
+  /// In bits. A result of width 0 is `void`.
+  unsigned width = 0;
+  /// Set if the integer carries a class.
+  std::optional<SmallClass> small;
+};
+
 struct Signature {
-  /// Widths in bits. A result of width 0 is `void`.
-  std::vector<unsigned> params;
-  unsigned result = 0;
+  std::vector<Passed> params;
+  Passed result;
 };
 
 /// A directory that is removed again.
@@ -64,18 +72,30 @@ std::string harness_type(unsigned width) {
                  std::to_string(width) + " bits");
 }
 
-Signature signature_of(const llvm::Function &function) {
+Signature signature_of(const clang::FunctionDecl *declared,
+                       const llvm::Function &function) {
   Signature result;
+  const Passing passed = declared ? passing(*declared, function) : Passing();
   const auto width = [](const llvm::Type &type) {
     if (!type.isIntegerTy())
       throw BadInput("cannot be run: a parameter or its result is not an "
                      "integer");
     return type.getIntegerBitWidth();
   };
+  // A class fills the low bits of a register, whatever width Clang gives it.
+  const auto one = [&](const llvm::Type &type,
+                       const std::optional<clang::QualType> &small) -> Passed {
+    if (small)
+      return {64, small_class(*small, declared->getASTContext())};
+    return {width(type), std::nullopt};
+  };
   for (const llvm::Argument &a : function.args())
-    result.params.push_back(width(*a.getType()));
+    result.params.push_back(
+        one(*a.getType(), a.getArgNo() < passed.parameters.size()
+                              ? passed.parameters[a.getArgNo()].small
+                              : std::nullopt));
   if (!function.getReturnType()->isVoidTy())
-    result.result = width(*function.getReturnType());
+    result.result = one(*function.getReturnType(), passed.result);
   return result;
 }
 
@@ -212,20 +232,21 @@ int main(int count, char **files) {
 std::string harness(const Signature &signature) {
   std::string params, args;
   for (size_t i = 0; i < signature.params.size(); ++i) {
-    const std::string type = harness_type(signature.params[i]);
+    const std::string type = harness_type(signature.params[i].width);
     const std::string comma = i ? ", " : "";
     params += comma + type;
     args += comma + "(" + type + ")in[" + std::to_string(i) + "]";
   }
   const auto call = [&](const char *target, const char *name) {
-    return (signature.result ? std::string(target) + " = " : "") + name + "(" +
-           args + ")";
+    return (signature.result.width ? std::string(target) + " = " : "") + name +
+           "(" + args + ")";
   };
   std::string text = harness_text;
   for (const auto &[from, to] : std::map<std::string, std::string>{
            {"@COUNT@", std::to_string(signature.params.size())},
-           {"@RESULT@",
-            signature.result ? harness_type(signature.result) : "void"},
+           {"@RESULT@", signature.result.width
+                            ? harness_type(signature.result.width)
+                            : "void"},
            {"@PARAMS@", params.empty() ? "void" : params},
            {"@CHECKED@", call("out[1]", "stemma_checked")},
            {"@OPTIMIZED@", call("out[3]", "stemma_optimized")}})
@@ -260,7 +281,15 @@ llvm::APInt slot_value(const char *bytes) {
   return value;
 }
 
-std::string shown(const llvm::APInt &value, unsigned width) {
+std::string shown(const llvm::APInt &value, const Passed &passed) {
+  if (passed.small) {
+    std::vector<std::string> fields;
+    for (const SmallClass::Field &field : passed.small->fields)
+      fields.push_back(llvm::toString(
+          value.extractBits(field.width, field.offset), 10, false));
+    return "{" + llvm::join(fields, ",") + "}";
+  }
+  const unsigned width = passed.width;
   if (width == 0)
     return "{}";
   // The calling convention leaves the bits above the width open, but the
@@ -283,13 +312,33 @@ std::string read_arguments(const Signature &signature) {
       throw wrong("needs " + std::to_string(signature.params.size()) +
                   " arguments");
     for (size_t i = 0; i < words.size(); ++i) {
-      const unsigned width = signature.params[i];
+      const Passed &param = signature.params[i];
+      const unsigned width = param.width;
+      const auto number = [&](llvm::StringRef text, unsigned bits,
+                              llvm::APInt &to) {
+        return !text.empty() && llvm::all_of(text, llvm::isDigit) &&
+               !text.getAsInteger(10, to) && to.getActiveBits() <= bits;
+      };
       llvm::APInt value(slot * 8, 0);
-      if (width == 1 && (words[i] == "true" || words[i] == "false"))
+      if (param.small) {
+        // Bits outside the fields mean nothing. Ones show if they are used.
+        value.setLowBits(width);
+        llvm::StringRef text = words[i];
+        llvm::SmallVector<llvm::StringRef, 8> fields;
+        const bool braces = text.consume_front("{") && text.consume_back("}");
+        text.split(fields, ',');
+        if (!braces || fields.size() != param.small->fields.size())
+          throw wrong("`" + words[i].str() + "` does not fit the class");
+        for (size_t n = 0; n < fields.size(); ++n) {
+          const SmallClass::Field &field = param.small->fields[n];
+          llvm::APInt part(slot * 8, 0);
+          if (!number(fields[n], field.width, part))
+            throw wrong("`" + words[i].str() + "` does not fit the class");
+          value.insertBits(part.zextOrTrunc(field.width), field.offset);
+        }
+      } else if (width == 1 && (words[i] == "true" || words[i] == "false"))
         value = words[i] == "true";
-      else if (width == 1 || !llvm::all_of(words[i], llvm::isDigit) ||
-               words[i].getAsInteger(10, value) ||
-               value.getActiveBits() > width)
+      else if (width == 1 || !number(words[i], width, value))
         throw wrong("`" + words[i].str() + "` is not a value of " +
                     std::to_string(width) + " bits");
       records += slot_bytes(value);
@@ -318,7 +367,7 @@ void run_program(const std::filesystem::path &config_file,
     bool found = false;
     const std::string errors = compile(
         command, with_checks ? safety_flags : std::vector<std::string>{},
-        [&](clang::ASTContext &context, clang::CodeGenerator &,
+        [&](clang::ASTContext &context, clang::CodeGenerator &generator,
             llvm::Module &module) {
           FileNames files(context.getSourceManager(), config.roots);
           const std::string main_file =
@@ -327,7 +376,10 @@ void run_program(const std::filesystem::path &config_file,
             if (!f.isDeclaration() && instance_id(f, main_file) == instance) {
               found = true;
               target = module.getTargetTriple();
-              signature = signature_of(f);
+              signature = signature_of(
+                  llvm::dyn_cast_or_null<clang::FunctionDecl>(
+                      generator.GetDeclForMangledName(f.getName())),
+                  f);
               write_object(module, f,
                            with_checks ? "stemma_checked" : "stemma_optimized",
                            !with_checks, with_checks ? checked : optimized);
@@ -394,11 +446,13 @@ void run_program(const std::filesystem::path &config_file,
         possible.push_back("trap " + std::to_string(trap));
       line["trapped"] = std::move(possible);
     } else {
-      line["returned"] = shown(field(1), signature->result);
+      const std::string returned = shown(field(1), signature->result);
+      line["returned"] = returned;
       if (!field(2).isZero())
         line["optimized"] = "crashed";
-      else if (field(3) != field(1))
-        line["optimized"] = shown(field(3), signature->result);
+      else if (const std::string other = shown(field(3), signature->result);
+               other != returned)
+        line["optimized"] = other;
     }
     llvm::outs() << llvm::json::Value(std::move(line)) << "\n";
   }

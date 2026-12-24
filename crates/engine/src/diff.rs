@@ -9,6 +9,7 @@ use stemma_solver::z3::ast::Bool;
 use stemma_solver::{Answer, Query};
 
 use crate::check::{Counterexample, Options, inputs};
+use crate::contract::Contracts;
 use crate::execute::{Execution, Exits, Unsupported};
 use crate::interpret::{End, Interpreter};
 
@@ -17,9 +18,9 @@ pub enum Difference {
     /// The same for every input for which the old version passes its checks.
     Equivalent,
     Differs {
+        /// With the end of the new version.
         inputs: Counterexample,
         old: End,
-        new: End,
     },
     Unknown(String),
     Unsupported(Unsupported),
@@ -60,9 +61,11 @@ fn compare(
 
     let args = inputs(old.0, old.1)?;
     let always = Bool::from_bool(true);
-    let mut a = Execution::new(old.0, options);
+    // A contract can leave open what a function returns, which is no help here.
+    let none = Contracts::new();
+    let mut a = Execution::new(old.0, &none, options);
     let old_exits = a.run(old.1, args.clone(), always.clone())?;
-    let mut b = Execution::new(new.0, options);
+    let mut b = Execution::new(new.0, &none, options);
     let new_exits = b.run(new.1, args.clone(), always)?;
     for (execution, program) in [(&a, old.1), (&b, new.1)] {
         if !execution.choices.is_empty() {
@@ -98,8 +101,8 @@ fn compare(
             )));
         }
         let inputs = new.1.params.iter().cloned().zip(values).collect();
-        let inputs = Counterexample { inputs, choices: vec![] };
-        return Ok(Difference::Differs { inputs, old: old_end, new: new_end });
+        let inputs = Counterexample { inputs, choices: vec![], end: new_end };
+        return Ok(Difference::Differs { inputs, old: old_end });
     }
     Ok(Difference::Equivalent)
 }
@@ -142,5 +145,5 @@ fn outcomes_differ(old: &Exits, new: &Exits) -> Bool {
             differences.push(Bool::and(&[&a.when, &b.when, &equal.not()]));
         }
     }
-    Bool::or(&differences)
+    crate::encode::any(&differences)
 }

@@ -14,6 +14,26 @@ using u64 = unsigned long;
 enum Color { red, green, blue };
 enum class Level : u8 { low, high };
 
+// Classes made of integers, which travel in one register.
+struct Range {
+  i32 begin, end;
+};
+struct Padded {
+  i8 kind; // three bytes of padding follow
+  i32 value;
+};
+struct Triple {
+  i16 a, b, c;
+};
+class Serial {
+public:
+  friend i32 value_of(Serial s) { return s.value; }
+
+private:
+  explicit Serial(i32 v) : value(v) {}
+  i32 value;
+};
+
 namespace broken {
 
 i32 average(i32 a, i32 b) { return (a + b) / 2; }
@@ -130,6 +150,24 @@ i32 skipped(i32 a) {
   a = a - 1;
 end:
   return a;
+}
+
+i32 length(Range r) { return r.end - r.begin; }
+
+i32 previous(Serial s) { return value_of(s) - 1; }
+
+Padded doubled(Padded p) {
+  p.value = p.value * 2;
+  return p;
+}
+i32 through_calls(Padded p) { return doubled(p).value + p.kind; }
+
+i32 combined(Triple t) { return t.a * 65536 + t.b - t.c; }
+
+i32 half_set(i32 a) {
+  Range r;
+  r.begin = a;
+  return r.end;
 }
 
 } // namespace broken
@@ -273,6 +311,33 @@ end:
   return a;
 }
 
+i32 length(Range r) {
+  return r.begin >= 0 && r.end >= 0 ? r.end - r.begin : 0;
+}
+
+i32 previous(Serial s) {
+  return value_of(s) == -2147483647 - 1 ? 0 : value_of(s) - 1;
+}
+
+Padded doubled(Padded p) {
+  p.value = static_cast<i32>(static_cast<u32>(p.value) * 2);
+  return p;
+}
+i64 through_calls(Padded p) {
+  const Padded twice = doubled(p);
+  return static_cast<i64>(twice.value) + p.kind;
+}
+
+i64 combined(Triple t) { return static_cast<i64>(t.a) * 65536 + t.b - t.c; }
+
+i32 half_set(i32 a) {
+  Range r;
+  r.begin = a;
+  r.end = a;
+  const Range copy = r;
+  return copy.end;
+}
+
 } // namespace fixed
 
 // Code that is right but uses what the translation does not cover. It must be
@@ -293,10 +358,24 @@ i32 array(u8 i) {
   return table[i & 3];
 }
 
-struct Pair {
-  i32 first, second;
+struct Choice {
+  i32 value;
+  bool chosen;
 };
-i32 class_value(Pair p) { return p.first; }
+i32 class_value(Choice c) { return c.value; }
+
+Range partly_set(i32 a) {
+  Range r;
+  if (a > 0)
+    r.begin = a;
+  r.end = a;
+  return r;
+}
+
+i32 reached_by_pointer(Range r) {
+  const Range *p = &r;
+  return p->end;
+}
 
 i32 floating(i32 a) { return static_cast<i32>(a * 0.5); }
 

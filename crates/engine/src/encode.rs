@@ -25,6 +25,15 @@ pub fn bv(width: u32, value: &BigUint) -> BV {
     BV::from_str(width, &value.to_string()).expect("a decimal number")
 }
 
+/// Whether one of them holds. An `or` of nothing is not valid SMT-LIB.
+pub fn any(all: &[Bool]) -> Bool {
+    if all.is_empty() { Bool::from_bool(false) } else { Bool::or(all) }
+}
+
+pub fn all(all: &[Bool]) -> Bool {
+    if all.is_empty() { Bool::from_bool(true) } else { Bool::and(all) }
+}
+
 impl Term {
     /// An unknown value of a type.
     pub fn fresh(name: &str, ty: &Type, package: &Package) -> Encoded<Term> {
@@ -63,7 +72,7 @@ impl Term {
             (Term::Rec(_, a), Term::Rec(_, b)) => {
                 let equal: Vec<Bool> =
                     a.iter().zip(b).map(|((_, a), (_, b))| a.equals(b)).collect();
-                Bool::and(&equal)
+                all(&equal)
             }
             _ => unreachable!("validated"),
         }

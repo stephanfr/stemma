@@ -1,0 +1,286 @@
+//! What the spec language accepts, what it refuses and why, and how it reads
+//! in English.
+
+use stemma_core::ast::Package;
+use stemma_spec::resolve::{Definitions, contract, definition};
+use stemma_spec::syntax::{ExprKind, Item, Outcome};
+use stemma_spec::{Place, chapter, english, parse};
+
+const START: Place = Place { line: 1, column: 1 };
+
+fn package() -> Package {
+    stemma_core::read_text(include_str!("../../../tests/core/contracts.core")).unwrap()
+}
+
+/// The first error in a text, or nothing.
+fn error(text: &str) -> Option<String> {
+    let package = package();
+    let run = || {
+        let items = parse(text, START)?;
+        let definitions = Definitions::new(&items)?;
+        for item in &items {
+            match item {
+                Item::Define(d) => definition(d, &definitions, &package)?,
+                Item::Contract(c) => drop(contract(c, &definitions, &package)?),
+            }
+        }
+        Ok::<_, stemma_spec::Error>(())
+    };
+    run().err().map(|e| e.to_string())
+}
+
+#[test]
+fn errors_say_what_is_wrong() {
+    let cases = [
+        // Form
+        ("hello", "1:1: expected `define` or `contract`, not `hello`"),
+        ("define a = b = 1", "1:14: `=` defines a name; to compare, write `==`"),
+        (
+            "define a = 1 < 2 > 1",
+            "1:18: these comparisons do not form a chain; join them with `and`",
+        ),
+        (
+            "define a = 1 != 2 != 3",
+            "1:19: these comparisons do not form a chain; join them with `and`",
+        ),
+        ("define a = 2^3^4", "1:15: use parentheses to say which `^` comes first"),
+        ("define a = 0x10", "1:12: `0x10` is not a decimal number"),
+        ("define when = 1", "1:8: `when` has a fixed meaning, so it cannot name a definition"),
+        ("define uint8 = 1", "1:8: `uint8` is a type, so it cannot name a definition"),
+        ("define a = old", "1:12: `old` cannot be used yet"),
+        ("contract doubled(n: uint32)", "1:10: this contract does not say what the function does"),
+        (
+            "contract doubled(n: uint32) otherwise: returns 1",
+            "1:29: `otherwise` needs a `when` before it",
+        ),
+        (
+            "contract doubled(n: uint32) returns 1 when n == 1: returns 2",
+            "1:39: no case can follow this one, which covers the rest",
+        ),
+        (
+            "contract doubled(n: uint32) returns 1 assumed because \"  \"",
+            "1:55: a contract is only assumed for a reason",
+        ),
+        // Names
+        ("define a = b", "1:12: nothing here is called `b`"),
+        ("define a = b(1)", "1:12: there is no definition `b`"),
+        ("define a = 1 define a = 2", "1:21: `a` is defined twice"),
+        (
+            "define a = b define b = a",
+            "1:12: in the definition of `b`, the definition of `a` leads back to itself",
+        ),
+        ("contract tripled(n: uint32) returns 1", "1:10: the code has no function `tripled`"),
+        (
+            "contract careful(n: uint32) returns 1",
+            "1:10: the code has no function `careful`; did you mean `broken.careful`?",
+        ),
+        ("contract doubled(n: uint32) returns n.x", "1:37: this has no field `x`: it is `uint32`"),
+        (
+            "contract fixed.same(p: Pair) returns p.third",
+            "1:38: `shapes.Pair` has no field `third`",
+        ),
+        ("contract fixed.same(p: Triple) returns p", "1:21: there is no type `Triple`"),
+        (
+            "contract ring.before(b: uint32, a: uint32) returns true",
+            "1:22: `b` is a different parameter in the code",
+        ),
+        (
+            "define n = 1 contract doubled(n: uint32) returns n",
+            "1:31: `n` is also the name of a definition",
+        ),
+        ("contract doubled(n: uint32) let n = 1 returns n", "1:33: `n` has a meaning here already"),
+        // Types
+        (
+            "contract doubled(n: uint16) returns 1",
+            "1:18: `n` is an integer of 32 bits in the code, not `uint16`",
+        ),
+        (
+            "contract doubled() returns 1",
+            "1:10: `doubled` has 1 parameters, but the contract names 0",
+        ),
+        (
+            "contract doubled(n: uint32) returns n == 1",
+            "1:37: the function returns an integer of 32 bits, but this is a truth value",
+        ),
+        (
+            "contract doubled(n: uint32) returns 2 * n",
+            "1:37: this number can have any size; write `uint32(…)` or `int32(…)` to say how it becomes the function's result",
+        ),
+        (
+            "contract doubled(n: uint32) returns 2^32",
+            "1:37: 4294967296 does not fit an integer of 32 bits",
+        ),
+        (
+            "contract doubled(n: uint32) when n: returns 1",
+            "1:34: this has to be true or false, but is `uint32`",
+        ),
+        (
+            "contract doubled(n: uint32) returns 1 + (n == 1)",
+            "1:41: this has to be a number, but is a truth value",
+        ),
+        (
+            "contract doubled(n: uint32) when n == true: returns 1",
+            "1:39: `uint32` cannot be compared with a truth value",
+        ),
+        (
+            "contract fixed.same(p: Pair) when p.first < 5: returns p",
+            "1:45: an integer of 32 bits without a sign (`uint32(…)` and `int32(…)` give it one) cannot be compared with a number",
+        ),
+        ("define f(a: uint8) = a define g = f(256)", "1:37: 256 is not a `uint8`"),
+        (
+            "define f(a: uint8) = a define g(b: int8) = f(b)",
+            "1:46: `a` has to be a `uint8`, but this is `int8`",
+        ),
+        ("define f(a: uint8) = a define g = f(1, 2)", "1:35: `f` takes 1 values, not 2"),
+        (
+            "contract doubled(n: uint32) raises rust.panic",
+            "1:29: the function does not raise `rust.panic`: it never raises anything",
+        ),
+        // Size
+        ("define a = 2^5000", "1:12: this power is negative or too large"),
+    ];
+    for (text, message) in cases {
+        assert_eq!(error(text).as_deref(), Some(message), "{text}");
+    }
+}
+
+#[test]
+fn correct_texts_are_accepted() {
+    for text in [
+        "",
+        "# only a comment",
+        "define a = -2^3 * 4 + 1",
+        "define f(a: uint8, b: int) = a + b == b + a and not (a < 0 or a > 255)",
+        "define half = 2^31 contract doubled(n: uint32) when n < half: returns 1 otherwise: returns -1",
+        "contract fixed.same(p: shapes.Pair) let q = p returns q",
+        "contract fixed.same(p: Pair) when p.first == p.second: returns p otherwise: unspecified",
+        "contract fixed.days_left(today: int, due: int)\n  when due - today < 0: raises python.ValueError\n  otherwise: returns due - today",
+        // A definition with arguments does not clash with a parameter.
+        "define n(x: int) = x + 1 contract doubled(n: uint32) returns uint32(n(n))",
+    ] {
+        assert_eq!(error(text), None, "{text}");
+    }
+}
+
+/// The text comes from users, so it must not exhaust anything.
+#[test]
+fn hostile_texts_are_refused() {
+    let deep = |open: &str, close: &str| {
+        format!("define a = {}1{}", open.repeat(100_000), close.repeat(100_000))
+    };
+    for text in [deep("(", ")"), deep("-", ""), deep("a(", ")"), deep("1+", ""), deep("1*", "")] {
+        let message = error(&text).unwrap();
+        assert!(message.contains("too deeply") || message.contains("too long"), "{message}");
+    }
+    let nots = format!("define a = {}true", "not ".repeat(100_000));
+    assert!(error(&nots).unwrap().contains("too deeply"));
+    assert!(error(&format!("define a = {}", "9".repeat(100_000))).unwrap().contains("too long"));
+    // Definitions that double in size at each step.
+    let mut text = "define d0(x: int) = x\n".to_string();
+    for i in 1..60 {
+        text += &format!("define d{i}(x: int) = d{}(d{}(x) + x)\n", i - 1, i - 1);
+    }
+    assert!(error(&text).unwrap().contains("too large"));
+    let fields = format!("define f(p: Pair) = p{}", ".first".repeat(100_000));
+    assert!(error(&fields).unwrap().contains("too long"));
+}
+
+#[test]
+fn function_names_can_hold_almost_anything() {
+    for (text, name, params) in [
+        ("contract a::b::operator<(x: T) unspecified", "a::b::operator<", 1),
+        ("contract operator()(x: T, y: U<V, W>) unspecified", "operator()", 2),
+        ("contract operator()() unspecified", "operator()", 0),
+        ("contract A::operator bool() unspecified", "A::operator bool", 0),
+        (
+            "contract <Vec<T> as Index<usize>>::index(\n  i: uint64) unspecified",
+            "<Vec<T> as Index<usize>>::index",
+            1,
+        ),
+        ("contract (*Buffer).Write(p: seq) unspecified", "(*Buffer).Write", 1),
+    ] {
+        let items = parse(text, START).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let [Item::Contract(c)] = &items[..] else { panic!("{text}") };
+        assert_eq!((c.function.as_str(), c.params.len()), (name, params), "{text}");
+    }
+}
+
+#[test]
+fn operators_bind_as_in_mathematics() {
+    let same = [
+        ("a or b and not c == d", "a or (b and (not (c == d)))"),
+        ("-2^2 + 3 * 4 - 5", "((-(2^2)) + (3 * 4)) - 5"),
+        ("0 <= a < b", "0 <= a < b"),
+    ];
+    for (short, long) in same {
+        let read = |text: &str| {
+            let items = parse(&format!("define x = {text}"), START).unwrap();
+            let Item::Define(d) = &items[0] else { unreachable!() };
+            english::written(&d.value)
+        };
+        assert_eq!(read(short), read(long));
+        assert_eq!(read(&read(short)), read(short));
+    }
+}
+
+#[test]
+fn chapters_keep_prose_and_places_apart() {
+    let text = "# Title\n\n```text\n```stemma\nnot formal\n```\n\nProse.\n\n```stemma\ndefine a = 1\n\n\ndefine b = ?\n```\n";
+    assert_eq!(chapter::read(text).unwrap_err().to_string(), "14:12: unexpected `?`");
+    let parts = chapter::read(&text.replace('?', "2")).unwrap();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(chapter::items(&parts).map(Item::name).collect::<Vec<_>>(), ["a", "b"]);
+    let open = chapter::read("```stemma\ndefine a = 1").unwrap_err();
+    assert_eq!(open.to_string(), "2:1: this formal block is not closed");
+}
+
+#[test]
+fn dependencies_are_exact() {
+    let text = "define a = 1 define b(x: int) = a + x define c = 2 define n(x: int) = c \
+                contract doubled(n: uint32) when b(n) > 1: returns 1 otherwise: unspecified";
+    let items = parse(text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let names: Vec<_> = definitions.reached(&items[4]).iter().map(|d| d.name.as_str()).collect();
+    // Not `n`, which is a parameter here, and so not `c`.
+    assert_eq!(names, ["a", "b"]);
+}
+
+#[test]
+fn contracts_read_as_english() {
+    let text = "define limit = 2^31
+        define distance(a: uint32, b: uint32) = uint32(b - a)
+        define near(a: uint32, b: uint32) = 0 < distance(a, b) < limit
+        contract ring.before(a: uint32, b: uint32)
+          let ahead = distance(a, b)
+          requires a != 7
+          when ahead == 0:            returns false
+          when 0 < ahead < 2^31:      returns true
+          when ahead == limit:        unspecified
+          otherwise:                  returns a == b or near(a, b)";
+    let items = parse(text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let Item::Contract(c) = &items[3] else { unreachable!() };
+    let used = definitions.reached(&items[3]);
+    let english = english::contract(c, &used, &definitions);
+    assert_eq!(
+        english.contract,
+        [
+            "Here `ahead` stands for `distance(a, b)`.",
+            "Whoever calls it must make sure that `a` differs from 7.",
+            "If `ahead` equals 0, it returns false.",
+            "If `ahead` is from 1 to 2,147,483,647, it returns true.",
+            "If `ahead` equals `limit`, it returns, but the contract does not say what.",
+            "In all other cases, it returns whether `a` equals `b` or `near(a, b)` holds.",
+        ]
+    );
+    assert_eq!(
+        english.definitions,
+        [
+            "`distance(a, b)` is `b - a`, wrapped around to stay from 0 to 4,294,967,295.",
+            "`limit` is 2,147,483,648.",
+            "`near(a, b)` means that 0 is less than `distance(a, b)` and `distance(a, b)` is less than `limit`.",
+        ]
+    );
+    let Outcome::Returns(e) = &c.cases[3].outcome else { unreachable!() };
+    assert!(matches!(e.kind, ExprKind::Or(..)));
+}
