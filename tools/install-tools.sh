@@ -9,7 +9,9 @@
 #   cpp       LLVM/Clang, the AArch64 cross-compiler and QEMU
 #   release   Arm's bare-metal GCC and CppUTest for AArch64 Linux, into /opt;
 #             needs cpp. Only for tests of release builds
-# Only adapters/ needs the last three groups.
+#   browser   Playwright and Chromium without a window, into /opt/playwright.
+#             Only for tests of the browser application
+# Only adapters/ needs protobuf, cpp and release.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -137,10 +139,37 @@ install_release() {
   echo "cpputest $CPPUTEST_VERSION"
 }
 
-[[ $# -gt 0 ]] || { sed -n '2,13p' "$0"; exit 1; }
+install_browser() {
+  # What the browser is linked with, and one font.
+  apt_install python3 unzip fontconfig fonts-dejavu-core libasound2t64 libatk-bridge2.0-0t64 \
+    libatk1.0-0t64 libatspi2.0-0t64 libdbus-1-3 libgbm1 libnspr4 libnss3 libx11-6 libxcb1 \
+    libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+  rm -rf /opt/playwright
+  mkdir -p /opt/playwright/python
+  fetch "$PLAYWRIGHT_URL" "$PLAYWRIGHT_SHA256" "$tmp/playwright.whl"
+  fetch "$GREENLET_URL" "$GREENLET_SHA256" "$tmp/greenlet.whl"
+  fetch "$PYEE_URL" "$PYEE_SHA256" "$tmp/pyee.whl"
+  fetch "$TYPING_EXTENSIONS_URL" "$TYPING_EXTENSIONS_SHA256" "$tmp/typing_extensions.whl"
+  local wheel shell=chrome-headless-shell-linux64
+  for wheel in playwright greenlet pyee typing_extensions; do
+    unzip -q "$tmp/$wheel.whl" -d /opt/playwright/python
+  done
+  chmod a+x /opt/playwright/python/playwright/driver/node
+  fetch "https://cdn.playwright.dev/builds/cft/$CHROMIUM_VERSION/linux64/$shell.zip" \
+    "$CHROMIUM_SHA256" "$tmp/chromium.zip"
+  unzip -q "$tmp/chromium.zip" -d "$tmp/chromium"
+  mv "$tmp/chromium/$shell" /opt/playwright/chromium
+  chmod -R a+rX /opt/playwright
+  expect playwright "$PLAYWRIGHT_VERSION" \
+    "$(/opt/playwright/python/playwright/driver/node /opt/playwright/python/playwright/driver/package/cli.js --version | awk '{print $2}')"
+  expect chromium "$CHROMIUM_VERSION" \
+    "$(/opt/playwright/chromium/chrome-headless-shell --version | grep -oE '[0-9.]+[0-9]' | head -1)"
+}
+
+[[ $# -gt 0 ]] || { sed -n '2,15p' "$0"; exit 1; }
 for group in "$@"; do
   case "$group" in
-    base|rust|solvers|postgres|protobuf|cpp|release) "install_$group" ;;
+    base|rust|solvers|postgres|protobuf|cpp|release|browser) "install_$group" ;;
     *) echo "unknown group: $group" >&2; exit 1 ;;
   esac
 done

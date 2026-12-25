@@ -55,7 +55,7 @@ pub fn page(
 }
 
 /// The first heading, or else the name.
-fn title(state: &State, chapter: &Chapter) -> String {
+pub fn title(state: &State, chapter: &Chapter) -> String {
     let prose = chapter.parts.iter().find_map(|part| match part {
         Part::Prose(id) => match &state[id].body {
             Body::Prose(text) => Some(text),
@@ -67,7 +67,7 @@ fn title(state: &State, chapter: &Chapter) -> String {
     heading.unwrap_or(&chapter.name).trim().into()
 }
 
-fn block(
+pub fn block(
     id: Uuid,
     state: &State,
     project: &Project,
@@ -99,7 +99,8 @@ fn block(
         }
     }
     if let Some(known) = report.contracts.get(&id) {
-        block.code = known.code.clone();
+        let code = known.code.iter();
+        block.code = code.map(|c| (c.signature.clone(), c.place.clone())).collect();
         block.samples = samples(known);
         block.marks.push(verdict(known));
     }

@@ -35,6 +35,28 @@ pub struct Change {
     pub new: Option<Version>,
 }
 
+/// Someone else is working on an item. The name is the committed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub item: Uuid,
+    pub kind: &'static str,
+    pub name: String,
+    pub by: String,
+    pub at: String,
+}
+
+/// What a merge would do.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    /// The commit it would be added to.
+    pub commit: Hash,
+    /// Without those in conflict.
+    pub changes: Vec<Change>,
+    pub conflicts: Vec<Conflict>,
+    /// The revisions of code that would come with it.
+    pub code: Code,
+}
+
 /// The newest state of a branch.
 #[derive(Debug, Clone)]
 pub struct Head {
@@ -156,35 +178,72 @@ impl Store {
         let (mut tx, access) = self.enter(user, workspace, Role::Author).await?;
         let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
         let (committed, _, mut state) = with_drafts(&mut tx, access, &branch, from).await?;
-        for (item, version) in items::edit(&state, chapter, text)? {
-            let base = committed.get(&item);
-            match &version {
-                Some(version) => state.insert(item, version.clone()),
-                None => state.remove(&item),
-            };
-            if base == version.as_ref() {
-                discard(&mut tx, access, &branch, Some(item)).await?;
-                continue;
-            }
-            if let Some(version) = &version {
-                add_item(&mut tx, access, item, version).await?;
-            }
-            sqlx::query(
-                "INSERT INTO draft (branch_id, user_id, item_id, base_hash, version_hash)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (branch_id, user_id, item_id)
-                 DO UPDATE SET version_hash = $5, updated_at = now()",
-            )
-            .bind(branch.id)
-            .bind(access.user)
-            .bind(item)
-            .bind(base.map(|v| v.hash))
-            .bind(version.map(|v| v.hash))
-            .execute(&mut *tx)
-            .await?;
-        }
+        let edits = items::edit(&state, chapter, text)?;
+        save(&mut tx, access, &branch, &committed, &mut state, edits).await?;
         tx.commit().await?;
         Ok(changes(&committed, &state))
+    }
+
+    /// Gives one definition, contract or claim a new text, even a new name.
+    pub async fn edit_item(
+        &self,
+        user: Uuid,
+        workspace: &str,
+        name: &str,
+        from: Hash,
+        item: Uuid,
+        text: &str,
+    ) -> Result<Vec<Change>> {
+        let (mut tx, access) = self.enter(user, workspace, Role::Author).await?;
+        let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
+        let (committed, _, mut state) = with_drafts(&mut tx, access, &branch, from).await?;
+        let edits = vec![items::edit_one(&state, item, text)?];
+        save(&mut tx, access, &branch, &committed, &mut state, edits).await?;
+        tx.commit().await?;
+        Ok(changes(&committed, &state))
+    }
+
+    /// The newest commit, and the same with the user's own drafts. Refused if
+    /// someone else has changed an item since it was drafted.
+    pub async fn drafted(&self, user: Uuid, workspace: &str, name: &str) -> Result<(Head, State)> {
+        let (mut tx, access) = self.enter(user, workspace, Role::Viewer).await?;
+        let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
+        let state = head_state(&mut tx, branch.id).await?;
+        let mut mine = state.clone();
+        for draft in drafts(&mut tx, access, &branch).await? {
+            if state.get(&draft.item) != draft.base.as_ref() {
+                return Err(Error::Moved { now: branch.commit });
+            }
+            set(&mut mine, draft.item, draft.new);
+        }
+        Ok((Head { commit: branch.commit, state }, mine))
+    }
+
+    /// Who else has drafts of items on this branch, for those who may have some
+    /// themselves. It says nothing of what is in them, or of new items.
+    pub async fn others(&self, user: Uuid, workspace: &str, name: &str) -> Result<Vec<Notice>> {
+        let (mut tx, access) = self.enter(user, workspace, Role::Author).await?;
+        let branch = branch(&mut tx, access, name, "").await?;
+        let rows: Vec<(Uuid, String, String, String, String)> = sqlx::query_as(
+            "SELECT d.item_id, v.kind, v.body, u.display_name,
+                    to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')
+             FROM draft d JOIN head h ON h.branch_id = d.branch_id AND h.item_id = d.item_id
+             JOIN version v ON v.hash = h.version_hash
+             JOIN app_user u ON u.id = d.user_id AND u.active
+             JOIN membership m ON m.user_id = u.id AND m.workspace_id = $3
+             WHERE d.branch_id = $1 AND d.user_id <> $2
+             ORDER BY d.updated_at DESC, u.display_name, d.item_id",
+        )
+        .bind(branch.id)
+        .bind(access.user)
+        .bind(access.workspace)
+        .fetch_all(&mut *tx)
+        .await?;
+        let notice = |(item, kind, body, by, at): (_, String, String, _, _)| {
+            let body = Body::parse(&kind, &body)?;
+            Ok(Notice { item, kind: body.kind(), name: body.name(), by, at })
+        };
+        rows.into_iter().map(notice).collect()
     }
 
     pub async fn drafts(&self, user: Uuid, workspace: &str, name: &str) -> Result<Vec<Change>> {
@@ -212,19 +271,34 @@ impl Store {
 
     /// Bases the drafts on the newest commit. Where someone else has changed the
     /// same item, `choices` says whether the draft (`Ours`) or the commit
-    /// (`Theirs`) counts. Without a choice nothing is written.
+    /// (`Theirs`) counts. Without a choice nothing is written. `from` is the
+    /// commit that the drafts started from, for callers that know it: each draft
+    /// remembers what it changed, so the rest counts as it is now.
     pub async fn update(
         &self,
         user: Uuid,
         workspace: &str,
         name: &str,
-        from: Hash,
+        from: Option<Hash>,
         choices: &Choices,
     ) -> Result<Hash> {
         let (mut tx, access) = self.enter(user, workspace, Role::Author).await?;
         let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
-        let (committed, _, drafted) = with_drafts(&mut tx, access, &branch, from).await?;
         let head = head_state(&mut tx, branch.id).await?;
+        let (committed, drafted) = match from {
+            Some(from) => {
+                let (committed, _, drafted) = with_drafts(&mut tx, access, &branch, from).await?;
+                (committed, drafted)
+            }
+            None => {
+                let (mut committed, mut drafted) = (head.clone(), head.clone());
+                for draft in drafts(&mut tx, access, &branch).await? {
+                    set(&mut committed, draft.item, draft.base);
+                    set(&mut drafted, draft.item, draft.new);
+                }
+                (committed, drafted)
+            }
+        };
         let merged = merge::merge(&[committed], &drafted, &head, choices);
         let merged = merged.map_err(Error::Conflict)?;
         discard(&mut tx, access, &branch, None).await?;
@@ -341,28 +415,73 @@ impl Store {
             return Err(Error::Moved { now: branch.commit });
         }
         let source = find(&mut tx, access, source).await?;
-        let bases = merge_bases(&mut tx, from, source).await?;
-        if bases.contains(&source) {
+        let plan = Plan::new(&mut tx, from, source).await?;
+        let ours = &plan.ours;
+        let new =
+            merge::merge(&plan.bases, ours, &plan.theirs, choices).map_err(Error::Conflict)?;
+        let before = snapshot_of(&mut tx, from).await?;
+        let snapshot = snapshot(&mut tx, access, before, &plan.code).await?;
+        let parents = [Some(from), Some(source)];
+        let commit = write(&mut tx, access, parents, message, snapshot, ours, &new).await?;
+        advance(&mut tx, &branch, commit, &changes(ours, &new)).await?;
+        tx.commit().await?;
+        Ok(commit)
+    }
+
+    /// What `merge` would do. Nothing is written.
+    pub async fn merge_preview(
+        &self,
+        user: Uuid,
+        workspace: &str,
+        name: &str,
+        source: &str,
+    ) -> Result<Preview> {
+        let (mut tx, access) = self.enter(user, workspace, Role::Viewer).await?;
+        let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
+        let source = find(&mut tx, access, source).await?;
+        let plan = Plan::new(&mut tx, branch.commit, source).await?;
+        let merge = |choices| merge::merge(&plan.bases, &plan.ours, &plan.theirs, choices);
+        let (new, conflicts) = match merge(&Choices::new()) {
+            Ok(new) => (new, vec![]),
+            Err(conflicts) => {
+                let ours = conflicts.iter().map(|c| (c.item, Side::Ours)).collect();
+                (merge(&ours).map_err(Error::Conflict)?, conflicts)
+            }
+        };
+        let changes = changes(&plan.ours, &new);
+        Ok(Preview { commit: branch.commit, changes, conflicts, code: plan.code })
+    }
+}
+
+/// Everything that a merge looks at.
+struct Plan {
+    bases: Vec<State>,
+    ours: State,
+    theirs: State,
+    /// The revisions that only the other side has moved to.
+    code: Code,
+}
+
+impl Plan {
+    async fn new(db: &mut Db, from: Hash, source: Hash) -> Result<Plan> {
+        let common = merge_bases(db, from, source).await?;
+        if common.contains(&source) {
             return invalid("everything there is on this branch already");
         }
-        let mut states = vec![];
+        let mut bases = vec![];
         let mut codes = vec![];
-        for base in &bases {
-            states.push(state_at(&mut tx, *base).await?);
-            let snapshot = snapshot_of(&mut tx, *base).await?;
-            codes.push(code_of(&mut tx, snapshot).await?);
+        for base in &common {
+            bases.push(state_at(db, *base).await?);
+            let snapshot = snapshot_of(db, *base).await?;
+            codes.push(code_of(db, snapshot).await?);
         }
-        let ours = head_state(&mut tx, branch.id).await?;
-        let theirs = state_at(&mut tx, source).await?;
-        let new = merge::merge(&states, &ours, &theirs, choices).map_err(Error::Conflict)?;
-
         // The code has no item to choose a side for. Whoever merges commits the
         // right revision first.
-        let our_snapshot = snapshot_of(&mut tx, from).await?;
-        let our_code = code_of(&mut tx, our_snapshot).await?;
-        let their_snapshot = snapshot_of(&mut tx, source).await?;
-        let mut newer = Code::new();
-        for (repo, theirs) in code_of(&mut tx, their_snapshot).await? {
+        let our_snapshot = snapshot_of(db, from).await?;
+        let our_code = code_of(db, our_snapshot).await?;
+        let their_snapshot = snapshot_of(db, source).await?;
+        let mut code = Code::new();
+        for (repo, theirs) in code_of(db, their_snapshot).await? {
             let ours = our_code.get(&repo);
             if ours == Some(&theirs) || codes.iter().any(|c| c.get(&repo) == Some(&theirs)) {
                 continue;
@@ -373,14 +492,10 @@ impl Store {
                      on both first"
                 ));
             }
-            newer.insert(repo, theirs);
+            code.insert(repo, theirs);
         }
-        let snapshot = snapshot(&mut tx, access, our_snapshot, &newer).await?;
-        let parents = [Some(from), Some(source)];
-        let commit = write(&mut tx, access, parents, message, snapshot, &ours, &new).await?;
-        advance(&mut tx, &branch, commit, &changes(&ours, &new)).await?;
-        tx.commit().await?;
-        Ok(commit)
+        let (ours, theirs) = (state_at(db, from).await?, state_at(db, source).await?);
+        Ok(Plan { bases, ours, theirs, code })
     }
 }
 
@@ -537,6 +652,9 @@ async fn with_drafts(
     let mut state = committed.clone();
     for draft in &drafts {
         if committed.get(&draft.item) != draft.base.as_ref() {
+            if from == branch.commit {
+                return Err(Error::Moved { now: from });
+            }
             return invalid(format!("your drafts did not start from the commit {}", hex(&from)));
         }
         match &draft.new {
@@ -545,6 +663,50 @@ async fn with_drafts(
         };
     }
     Ok((committed, drafts, state))
+}
+
+fn set(state: &mut State, item: Uuid, version: Option<Version>) {
+    match version {
+        Some(version) => state.insert(item, version),
+        None => state.remove(&item),
+    };
+}
+
+/// Writes edits as drafts, and into `state`. One that undoes a change leaves no
+/// draft.
+async fn save(
+    db: &mut Db,
+    access: Access,
+    branch: &Branch,
+    committed: &State,
+    state: &mut State,
+    edits: Vec<(Uuid, Option<Version>)>,
+) -> Result<()> {
+    for (item, version) in edits {
+        let base = committed.get(&item);
+        set(state, item, version.clone());
+        if base == version.as_ref() {
+            discard(db, access, branch, Some(item)).await?;
+            continue;
+        }
+        if let Some(version) = &version {
+            add_item(db, access, item, version).await?;
+        }
+        sqlx::query(
+            "INSERT INTO draft (branch_id, user_id, item_id, base_hash, version_hash)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (branch_id, user_id, item_id)
+             DO UPDATE SET version_hash = $5, updated_at = now()",
+        )
+        .bind(branch.id)
+        .bind(access.user)
+        .bind(item)
+        .bind(base.map(|v| v.hash))
+        .bind(version.map(|v| v.hash))
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn discard(db: &mut Db, access: Access, branch: &Branch, item: Option<Uuid>) -> Result<u64> {

@@ -27,7 +27,8 @@ Whoever can reach the database creates accounts and workspaces. Everything else 
 ```text
 stemma sign-in http://localhost:7300 --email ada@example.com
 stemma workspace add-repo net minimaltcpip https://github.com/stephanfr/minimaltcpip
-stemma ingest … --send net/minimaltcpip          # or: stemma package send FILE net/minimaltcpip
+stemma ingest … --send net/minimaltcpip --source DIRECTORY
+                                                 # or: stemma package send FILE net/minimaltcpip
 
 stemma spec put sequence-numbers docs/chapters/sequence-numbers.md -w net
 stemma spec commit -m "Sequence numbers" --code minimaltcpip=REVISION -w net
@@ -39,6 +40,26 @@ stemma weave sequence-numbers --out page.html -w net
 
 A commit names one revision for each repository. `prove` asks only for what is not known yet. `--again` also asks again about what ended as unknown.
 
+## In the browser
+
+Open the address of the server, such as `http://localhost:7300`, and sign in with the same account. Everything from the first contract to its approval works there:
+
+| Page | What it is for |
+| --- | --- |
+| Chapters | Reading: prose, contracts in English, examples, the source code, proofs and approvals |
+| Edit this chapter | Writing. The preview follows while you type. **Check** keeps the draft and asks for the proofs of what the chapter rests on |
+| My drafts | Your changes beside what is committed. Commit them, then ask for a review |
+| Reviews | Who was asked, and who has approved what |
+| Lapsed approvals | What was approved beside what is there now |
+| Branches | What a merge would change, with a choice for each conflict |
+| Code | What a new revision of the code does to the contracts. Where a function only has a new name, one button changes the contract, once you have said that it is the same |
+
+- **Source code** appears if it was sent along: `stemma ingest … --send net/minimaltcpip --source DIRECTORY`. The files are read from git at the revision of the package, not from the directory as it is. `--source NAME=DIRECTORY` adds another repository for files that the package calls `@NAME/…`. Everyone in the workspace can read them.
+- **Reviews:** a request remembers exactly which text it is about. It is no approval and holds none. If the text changes, the request shows both versions and offers no approval any more.
+- **Notices:** authors see that someone else has a draft of the same item, with the name and the time. They never see what is in it, nor that a new item is being written.
+- **Examples** come from the solver, so they appear after **Check**.
+- **Signing in** lasts until the tab is closed, or 12 hours. The token is never a cookie. The page loads nothing from other sites.
+
 ## Working together
 
 - **Drafts** are yours alone until you commit them.
@@ -48,8 +69,8 @@ A commit names one revision for each repository. `prove` asks only for what is n
 
 | Role | May also |
 | --- | --- |
-| Viewer | read everything, except the drafts of others |
-| Author | send packages, edit, commit, branch, merge, ask for proofs |
+| Viewer | read everything, except the drafts of others and who has some |
+| Author | send packages, edit, commit, branch, merge, ask for proofs and reviews |
 | Approver | approve, and withdraw their own approvals |
 | Admin | manage members and repositories |
 

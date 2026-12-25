@@ -590,3 +590,50 @@ async fn two_authors_and_an_approver(pool: PgPool) {
     setup.change(&both.replace("a = 2", "a = 3"));
     assert_eq!(approvals("b"), (0, true));
 }
+
+/// What the browser asks for: one chapter, drafts, previews, and nothing that
+/// someone else must not see.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn drafts_are_checked_before_they_are_committed(pool: PgPool) {
+    let setup = Setup::new(pool, &[]).await;
+    setup.start(CODE, CHAPTER);
+    let branch = "/workspaces/w/branches/main";
+    let author = setup.client("author");
+    let post = |client: &Client, path: &str, body: Json| {
+        client.post_json(&format!("{branch}{path}"), &body)
+    };
+    // A chapter without contracts asks for nothing.
+    let all = post(&author, "/look", json!({ "chapter": "c" })).unwrap();
+    let from = all["commit"].as_str().unwrap();
+    let prose = json!({ "from": from, "text": "Only prose.\n" });
+    post(&author, "/chapters/other", prose).unwrap();
+    let one = json!({ "chapter": "other", "drafts": true });
+    assert_eq!(post(&author, "/prove", one).unwrap()["questions"], 0);
+
+    // A preview writes nothing, and nobody else sees the draft.
+    let count = |what: &'static str| sqlx::query_scalar::<_, i64>(what).fetch_one(&setup.pool);
+    let before = count("SELECT count(*) FROM version").await.unwrap();
+    let wrong = CHAPTER.replace("returns uint32(2 * n)", "returns uint32(3 * n)");
+    let preview = post(&author, "/look", json!({ "chapter": "c", "text": wrong })).unwrap();
+    assert!(preview.to_string().contains("3 * n"));
+    assert_eq!(count("SELECT count(*) FROM version").await.unwrap(), before);
+    post(&author, "/chapters/c", json!({ "from": from, "text": wrong })).unwrap();
+    for user in ["viewer", "approver", "admin"] {
+        for body in [json!({ "chapter": "c", "drafts": true }), json!({ "chapter": "c" })] {
+            let seen = post(&setup.client(user), "/look", body).unwrap();
+            assert!(!seen.to_string().contains("3 * n"), "{user}");
+        }
+    }
+    let duplicate = format!("{CHAPTER}\n```stemma\ndefine largest = 1\n```\n");
+    let refused = post(&author, "/look", json!({ "chapter": "c", "text": duplicate }));
+    let Err(Error::Refused(400, message)) = refused else { panic!("{refused:?}") };
+    assert!(message.to_string().contains("already"), "{message}");
+
+    // The proofs are about the draft, and the commit keeps its own state.
+    post(&author, "/prove", json!({ "chapter": "c", "drafts": true })).unwrap();
+    assert!(setup.worker(&["--once"]).0.wait().unwrap().success());
+    let mine = post(&author, "/look", json!({ "drafts": true })).unwrap();
+    assert_eq!(verdict(&mine, "doubled"), "refuted");
+    assert_eq!(verdict(&setup.status(), "doubled"), "unchecked");
+    assert_eq!(verdict(&setup.status(), "ring.before"), "proved", "the same question");
+}

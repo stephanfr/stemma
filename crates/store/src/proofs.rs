@@ -9,7 +9,7 @@ use stemma_core::ast::{Package, SymbolKind};
 use stemma_core::core_hash;
 use uuid::Uuid;
 
-use crate::history::{branch, check_revision, head_state, repo_id};
+use crate::history::{Code, branch, check_revision, head_state, repo_id};
 use crate::items::{self, Body, State};
 use crate::{Error, Hash, Result, Role, Store, invalid, unhex};
 
@@ -73,18 +73,30 @@ impl Store {
 
     /// The packages of the code that the newest commit of a branch is about.
     pub async fn packages(&self, user: Uuid, workspace: &str, name: &str) -> Result<Vec<Stored>> {
+        let code = self.code(user, workspace, name).await?;
+        self.packages_of(user, workspace, &code).await
+    }
+
+    /// The newest packages for these revisions.
+    pub async fn packages_of(
+        &self,
+        user: Uuid,
+        workspace: &str,
+        code: &Code,
+    ) -> Result<Vec<Stored>> {
         let (mut tx, access) = self.enter(user, workspace, Role::Viewer).await?;
-        let branch = branch(&mut tx, access, name, "").await?;
+        let (repos, revisions): (Vec<&str>, Vec<&str>) =
+            code.iter().map(|(repo, revision)| (repo.as_str(), revision.as_str())).unzip();
         let rows: Vec<(Hash, String, String, String)> = sqlx::query_as(
             "SELECT DISTINCT ON (r.name, p.language, p.config) p.hash, r.name, p.git_sha, p.language
-             FROM spec_commit c
-             JOIN code_snapshot_repo s ON s.snapshot_id = c.snapshot_id
-             JOIN package p ON p.repo_id = s.repo_id AND p.git_sha = s.git_sha
-             JOIN repo r ON r.id = p.repo_id
-             WHERE c.id = $1
+             FROM unnest($2::text[], $3::text[]) AS wanted(name, git_sha)
+             JOIN repo r ON r.name = wanted.name AND r.workspace_id = $1
+             JOIN package p ON p.repo_id = r.id AND p.git_sha = wanted.git_sha
              ORDER BY r.name, p.language, p.config, p.ingested_at DESC, p.hash",
         )
-        .bind(branch.commit)
+        .bind(access.workspace)
+        .bind(repos)
+        .bind(revisions)
         .fetch_all(&mut *tx)
         .await?;
         let stored = |(hash, repo, revision, language)| Stored { hash, repo, revision, language };
@@ -178,6 +190,7 @@ async fn write_symbols(db: &mut Db, repo: Uuid, revision: &str, package: &Packag
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub item: Uuid,
+    pub approver: Uuid,
     /// The approver's name.
     pub by: String,
     pub at: String,
@@ -255,23 +268,34 @@ impl Store {
     }
 
     pub async fn approvals(&self, user: Uuid, workspace: &str, name: &str) -> Result<Approvals> {
+        let state = self.head(user, workspace, name).await?.state;
+        self.approvals_of(user, workspace, &state).await
+    }
+
+    /// The same for any state, such as one with drafts in it.
+    pub async fn approvals_of(
+        &self,
+        user: Uuid,
+        workspace: &str,
+        state: &State,
+    ) -> Result<Approvals> {
         let (mut tx, access) = self.enter(user, workspace, Role::Viewer).await?;
-        let branch = branch(&mut tx, access, name, "FOR SHARE").await?;
-        let state = head_state(&mut tx, branch.id).await?;
-        let closures = items::closures(&items::formals(&state)?)?;
+        let closures = items::closures(&items::formals(state)?)?;
         let ids: Vec<Uuid> = closures.keys().copied().collect();
         let rows: Vec<(Uuid, Hash, Uuid, String, String)> = sqlx::query_as(
             "SELECT a.item_id, a.closure_hash, a.approver_id, u.display_name,
                     to_char(a.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')
              FROM approval a JOIN app_user u ON u.id = a.approver_id
+             JOIN item i ON i.id = a.item_id AND i.workspace_id = $2
              WHERE a.item_id = ANY($1) AND a.revoked_at IS NULL
              ORDER BY a.approved_at, u.display_name",
         )
         .bind(&ids)
+        .bind(access.workspace)
         .fetch_all(&mut *tx)
         .await?;
 
-        let authors = authors(&mut tx, &state).await?;
+        let authors = authors(&mut tx, state).await?;
         let mut all = Approvals::default();
         for (item, closure, approver, by, at) in rows {
             let now = &closures[&item];
@@ -281,19 +305,19 @@ impl Store {
             }
             let parts = std::iter::once(&item).chain(&now.definitions);
             let own = parts.filter_map(|i| authors.get(i)).any(|a| a.contains(&approver));
-            all.current.push(Approval { item, by, at, own });
+            all.current.push(Approval { item, approver, by, at, own });
         }
         all.current.iter().for_each(|a| {
             all.lapsed.remove(&a.item);
         });
-        all.reworded = reworded(&mut tx, &state, &closures).await?;
+        all.reworded = reworded(&mut tx, state, &closures).await?;
         Ok(all)
     }
 }
 
 /// Who wrote the present version of each item. A merge only passes on what
 /// others wrote, unless nobody else did.
-async fn authors(db: &mut Db, state: &State) -> Result<HashMap<Uuid, HashSet<Uuid>>> {
+pub(crate) async fn authors(db: &mut Db, state: &State) -> Result<HashMap<Uuid, HashSet<Uuid>>> {
     let (ids, hashes): (Vec<Uuid>, Vec<Hash>) = state.iter().map(|(id, v)| (*id, v.hash)).unzip();
     let rows: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
         "SELECT DISTINCT c.item_id, s.author_id, s.parent2 IS NOT NULL

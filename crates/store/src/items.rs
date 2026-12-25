@@ -365,6 +365,23 @@ pub fn edit(state: &State, name: &str, text: Option<&str>) -> Result<Vec<(Uuid, 
     Ok(result)
 }
 
+/// The change that gives one formal item another text. It stays the same item,
+/// even under another name. Its kind cannot change.
+pub fn edit_one(state: &State, item: Uuid, text: &str) -> Result<(Uuid, Option<Version>)> {
+    let Some(old) = state.get(&item) else {
+        return Err(Error::NotFound(format!("there is no item {item}")));
+    };
+    let text = text.trim().to_string();
+    let new = match (&old.body, formal(&text, START)?) {
+        (Body::Definition(_), Item::Define(_)) => Body::Definition(text),
+        (Body::Contract(_), Item::Contract(_)) => Body::Contract(text),
+        (Body::Loop(_), Item::Loop(_)) => Body::Loop(text),
+        (Body::Type(_), Item::Type(_)) => Body::Type(text),
+        _ => return invalid("the new text is not the same kind of item"),
+    };
+    Ok((item, Some(Version::new(new))))
+}
+
 /// The items of a chapter in order.
 pub fn members(chapter: &Chapter) -> Vec<Uuid> {
     let members = chapter.parts.iter().flat_map(|part| match part {

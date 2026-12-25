@@ -10,6 +10,7 @@ mod remote;
 mod replay;
 mod session;
 mod show;
+mod sources;
 mod specs;
 
 use std::path::PathBuf;
@@ -79,6 +80,8 @@ enum PackageCommand {
         file: PathBuf,
         /// The workspace and the repository, as WORKSPACE/REPO
         to: remote::Target,
+        #[command(flatten)]
+        sources: sources::Sources,
     },
     /// Print a package in text form
     Print { file: PathBuf },
@@ -125,9 +128,10 @@ fn package(command: PackageCommand) -> Result {
             files::package(&file)?;
             println!("{}: valid", file.display());
         }
-        PackageCommand::Send { file, to } => {
+        PackageCommand::Send { file, to, sources } => {
             let (package, _) = files::package(&file)?;
             to.send(&stemma_core::encode(&package))?;
+            sources.send(&to, &package)?;
         }
         PackageCommand::Print { file } => {
             print!("{}", stemma_core::print(&files::package(&file)?.0))

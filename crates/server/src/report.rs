@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value as Json, json};
-use stemma_core::ast::{Package, Program, Referred, SymbolKind};
+use stemma_core::ast::{Package, Program, Referred, Symbol, SymbolKind};
 use stemma_engine::places;
 use stemma_spec::checked::{Contract, Outcome, Rule};
 use stemma_spec::syntax::Item;
 use stemma_store::items::Formal;
-use stemma_store::proofs::{Approvals, Job, Proof, Status};
+use stemma_store::proofs::{Approvals, Job, Proof, Status, Stored};
 use stemma_store::{Hash, hex};
 use uuid::Uuid;
 
@@ -54,13 +54,30 @@ pub struct Answers {
     pub queued: HashSet<Hash>,
 }
 
+/// Where something stands in the source code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Spot {
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
+    /// The first and the last line.
+    pub lines: (u32, u32),
+}
+
+/// A piece of code that an item is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Code {
+    pub signature: String,
+    pub place: String,
+    pub spot: Option<Spot>,
+}
+
 /// A function of the code.
 pub struct Function {
     pub repo: String,
     pub name: String,
     pub instance: String,
-    pub signature: String,
-    pub place: String,
+    pub code: Code,
     pub contract: Option<Uuid>,
     pub verdict: Verdict,
     pub lines: Vec<String>,
@@ -70,8 +87,8 @@ pub struct Function {
 pub struct ItemReport {
     pub verdict: Verdict,
     pub lines: Vec<String>,
-    /// Signature and place of each function.
-    pub code: Vec<(String, String)>,
+    /// The functions.
+    pub code: Vec<Code>,
     /// From the examination of the contract: its samples.
     pub samples: Json,
     /// The names of its parameters.
@@ -126,7 +143,7 @@ impl Report {
     pub fn json(&self, project: &Project, approvals: &Approvals) -> Json {
         let functions = self.functions.iter().map(|f| {
             json!({
-                "repo": f.repo, "name": f.name, "instance": f.instance, "place": f.place,
+                "repo": f.repo, "name": f.name, "instance": f.instance, "place": f.code.place,
                 "contract": f.contract.map(|c| c.to_string()),
                 "verdict": f.verdict.name(), "lines": f.lines,
             })
@@ -168,6 +185,20 @@ impl Report {
     }
 }
 
+pub fn code_of(stored: &Stored, symbol: &Symbol) -> Code {
+    let at = &symbol.location;
+    Code {
+        signature: symbol.signature.clone(),
+        place: format!("{}:{}", at.file, at.begin.line),
+        spot: Some(Spot {
+            repo: stored.repo.clone(),
+            revision: stored.revision.clone(),
+            file: at.file.clone(),
+            lines: (at.begin.line, at.end.line),
+        }),
+    }
+}
+
 fn text_of(project: &Project, item: Uuid) -> &str {
     project.head.state[&item].body.formal().unwrap_or("")
 }
@@ -195,7 +226,7 @@ fn located(package: &Package, source: u32) -> String {
 
 impl View<'_> {
     fn add_to(&self, report: &mut Report) {
-        let package = &*self.unit.package;
+        let package = self.unit.package();
         // What each question alone says, and what else has to hold for it.
         let mut own: Vec<(Verdict, Vec<String>, Vec<String>)> = vec![];
         for (program, task) in package.programs.iter().zip(&self.unit.programs) {
@@ -243,13 +274,12 @@ impl View<'_> {
             if !trusted.is_empty() {
                 lines.push(format!("takes on trust: {}", trusted.join("; ")));
             }
-            let (name, signature, place) = self.symbol(&program.symbol, &program.instance);
+            let (name, code) = self.symbol(&program.symbol, &program.instance);
             report.functions.push(Function {
                 repo: self.unit.stored.repo.clone(),
                 name,
                 instance: program.instance.clone(),
-                signature,
-                place,
+                code,
                 contract: self.unit.item(&program.instance),
                 verdict,
                 lines,
@@ -262,13 +292,12 @@ impl View<'_> {
             gaps.entry(&gap.symbol).or_default().push(reason);
         }
         for (symbol, lines) in gaps {
-            let (name, signature, place) = self.symbol(symbol, symbol);
+            let (name, code) = self.symbol(symbol, symbol);
             report.functions.push(Function {
                 repo: self.unit.stored.repo.clone(),
                 name,
                 instance: symbol.into(),
-                signature,
-                place,
+                code,
                 contract: None,
                 verdict: Verdict::Unsupported,
                 lines,
@@ -287,8 +316,7 @@ impl View<'_> {
                 // Only declared here, so there is no code to look at.
                 let symbol = package.declarations.iter().find(|d| d.instance == instance);
                 let id = symbol.map_or(instance, |d| &d.symbol);
-                let (_, signature, place) = self.symbol(id, instance);
-                entry.code.push((signature, place));
+                entry.code.push(self.symbol(id, instance).1);
                 if contract.assumed.is_some() {
                     verdict = verdict.min(Verdict::Assumed);
                 } else {
@@ -301,7 +329,7 @@ impl View<'_> {
             for f in about {
                 verdict = verdict.min(f.verdict);
                 entry.lines.extend(f.lines.clone());
-                entry.code.push((f.signature.clone(), f.place.clone()));
+                entry.code.push(f.code.clone());
             }
             if let Some(reason) = &contract.assumed {
                 entry.lines.push(format!("nothing is proved; it is assumed because: {reason}"));
@@ -327,7 +355,7 @@ impl View<'_> {
             for f in functions.filter(|f| f.instance == l.instance) {
                 entry.verdict = entry.verdict.min(f.verdict);
                 entry.lines.extend(f.lines.clone());
-                entry.code.push((f.signature.clone(), f.place.clone()));
+                entry.code.push(f.code.clone());
             }
             entry.lines.dedup();
             entry.code.dedup();
@@ -357,7 +385,7 @@ impl View<'_> {
         own: &[(Verdict, Vec<String>, Vec<String>)],
         examined: &HashMap<&str, (Verdict, Vec<String>, Json)>,
     ) -> HashSet<&str> {
-        let programs = &self.unit.package.programs;
+        let programs = &self.unit.package().programs;
         let done = |v: Verdict| matches!(v, Verdict::Proved | Verdict::Assumed);
         let mut open: HashSet<&str> = HashSet::new();
         for (_, c) in &self.unit.set.contracts {
@@ -405,7 +433,7 @@ impl View<'_> {
             if let Some(reason) = contract.and_then(|(_, c)| c.assumed.as_ref()) {
                 found.push(format!("{name}, because {reason}"));
             }
-            for (p, (_, _, relies)) in self.unit.package.programs.iter().zip(own) {
+            for (p, (_, _, relies)) in self.unit.package().programs.iter().zip(own) {
                 if p.instance == name {
                     waiting.extend(relies.iter().map(String::as_str));
                 }
@@ -415,21 +443,21 @@ impl View<'_> {
         found
     }
 
-    /// Name, signature and place of a function.
-    fn symbol(&self, id: &str, instance: &str) -> (String, String, String) {
-        let mut all = self.unit.package.symbols.iter();
+    /// Name and code of a function.
+    fn symbol(&self, id: &str, instance: &str) -> (String, Code) {
+        let mut all = self.unit.package().symbols.iter();
         match all.find(|s| s.id == id && s.kind == SymbolKind::Function) {
-            Some(s) => {
-                let place = format!("{}:{}", s.location.file, s.location.begin.line);
-                (s.name.clone(), s.signature.clone(), place)
+            Some(s) => (s.name.clone(), code_of(&self.unit.stored, s)),
+            None => {
+                let place = "an unknown place".into();
+                (instance.into(), Code { signature: instance.into(), place, spot: None })
             }
-            None => (instance.into(), instance.into(), "an unknown place".into()),
         }
     }
 
     /// The details of an answer, in terms of the code as it is now.
     fn describe(&self, program: &Program, detail: &Json) -> Vec<String> {
-        let package = &*self.unit.package;
+        let package = self.unit.package();
         let contracts = self.unit.contracts();
         let mut lines = vec![];
         let place = |at: &Json| {

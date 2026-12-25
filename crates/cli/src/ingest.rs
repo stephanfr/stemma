@@ -6,6 +6,7 @@ use std::process::Command;
 use clap::Args;
 
 use crate::remote::Target;
+use crate::sources::Sources;
 use crate::{Result, files};
 
 #[derive(Args)]
@@ -26,10 +27,15 @@ pub struct Ingest {
     /// Also send the package to the server, as WORKSPACE/REPO
     #[arg(long, value_name = "WORKSPACE/REPO")]
     send: Option<Target>,
+    #[command(flatten)]
+    sources: Sources,
 }
 
 impl Ingest {
     pub fn run(self) -> Result {
+        if self.send.is_none() && !self.sources.is_empty() {
+            return Err("`--source` needs `--send`".into());
+        }
         run_adapter(&self.adapter, &self.config, &self.out, self.listing.as_deref())?;
         let (package, bytes) = files::package(&self.out)?;
         println!(
@@ -46,6 +52,7 @@ impl Ingest {
         }
         if let Some(target) = &self.send {
             target.send(&bytes)?;
+            self.sources.send(target, &package)?;
         }
         Ok(true)
     }

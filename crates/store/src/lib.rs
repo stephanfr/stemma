@@ -9,6 +9,8 @@ pub mod items;
 pub mod merge;
 pub mod people;
 pub mod proofs;
+pub mod reviews;
+pub mod sources;
 
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;

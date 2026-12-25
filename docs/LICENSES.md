@@ -25,6 +25,8 @@ These are neither linked into Stemma nor distributed with it.
 | cvc5, in the build without GPL components | BSD-3-Clause, with bundled libraries under their own licenses |
 | PostgreSQL | PostgreSQL License |
 | QEMU, Ubuntu's AArch64 GCC and Arm's GCC toolchain, for tests | GPL |
+| Playwright with its Python packages, for tests | Apache-2.0, MIT, PSF-2.0 |
+| Chromium, for tests | BSD-3-Clause, with bundled libraries under their own licenses |
 | CppUTest, linked with the projects' own tests | BSD-3-Clause |
 
 ## If Stemma is distributed as binaries

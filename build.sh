@@ -3,6 +3,7 @@
 #
 #   ./build.sh          everything
 #   ./build.sh core     everything outside adapters/; needs no Clang or LLVM
+#   ./build.sh browser  the browser application, with two people in a real browser
 #   ./build.sh cpp      the C++ adapter, and its exchange of packages with Rust
 #   ./build.sh targets  compile and ingest the verified projects; downloads them once
 #   ./build.sh history  replay their git history and report how anchors fare
@@ -24,6 +25,14 @@ core() {
   step "Rust: tests, with a temporary PostgreSQL server"
   # The end-to-end tests run the programs themselves.
   cargo build --locked --workspace --bins
+  postgres
+  cargo test --locked --workspace
+}
+
+# Starts a server that ends with this script, and sets DATABASE_URL to it. One
+# that is set already may be somebody's real database.
+postgres_runs=no
+postgres() {
   # Not local: the trap runs after this function has returned.
   bin="/usr/lib/postgresql/$POSTGRES_MAJOR/bin"
   scratch=$(mktemp -d)
@@ -35,8 +44,15 @@ core() {
   "$bin/pg_ctl" -D "$scratch/data" -l "$scratch/log" -w start >/dev/null \
     -o "-c listen_addresses='' -c unix_socket_directories='$scratch' -c fsync=off" ||
     { cat "$scratch/log" >&2; return 1; }
-  DATABASE_URL="postgresql://stemma@localhost/postgres?host=$scratch" \
-    cargo test --locked --workspace
+  export DATABASE_URL="postgresql://stemma@localhost/postgres?host=$scratch"
+  postgres_runs=yes
+}
+
+browser() {
+  step "The browser application, used by several people"
+  cargo build --locked --workspace --bins
+  [ "$postgres_runs" = yes ] || postgres
+  tests/browser/app_test.py target/debug
 }
 
 adapter() {
@@ -179,8 +195,8 @@ release() {
 }
 
 case "${1:-all}" in
-  all) core; cpp; targets; history; release ;;
-  core | cpp | targets | history | release) "$1" ;;
-  *) sed -n '2,11p' "$0"; exit 1 ;;
+  all) core; browser; cpp; targets; history; release ;;
+  core | browser | cpp | targets | history | release) "$1" ;;
+  *) sed -n '2,12p' "$0"; exit 1 ;;
 esac
 step "All checks passed"

@@ -16,6 +16,7 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
 
 FROM core AS dev
 RUN /opt/stemma/tools/install-tools.sh cpp release
+RUN /opt/stemma/tools/install-tools.sh browser
 COPY --from=protobuf /opt/protobuf /opt/protobuf
 ENV PATH=/opt/protobuf/bin:/usr/lib/llvm-23/bin:$PATH \
     CMAKE_PREFIX_PATH=/opt/protobuf:/usr/lib/llvm-23

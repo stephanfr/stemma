@@ -104,6 +104,16 @@ impl Target {
         println!("sent, for revision {} of {}", text(&answer, "revision"), self.repo);
         Ok(())
     }
+
+    /// Source files, for reading beside the contracts.
+    pub fn send_sources(&self, revision: &str, files: &Json) -> Result<()> {
+        let (w, r) = (escaped(&self.workspace), escaped(&self.repo));
+        let body = json!({ "revision": revision, "files": files });
+        let client = Session::load()?.client()?;
+        let answer = client.post_json(&format!("/workspaces/{w}/sources/{r}"), &body)?;
+        println!("sent {} source files", answer["files"]);
+        Ok(())
+    }
 }
 
 #[derive(Subcommand)]

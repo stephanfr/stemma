@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use common::*;
@@ -51,6 +52,9 @@ async fn counts(pool: &PgPool) -> Vec<i64> {
         "SELECT count(*) FROM proof_job",
         "SELECT count(*) FROM repo",
         "SELECT count(*) FROM membership",
+        "SELECT count(*) FROM review",
+        "SELECT count(*) FROM review WHERE closed_at IS NULL",
+        "SELECT count(*) FROM source_file",
     ] {
         all.push(sqlx::query_scalar(query).fetch_one(pool).await.unwrap());
     }
@@ -67,16 +71,21 @@ async fn writes_need_a_role(pool: PgPool) {
         closures(&formals).unwrap().into_iter().map(|(item, c)| (item, c.hash)).collect();
     let item = approvals[0].0;
     let (none, code) = (Choices::new(), Code::new());
+    let asked = vec!["approver@example.com".to_string()];
+    let ask = store.ask(people.author, W, "main", "please", &approvals, &asked);
+    let review = ask.await.unwrap();
+    let (revision, files) = ("ab".repeat(20), BTreeMap::from([("a.h".into(), "x".into())]));
     let package = package();
     let (store, people) = (&store, &people);
     let (none, code, package, approvals) = (&none, &code, &package, &approvals);
+    let (asked, revision, files) = (&asked, &revision, &files);
 
     // First everything by those who may not, which must leave no trace.
     let before = counts(&pool).await;
     for user in [people.viewer, people.stranger] {
         assert!(store.edit(user, W, "main", from, "x", Some("x\n")).await.is_err());
         assert!(store.discard(user, W, "main", None).await.is_err());
-        assert!(store.update(user, W, "main", from, none).await.is_err());
+        assert!(store.update(user, W, "main", None, none).await.is_err());
         assert!(store.commit(user, W, "main", from, "m", code).await.is_err());
         assert!(store.add_branch(user, W, "b", "main").await.is_err());
         assert!(store.merge(user, W, "main", from, "main", "m", none).await.is_err());
@@ -84,6 +93,12 @@ async fn writes_need_a_role(pool: PgPool) {
         assert!(store.approve(user, W, "main", approvals).await.is_err());
         assert!(store.withdraw(user, W, item).await.is_err());
         assert!(store.enqueue(user, W, &[], false).await.is_err());
+        assert!(store.edit_item(user, W, "main", from, item, "define x = 1").await.is_err());
+        assert!(store.ask(user, W, "main", "m", approvals, asked).await.is_err());
+        assert!(store.close_review(user, W, review).await.is_err());
+        assert!(store.add_sources(user, W, "code", revision, files).await.is_err());
+        // Not a write, but it says who works on what.
+        assert!(store.others(user, W, "main").await.is_err());
         assert!(store.add_repo(user, W, "r", "u").await.is_err());
         assert!(store.set_member(user, W, "viewer@example.com", Some(Role::Admin)).await.is_err());
     }
@@ -94,7 +109,7 @@ async fn writes_need_a_role(pool: PgPool) {
     let edit = |u| store.edit(u, W, "main", from, "x", Some("x\n"));
     only_from("edit", people, Author, edit).await;
     only_from("discard", people, Author, |u| store.discard(u, W, "main", None)).await;
-    only_from("update", people, Author, |u| store.update(u, W, "main", from, none)).await;
+    only_from("update", people, Author, |u| store.update(u, W, "main", None, none)).await;
     only_from("commit", people, Author, |u| store.commit(u, W, "main", from, "m", code)).await;
     only_from("branch", people, Author, |u| store.add_branch(u, W, "b", "main")).await;
     let merge = |u| store.merge(u, W, "main", from, "main", "m", none);
@@ -104,6 +119,13 @@ async fn writes_need_a_role(pool: PgPool) {
     only_from("approve", people, Approver, |u| store.approve(u, W, "main", approvals)).await;
     only_from("withdraw", people, Approver, |u| store.withdraw(u, W, item)).await;
     only_from("add a repository", people, Admin, |u| store.add_repo(u, W, "r", "u")).await;
+    let edit_item = |u| store.edit_item(u, W, "main", from, item, "define x = 1");
+    only_from("edit one item", people, Author, edit_item).await;
+    let ask = |u| store.ask(u, W, "main", "m", approvals, asked);
+    only_from("ask for a review", people, Author, ask).await;
+    let send = |u| store.add_sources(u, W, "code", revision, files);
+    only_from("send source files", people, Author, send).await;
+    only_from("see who has drafts", people, Author, |u| store.others(u, W, "main")).await;
     let member = |u| store.set_member(u, W, "stranger@example.com", None);
     only_from("change a member", people, Admin, member).await;
 }
@@ -150,6 +172,22 @@ async fn workspaces_are_apart(pool: PgPool) {
     let own = store.head(stranger, "other", "main").await.unwrap().commit;
     let merge = store.merge(stranger, "other", "main", own, &hex, "m", &Choices::new()).await;
     assert!(matches!(merge, Err(Error::NotFound(_))));
+    let one = std::collections::BTreeSet::from(["a.h".to_string()]);
+    let source = store.sources(stranger, "other", "code", &"ab".repeat(20), &one).await;
+    assert!(matches!(source, Err(Error::NotFound(_))));
+    let preview = store.merge_preview(stranger, "other", "main", &hex).await;
+    assert!(matches!(preview, Err(Error::NotFound(_))));
+    let state = store.head(people.author, W, "main").await.unwrap().state;
+    let closures = closures(&formals(&state).unwrap()).unwrap();
+    let (item, closure) = closures.iter().next().unwrap();
+    let person = ["approver@example.com".to_string()];
+    let wanted = [(*item, closure.hash)];
+    let review = store.ask(people.author, W, "main", "m", &wanted, &person).await.unwrap();
+    let close = store.close_review(stranger, "other", review).await;
+    assert!(matches!(close, Err(Error::NotFound(_))));
+    store.approve(people.approver, W, "main", &wanted).await.unwrap();
+    let theirs = store.approvals_of(stranger, "other", &state).await.unwrap();
+    assert!(theirs.current.is_empty(), "approvals belong to a workspace");
     let chapter = store.chapter(stranger, "other", "main", commit, "seq").await;
     assert!(matches!(chapter, Err(Error::NotFound(_))));
 }

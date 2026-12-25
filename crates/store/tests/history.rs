@@ -40,7 +40,7 @@ async fn of_two_commits_at_once_one_succeeds_and_no_edit_is_lost(pool: PgPool) {
         assert_eq!(head(&store, loser, "main").await, winner);
         // The other's drafts are still there, and go on top.
         assert!(!store.drafts(loser, W, "main").await.unwrap().is_empty());
-        let now = store.update(loser, W, "main", from, &Choices::new()).await.unwrap();
+        let now = store.update(loser, W, "main", Some(from), &Choices::new()).await.unwrap();
         assert_eq!(now, winner);
         let last = store.commit(loser, W, "main", now, "merged", &code).await.unwrap();
         let text = store.chapter(loser, W, "main", last, "seq").await.unwrap();
@@ -58,7 +58,7 @@ async fn the_same_item_needs_a_decision(pool: PgPool) {
     store.edit(people.author, W, "main", from, "c", Some(mine)).await.unwrap();
     let theirs = write(&store, people.approver, "c", &mine.replace('2', "3")).await;
 
-    let refused = store.update(people.author, W, "main", from, &Choices::new()).await;
+    let refused = store.update(people.author, W, "main", Some(from), &Choices::new()).await;
     let Err(Error::Conflict(conflicts)) = refused else { panic!("{refused:?}") };
     assert_eq!(conflicts.len(), 1);
     // Nothing was written, so the draft is as it was.
@@ -66,7 +66,7 @@ async fn the_same_item_needs_a_decision(pool: PgPool) {
     assert_eq!(text, mine);
 
     let choices = Choices::from([(conflicts[0].item, Side::Ours)]);
-    store.update(people.author, W, "main", from, &choices).await.unwrap();
+    store.update(people.author, W, "main", Some(from), &choices).await.unwrap();
     let text = store.chapter(people.author, W, "main", theirs, "c").await.unwrap();
     assert_eq!(text, mine);
     store.commit(people.author, W, "main", theirs, "mine", &Code::new()).await.unwrap();
