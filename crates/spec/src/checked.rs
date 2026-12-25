@@ -23,6 +23,18 @@ pub struct Contract {
     pub assumed: Option<String>,
 }
 
+impl Contract {
+    /// The same contract as if it stood somewhere else.
+    pub fn without_places(&self) -> Contract {
+        let nowhere = Place { line: 0, column: 0 };
+        let mut c = self.clone();
+        c.at = nowhere;
+        c.requires.iter_mut().for_each(|r| r.0 = nowhere);
+        c.cases.iter_mut().for_each(|case| case.at = nowhere);
+        c
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     /// As the contract calls it.

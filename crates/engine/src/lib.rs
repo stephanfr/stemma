@@ -7,12 +7,15 @@ pub mod diff;
 mod encode;
 mod execute;
 pub mod interpret;
+pub mod key;
+pub mod places;
 pub mod value;
 
 pub use check::{Counterexample, Finding, Options, Outcome, Report, Verdict, check};
 pub use contract::Contracts;
 pub use diff::{Difference, diff};
 pub use execute::{Free, Unsupported, What};
+pub use stemma_solver::z3_version;
 
 #[cfg(test)]
 mod agreement;

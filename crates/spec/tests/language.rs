@@ -284,3 +284,21 @@ fn contracts_read_as_english() {
     let Outcome::Returns(e) = &c.cases[3].outcome else { unreachable!() };
     assert!(matches!(e.kind, ExprKind::Or(..)));
 }
+
+#[test]
+fn a_block_is_split_without_loss() {
+    let text = "# one\ndefine a = 1 # after\n\n# two\ndefine b = a\n\n\ncontract f() # end\n  unspecified\n";
+    let pieces = stemma_spec::pieces(text, START).unwrap();
+    let texts: Vec<_> = pieces.iter().map(|p| (p.before, p.text)).collect();
+    assert_eq!(
+        texts,
+        [
+            ("", "# one\ndefine a = 1"),
+            (" ", "# after\n\n# two\ndefine b = a"),
+            ("\n\n\n", "contract f() # end\n  unspecified"),
+        ]
+    );
+    // Comments and layout do not change what an item means.
+    let again = parse("define   a=1", START).unwrap();
+    assert_eq!(english::canonical(&again[0]), english::canonical(&pieces[0].item));
+}

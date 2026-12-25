@@ -21,6 +21,8 @@ core() {
   cargo deny --locked check --hide-inclusion-graph licenses bans sources
 
   step "Rust: tests, with a temporary PostgreSQL server"
+  # The end-to-end tests run the programs themselves.
+  cargo build --locked --workspace --bins
   # Not local: the trap runs after this function has returned.
   bin="/usr/lib/postgresql/$POSTGRES_MAJOR/bin"
   scratch=$(mktemp -d)

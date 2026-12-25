@@ -380,7 +380,7 @@ fn block_indexes(program: &Program) -> HashMap<&str, usize> {
 
 /// The blocks that can be reached, in reverse postorder. Every jump must
 /// have an existing target.
-pub(crate) fn reverse_postorder(program: &Program) -> Vec<usize> {
+pub fn reverse_postorder(program: &Program) -> Vec<usize> {
     let indexes = block_indexes(program);
     let next = |b: usize| -> Vec<usize> {
         successors(&program.blocks[b]).map(|name| indexes[name]).collect()

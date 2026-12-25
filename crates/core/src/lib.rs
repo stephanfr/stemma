@@ -15,7 +15,7 @@ mod print;
 mod validate;
 
 pub use binary::{decode, encode};
-pub use hash::core_hash;
+pub use hash::{canonical, core_hash, sources};
 pub use ops::Op;
 pub use parse::parse;
 pub use print::print;

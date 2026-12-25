@@ -40,19 +40,41 @@ const SYMBOLS: &[&str] =
 /// Reads the items of one formal block. `start` is where the block begins in
 /// its file, so that errors point there.
 pub fn parse(text: &str, start: Place) -> Result<Vec<Item>> {
+    Ok(pieces(text, start)?.into_iter().map(|p| p.item).collect())
+}
+
+/// An item with its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece<'a> {
+    /// The blank space in front of it.
+    pub before: &'a str,
+    /// With the comments in front of it.
+    pub text: &'a str,
+    pub item: Item,
+}
+
+/// Like `parse`, and splits the text into its items.
+pub fn pieces(text: &str, start: Place) -> Result<Vec<Piece<'_>>> {
     if text.len() > limits::TEXT {
         return error(start, "this block is too large");
     }
-    let mut parser = Parser { rest: text, at: start, depth: 0 };
+    let mut parser = Parser { rest: text, at: start, depth: 0, used: 0, read: 0 };
     let mut items = vec![];
+    let mut done = 0;
     loop {
+        // Reading an item can skip the blanks and comments after it, which
+        // belong to the next one.
         let (token, at) = parser.peek()?;
-        match token {
+        let item = match token {
             Token::End => return Ok(items),
-            Token::Word("define") => items.push(Item::Define(parser.define()?)),
-            Token::Word("contract") => items.push(Item::Contract(parser.contract()?)),
+            Token::Word("define") => Item::Define(parser.define()?),
+            Token::Word("contract") => Item::Contract(parser.contract()?),
             other => return error(at, format!("expected `define` or `contract`, not {other}")),
-        }
+        };
+        let piece = &text[done..parser.used];
+        done = parser.used;
+        let own = piece.trim_start();
+        items.push(Piece { before: &piece[..piece.len() - own.len()], text: own, item });
     }
 }
 
@@ -78,6 +100,9 @@ struct Parser<'a> {
     rest: &'a str,
     at: Place,
     depth: u32,
+    /// The bytes read so far, and those up to the end of the last token.
+    read: usize,
+    used: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -94,6 +119,10 @@ impl<'a> Parser<'a> {
             }
         }
         self.rest = rest;
+        self.read += length;
+        if !skipped.trim().is_empty() && !skipped.starts_with('#') {
+            self.used = self.read - (skipped.len() - skipped.trim_end().len());
+        }
         skipped
     }
 

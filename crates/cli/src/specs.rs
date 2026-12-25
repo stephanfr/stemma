@@ -1,27 +1,18 @@
 //! Contracts from chapter files, for the commands that work without a server.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use stemma_core::ast::Package;
 use stemma_engine::contract::{Fault, Problem, examine};
 use stemma_engine::{Contracts, Options};
-use stemma_spec::checked::Contract;
-use stemma_spec::resolve::{Definitions, contract, definition};
+use stemma_spec::set::Set;
 use stemma_spec::syntax::Item;
 use stemma_spec::{Place, chapter};
 
 use crate::check::in_parallel;
 use crate::files;
 
-#[derive(Default)]
-pub struct Specs {
-    pub contracts: Vec<Contract>,
-    /// The file of each contract.
-    files: Vec<String>,
-    /// Contracts for functions that were not translated.
-    pub untranslated: Vec<(String, Place, String)>,
-}
+pub struct Specs(Set<String>);
 
 impl Specs {
     /// Reads chapters. Everything in them has to make sense for this package.
@@ -34,54 +25,25 @@ impl Specs {
             let parts = chapter::read(&text).map_err(|e| format!("{file}:{e}"))?;
             items.extend(chapter::items(&parts).map(|item| (file.clone(), item.clone())));
         }
-        let mut seen: HashMap<&str, Place> = HashMap::new();
-        for (file, item) in &items {
-            if matches!(item, Item::Define(_)) && seen.insert(item.name(), item.at()).is_some() {
-                let (at, name) = (item.at(), item.name());
-                return Err(
-                    format!("{file}:{}:{}: `{name}` is defined twice", at.line, at.column).into()
-                );
-            }
+        let set = Set::new(&items, package).map_err(|(file, e)| format!("{file}:{e}"))?;
+        match set.unknown.first() {
+            Some((file, e)) => Err(format!("{file}:{e}").into()),
+            None => Ok(Specs(set)),
         }
-        let definitions = Definitions::new(items.iter().map(|(_, item)| item))?;
-        let mut specs = Specs::default();
-        let mut known: HashMap<String, String> = HashMap::new();
-        for (file, item) in &items {
-            match item {
-                Item::Define(d) => {
-                    definition(d, &definitions, package).map_err(|e| format!("{file}:{e}"))?;
-                }
-                Item::Contract(c) => {
-                    let found =
-                        contract(c, &definitions, package).map_err(|e| format!("{file}:{e}"))?;
-                    if found.is_empty() {
-                        specs.untranslated.push((file.clone(), c.at, c.function.clone()));
-                    }
-                    for one in found {
-                        let place = format!("{file}:{}", c.at.line);
-                        if let Some(other) = known.insert(one.instance.clone(), place.clone()) {
-                            return Err(format!(
-                                "{place}: `{}` has a contract already, at {other}",
-                                c.function
-                            )
-                            .into());
-                        }
-                        specs.contracts.push(one);
-                        specs.files.push(file.clone());
-                    }
-                }
-            }
-        }
-        Ok(specs)
+    }
+
+    /// File, place and function.
+    pub fn untranslated(&self) -> &[(String, Place, String)] {
+        &self.0.untranslated
     }
 
     pub fn by_instance(&self) -> Contracts<'_> {
-        self.contracts.iter().map(|c| (c.instance.as_str(), c)).collect()
+        self.0.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect()
     }
 
     pub fn place(&self, instance: &str, at: Place) -> String {
-        let i = self.contracts.iter().position(|c| c.instance == instance);
-        let file = i.map_or("?", |i| &self.files[i]);
+        let found = self.0.contracts.iter().find(|(_, c)| c.instance == instance);
+        let file = found.map_or("?", |(file, _)| file);
         format!("{file}:{}:{}", at.line, at.column)
     }
 
@@ -89,8 +51,8 @@ impl Specs {
     /// more than a remark, so that no proof with them would mean anything.
     pub fn examine(&self, package: &Package, options: &Options) -> bool {
         let mut fine = true;
-        let results = in_parallel(&self.contracts, |c| examine(package, c, options));
-        for (c, problems) in self.contracts.iter().zip(results) {
+        let results = in_parallel(&self.0.contracts, |(_, c)| examine(package, c, options));
+        for ((_, c), problems) in self.0.contracts.iter().zip(results) {
             for Problem { at, what, example } in problems {
                 fine &= !what.is_error();
                 let case = |i: usize| c.cases[i].at.line;

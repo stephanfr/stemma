@@ -375,6 +375,35 @@ CREATE TABLE proof_job (          -- queue; row removed when proof is stored
   attempts     integer NOT NULL DEFAULT 0,  -- raised on each claim; at the limit, result is unknown
   created_at   timestamptz NOT NULL DEFAULT now()
 );
+
+-- Core packages as the adapters wrote them, one or more per code revision. The
+-- newest one for a revision and configuration counts. Rebuildable from the code.
+CREATE TABLE package (
+  repo_id     uuid NOT NULL REFERENCES repo(id),
+  git_sha     text NOT NULL,
+  language    text NOT NULL,
+  config      bytea NOT NULL,     -- hash of build settings
+  hash        bytea NOT NULL,     -- SHA-256 of the content
+  content     bytea NOT NULL,
+  ingested_by uuid NOT NULL REFERENCES app_user(id),
+  ingested_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (repo_id, git_sha, language, config, hash)
+);
+CREATE INDEX package_by_hash ON package (hash);
+
+-- Local accounts
+CREATE TABLE password (
+  user_id    uuid PRIMARY KEY REFERENCES app_user(id),
+  hash       text NOT NULL,       -- Argon2id, with its salt and parameters
+  changed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE session (
+  token_hash bytea PRIMARY KEY,   -- SHA-256; the token itself is never stored
+  user_id    uuid NOT NULL REFERENCES app_user(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL
+);
+CREATE INDEX session_by_user ON session (user_id);
 ```
 
 **Working together**
@@ -408,7 +437,7 @@ CREATE TABLE proof_job (          -- queue; row removed when proof is stored
 
 **Anchors.** Functions, types and fields use the adapter’s stable symbol ID, which is the Clang USR for C++. Loops use the enclosing function, their AST path and a hash of normalized code. An anchor is *matched*, *moved*, *changed* or *orphaned*. Only *matched* is automatic; an orphaned contract fails the check.
 
-**Backup.** Use PostgreSQL’s own backup tools. `stemma export` also writes the specs as text for reading and review. It is output only, never read back as a second source of truth.
+**Backup.** Use PostgreSQL’s own backup tools. `stemma spec export` also writes the specs as text for reading and review. It is output only, never read back as a second source of truth.
 
 ## Verification engine
 
@@ -541,12 +570,12 @@ Results: [M1-RESULTS.md](M1-RESULTS.md).
 - [x] Moved here from M5: the C++ adapter translates classes that hold only integers, fit in one register, and are passed by value and never reached through a pointer. The TCP operators need it
 - [x] Parser, name resolution and checks for exhaustive, non-overlapping cases
 - [x] Contracts in the engine: proved for a function, and used instead of its code at every call. `stemma check --spec FILE` works on local files
-- [ ] Server with sign-in, workspaces and roles
-- [ ] Table for ingested packages, with a migration, and `stemma ingest` sending packages to the server
-- [ ] Versioned store with drafts, commit, branch, diff, merge, log and export
-- [ ] Approvals and content-keyed proof caching
-- [ ] Proof queue and workers
-- [ ] Read-only `stemma weave` producing an HTML chapter
+- [x] Server with sign-in, workspaces and roles
+- [x] Table for ingested packages, with a migration, and `stemma ingest` sending packages to the server
+- [x] Versioned store with drafts, commit, branch, diff, merge, log and export
+- [x] Approvals and content-keyed proof caching
+- [x] Proof queue and workers
+- [x] Read-only `stemma weave` producing an HTML chapter. How to use the server, the workers and the command line is in `docs/SERVER.md`
 
 **Accept when** all of these hold:
 
@@ -662,8 +691,8 @@ Plan this one in detail after M7.
 
 ## Open questions
 
-- [ ] Must someone other than the author approve a contract? Until decided, authors may approve their own, and reports flag it.
-- [ ] How do users sign in: local accounts, or an identity provider through OpenID Connect?
+- [x] Must someone other than the author approve a contract? Decided on 2026-12-25: no. Authors may approve their own, and reports flag it.
+- [x] How do users sign in: local accounts, or an identity provider through OpenID Connect? Decided on 2026-12-25: local accounts, with passwords hashed by Argon2id.
 - [x] Which minimaltcpip functions implement checksum, IPv4 parsing and sequence comparison? At commit `53dee45`: `internet_checksum` in `include/net_bytes.h`, `ipv4_header::parse` in `src/ipv4.cpp`, and the `tcp_sequence` comparison in `include/tcp.h`.
 - [x] Does Concord’s Clang correlator contain code worth reusing in M1? Decided on 2026-12-24: no, M1 was written fresh.
 

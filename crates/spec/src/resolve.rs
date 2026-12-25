@@ -71,6 +71,11 @@ pub fn definition(d: &Define, definitions: &Definitions, package: &Package) -> R
     Ok(())
 }
 
+/// Whether the package has a function of this name.
+pub fn knows(package: &Package, function: &str) -> bool {
+    package.symbols.iter().any(|s| s.kind == SymbolKind::Function && s.name == function)
+}
+
 /// The programs that a contract is about, each with the contract in its terms.
 /// None if the package has the function but could not translate it.
 pub fn contract(

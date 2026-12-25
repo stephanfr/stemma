@@ -5,7 +5,9 @@ mod diff;
 mod files;
 mod ingest;
 mod json;
+mod remote;
 mod replay;
+mod session;
 mod show;
 mod specs;
 
@@ -39,6 +41,26 @@ enum Command {
     Diff(diff::Diff),
     /// Test an adapter, which must pass before its proofs count
     Conformance(conformance::Conformance),
+    /// Sign in to a server. The password is read from standard input
+    SignIn(remote::SignIn),
+    /// End the session
+    SignOut,
+    /// List the workspaces you belong to, and manage their members
+    #[command(subcommand)]
+    Workspace(remote::Workspace),
+    /// Read, edit and commit chapters on the server
+    #[command(subcommand)]
+    Spec(remote::Spec),
+    /// Ask the server for the proofs that are missing
+    Prove(remote::Prove),
+    /// Show what is proved and approved on a branch
+    Status(remote::Status),
+    /// Approve a definition or contract, after reading it
+    Approve(remote::Approve),
+    /// Withdraw your approvals of a definition or contract
+    Withdraw(remote::Withdraw),
+    /// Write a chapter as an HTML page, with everything known about it
+    Weave(remote::Weave),
     /// Work with Core packages (`.corepkg`) and their text form (`.core`)
     #[command(subcommand)]
     Package(PackageCommand),
@@ -48,6 +70,12 @@ enum Command {
 enum PackageCommand {
     /// Validate a package
     Check { file: PathBuf },
+    /// Send a package to the server
+    Send {
+        file: PathBuf,
+        /// The workspace and the repository, as WORKSPACE/REPO
+        to: remote::Target,
+    },
     /// Print a package in text form
     Print { file: PathBuf },
     /// Compare the contents of two packages, each in either form
@@ -73,6 +101,15 @@ fn run(command: Command) -> Result {
         Command::Check(command) => command.run(),
         Command::Diff(command) => command.run(),
         Command::Conformance(command) => command.run(),
+        Command::SignIn(command) => command.run(),
+        Command::SignOut => remote::sign_out(),
+        Command::Workspace(command) => command.run(),
+        Command::Spec(command) => command.run(),
+        Command::Prove(command) => command.run(),
+        Command::Status(command) => command.run(),
+        Command::Approve(command) => command.run(),
+        Command::Withdraw(command) => command.run(),
+        Command::Weave(command) => command.run(),
         Command::Package(command) => package(command),
     }
 }
@@ -82,6 +119,10 @@ fn package(command: PackageCommand) -> Result {
         PackageCommand::Check { file } => {
             files::package(&file)?;
             println!("{}: valid", file.display());
+        }
+        PackageCommand::Send { file, to } => {
+            let (package, _) = files::package(&file)?;
+            to.send(&stemma_core::encode(&package))?;
         }
         PackageCommand::Print { file } => {
             print!("{}", stemma_core::print(&files::package(&file)?.0))

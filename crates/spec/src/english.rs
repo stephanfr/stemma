@@ -207,6 +207,43 @@ fn constant(e: &Expr) -> Option<BigInt> {
     }
 }
 
+/// An item in one fixed form, without comments. Two items with the same form
+/// mean the same.
+pub fn canonical(item: &Item) -> String {
+    let params = |params: &[Param]| {
+        let all: Vec<_> = params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+        format!("({})", all.join(", "))
+    };
+    match item {
+        Item::Define(d) => {
+            format!("define {}{} = {}\n", d.name, params(&d.params), written(&d.value))
+        }
+        Item::Contract(c) => {
+            let mut text = format!("contract {}{}\n", c.function, params(&c.params));
+            for l in &c.lets {
+                text += &format!("let {} = {}\n", l.name, written(&l.value));
+            }
+            c.requires.iter().for_each(|e| text += &format!("requires {}\n", written(e)));
+            for case in &c.cases {
+                text += &match &case.when {
+                    When::Always => String::new(),
+                    When::If(e) => format!("when {}: ", written(e)),
+                    When::Otherwise => "otherwise: ".into(),
+                };
+                text += &match &case.outcome {
+                    Outcome::Returns(e) => format!("returns {}\n", written(e)),
+                    Outcome::Raises(kind) => format!("raises {kind}\n"),
+                    Outcome::Unspecified => "unspecified\n".into(),
+                };
+            }
+            if let Some(reason) = &c.assumed {
+                text += &format!("assumed because \"{reason}\"\n");
+            }
+            text
+        }
+    }
+}
+
 /// The expression in the spec language, with only the parentheses it needs.
 pub fn written(e: &Expr) -> String {
     fn strength(e: &Expr) -> u32 {

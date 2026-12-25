@@ -1,0 +1,92 @@
+//! The key of a proof changes with everything that can change the answer, and
+//! with nothing that people change all the time.
+
+use stemma_core::ast::*;
+use stemma_engine::{Contracts, Options, key};
+use stemma_spec::set::Set;
+use stemma_spec::{Place, chapter, parse};
+
+const CODE: &str = include_str!("../../../tests/core/contracts.core");
+const CHAPTER: &str = include_str!("../../../tests/core/contracts.md");
+
+fn key_of(code: &str, chapter: &str, instance: &str, options: &Options) -> Hash {
+    let package = stemma_core::read_text(code).unwrap();
+    let parts = chapter::read(chapter).unwrap();
+    let items: Vec<_> = chapter::items(&parts).map(|i| ((), i.clone())).collect();
+    let set = Set::new(&items, &package).unwrap();
+    let contracts: Contracts =
+        set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
+    let program = package.programs.iter().find(|p| p.instance == instance).unwrap();
+    key::program(&package, program, &contracts, options).0
+}
+
+/// Whether each function's key changes.
+fn changes(code: &str, chapter: &str, instance: &str) -> bool {
+    let options = Options::default();
+    assert!(code != CODE || chapter != CHAPTER, "nothing was replaced");
+    key_of(code, chapter, instance, &options) != key_of(CODE, CHAPTER, instance, &options)
+}
+
+#[test]
+fn a_contract_changes_its_function_and_the_callers() {
+    let stricter = CHAPTER.replace("requires n <= largest", "requires n < largest");
+    assert!(changes(CODE, &stricter, "doubled"));
+    assert!(changes(CODE, &stricter, "fixed.careful"));
+    assert!(!changes(CODE, &stricter, "ring.before"));
+    // `largest` reaches them through a definition.
+    let larger = CHAPTER.replace("largest = 100", "largest = 101");
+    assert!(changes(CODE, &larger, "doubled"));
+    assert!(changes(CODE, &larger, "fixed.careful"));
+    assert!(!changes(CODE, &larger, "ring.before"));
+    // Without its contract the callee is inlined, which is another question.
+    let start = CHAPTER.find("contract doubled").unwrap();
+    let end = CHAPTER.find("contract broken.careful").unwrap();
+    let without = format!("{}{}", &CHAPTER[..start], &CHAPTER[end..]);
+    assert!(changes(CODE, &without, "fixed.careful"));
+}
+
+#[test]
+fn layout_and_comments_change_nothing() {
+    let moved = CHAPTER.replace("contract doubled", "# a remark\n\ncontract doubled");
+    let code = CODE.replace("at \"x\" 4:1-4:2", "at \"x\" 40:1-40:2");
+    for instance in ["doubled", "fixed.careful", "ring.before"] {
+        assert!(!changes(&code, &moved, instance), "{instance}");
+    }
+}
+
+#[test]
+fn the_body_changes_only_who_looks_at_it() {
+    let code = CODE.replacen("return bvadd(n, n)", "return bvsub(n, n)", 1);
+    assert!(changes(&code, CHAPTER, "doubled"));
+    // It relies on the contract, not on the body.
+    assert!(!changes(&code, CHAPTER, "fixed.careful"));
+}
+
+#[test]
+fn types_and_options_count() {
+    let code = CODE.replace("record Pair \"shapes.Pair\" {", "record Pair \"forms.Pair\" {");
+    let chapter = CHAPTER;
+    assert!(changes(&code, chapter, "fixed.same"));
+    assert!(!changes(&code, chapter, "doubled"));
+
+    let usual = Options::default();
+    let base = key_of(CODE, CHAPTER, "doubled", &usual);
+    let crossed = Options { cross_check: true, ..usual.clone() };
+    let shallow = Options { depth: 1, ..usual };
+    assert_ne!(base, key_of(CODE, CHAPTER, "doubled", &crossed));
+    assert_ne!(base, key_of(CODE, CHAPTER, "doubled", &shallow));
+}
+
+#[test]
+fn a_contract_has_a_key_of_its_own() {
+    let package = stemma_core::read_text(CODE).unwrap();
+    let key = |text: &str| {
+        let items = parse(text, Place { line: 1, column: 1 }).unwrap();
+        let items: Vec<_> = items.into_iter().map(|i| ((), i)).collect();
+        let set = Set::new(&items, &package).unwrap();
+        key::contract(&package, &set.contracts[0].1, &Options::default())
+    };
+    let one = key("contract doubled(n: uint32)\n  returns uint32(2 * n)");
+    assert_eq!(one, key("# why\ncontract doubled(n: uint32) returns uint32(2*n)"));
+    assert_ne!(one, key("contract doubled(n: uint32)\n  returns uint32(3 * n)"));
+}

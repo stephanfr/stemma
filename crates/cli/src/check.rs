@@ -124,7 +124,7 @@ impl Check {
                 reasons.iter().for_each(|reason| println!("    {reason}"));
             }
         }
-        for (file, at, function) in &specs.untranslated {
+        for (file, at, function) in specs.untranslated() {
             println!("{file}:{}: {function} is not translated, so nothing is proved", at.line);
         }
         let [proved, refuted, unknown, unsupported, assumed] = counts;
@@ -136,7 +136,7 @@ impl Check {
         Ok(proved + assumed == reports.len()
             && gaps.is_empty()
             && open.is_empty()
-            && specs.untranslated.is_empty())
+            && specs.untranslated().is_empty())
     }
 }
 

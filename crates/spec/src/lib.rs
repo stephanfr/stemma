@@ -9,7 +9,9 @@ mod parse;
 pub mod resolve;
 pub mod syntax;
 
-pub use parse::parse;
+pub mod set;
+
+pub use parse::{Piece, parse, pieces};
 
 /// A place in a text, counted from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

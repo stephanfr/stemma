@@ -5,6 +5,7 @@ use std::process::Command;
 
 use clap::Args;
 
+use crate::remote::Target;
 use crate::{Result, files};
 
 #[derive(Args)]
@@ -22,12 +23,15 @@ pub struct Ingest {
     /// Also write the compiler's code as text, for `stemma show`
     #[arg(long)]
     listing: Option<PathBuf>,
+    /// Also send the package to the server, as WORKSPACE/REPO
+    #[arg(long, value_name = "WORKSPACE/REPO")]
+    send: Option<Target>,
 }
 
 impl Ingest {
     pub fn run(self) -> Result {
         run_adapter(&self.adapter, &self.config, &self.out, self.listing.as_deref())?;
-        let (package, _) = files::package(&self.out)?;
+        let (package, bytes) = files::package(&self.out)?;
         println!(
             "{}: valid, {} symbols, {} types, {} programs, {} gaps",
             self.out.display(),
@@ -39,6 +43,9 @@ impl Ingest {
         if let Some(listing) = &self.listing {
             files::listing(listing, &self.out)?;
             println!("{}: valid", listing.display());
+        }
+        if let Some(target) = &self.send {
+            target.send(&bytes)?;
         }
         Ok(true)
     }

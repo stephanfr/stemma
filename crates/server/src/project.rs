@@ -1,0 +1,219 @@
+//! One commit and its code, taken together: what has to be proved, and under
+//! which keys the answers are kept.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use stemma_core::ast::{Package, Program};
+use stemma_engine::{Contracts, key};
+use stemma_spec::resolve::knows;
+use stemma_spec::set::Set;
+use stemma_spec::syntax::Item;
+use stemma_store::history::{Code, Head};
+use stemma_store::items::{Body, Closure, Formal, closures, formals};
+use stemma_store::proofs::{Job, Stored, Subject};
+use stemma_store::{Hash, Result};
+use stemma_worker::job::{Question, Request, options};
+use uuid::Uuid;
+
+pub struct Project {
+    pub head: Head,
+    pub code: Code,
+    pub formals: Vec<Formal>,
+    pub closures: HashMap<Uuid, Closure>,
+    pub units: Vec<Unit>,
+    /// Items that make no sense for the code, and why.
+    pub problems: Vec<(Uuid, String)>,
+}
+
+/// One package with the specs that apply to it.
+pub struct Unit {
+    pub stored: Stored,
+    pub package: Arc<Package>,
+    pub set: Set<Uuid>,
+    /// One for each program of the package, in the same order.
+    pub programs: Vec<Task>,
+    /// One for each contract of the set, in the same order.
+    pub contracts: Vec<Job>,
+}
+
+pub enum Task {
+    Prove(Job),
+    /// The contract is taken on trust.
+    Assumed,
+    /// The adapter could not translate all of it, so there is nothing to ask.
+    Gap(String),
+}
+
+impl Unit {
+    pub fn contracts(&self) -> Contracts<'_> {
+        self.set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect()
+    }
+
+    /// The item with the contract for a function.
+    pub fn item(&self, instance: &str) -> Option<Uuid> {
+        self.set.contracts.iter().find(|(_, c)| c.instance == instance).map(|(id, _)| *id)
+    }
+}
+
+impl Project {
+    pub fn new(
+        head: Head,
+        code: Code,
+        packages: Vec<(Stored, Arc<Package>)>,
+        cross_check: bool,
+    ) -> Result<Project> {
+        let formals = formals(&head.state)?;
+        let closures = closures(&formals)?;
+        let mut project =
+            Project { head, code, formals, closures, units: vec![], problems: vec![] };
+        // Each package has only some of the types and functions. A contract is
+        // wrong if a package that has its function says so; a definition only if
+        // no package can use it.
+        let mut failed: HashMap<Uuid, (usize, String)> = HashMap::new();
+        let count = packages.len();
+        for (stored, package) in packages {
+            let (set, wrong) = project.resolve(&package);
+            for (item, message) in wrong {
+                let one = failed.entry(item).or_insert((0, message));
+                one.0 += 1;
+            }
+            let unit = project.unit(stored, package, set, cross_check);
+            project.units.push(unit);
+        }
+        for f in &project.formals {
+            let is_contract = matches!(f.item, Item::Contract(_));
+            if let Some((times, message)) = failed.remove(&f.id)
+                && (is_contract || times == count)
+            {
+                project.problems.push((f.id, message));
+                continue;
+            }
+            let unknown = project.units.iter().flat_map(|u| &u.set.unknown);
+            let all: Vec<_> = unknown.filter(|(id, _)| *id == f.id).collect();
+            if is_contract && count > 0 && all.len() == count {
+                project.problems.push((f.id, all[0].1.message.clone()));
+            }
+        }
+        Ok(project)
+    }
+
+    pub fn formal(&self, item: Uuid) -> Option<&Formal> {
+        self.formals.iter().find(|f| f.id == item)
+    }
+
+    /// Everything that fits this package, and what does not.
+    fn resolve(&self, package: &Package) -> (Set<Uuid>, Vec<(Uuid, String)>) {
+        let mut items: Vec<(Uuid, Item)> =
+            self.formals.iter().map(|f| (f.id, f.item.clone())).collect();
+        let mut wrong = vec![];
+        loop {
+            let (item, error) = match Set::new(&items, package) {
+                Ok(set) => return (set, wrong),
+                Err(failed) => failed,
+            };
+            let name = self.formal(item).map_or("", |f| f.item.name());
+            let mut gone = HashSet::from([item]);
+            for f in &self.formals {
+                let uses = self.closures[&f.id].definitions.contains(&item);
+                if !uses || !gone.insert(f.id) || !items.iter().any(|(id, _)| *id == f.id) {
+                    continue;
+                }
+                let relevant = match &f.item {
+                    Item::Contract(c) => knows(package, &c.function),
+                    Item::Define(_) => true,
+                };
+                if relevant {
+                    wrong.push((
+                        f.id,
+                        format!("it uses `{name}`, which is wrong: {}", error.message),
+                    ));
+                }
+            }
+            wrong.push((item, error.message));
+            // At least one item goes each time, so this ends.
+            items.retain(|(id, _)| !gone.contains(id));
+        }
+    }
+
+    fn unit(&self, stored: Stored, package: Arc<Package>, set: Set<Uuid>, cross: bool) -> Unit {
+        let options = options(cross);
+        let contracts: Contracts =
+            set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
+        let owner: HashMap<&str, Uuid> =
+            set.contracts.iter().map(|(id, c)| (c.instance.as_str(), *id)).collect();
+        // The items that a question needs: contracts and all they reach.
+        let job = |key: Hash, question: Question, symbol: &str, needed: &[String]| {
+            let ids: Vec<(&String, Uuid)> =
+                needed.iter().filter_map(|i| Some((i, *owner.get(i.as_str())?))).collect();
+            let mut items: HashSet<Uuid> = HashSet::new();
+            for (_, id) in &ids {
+                items.insert(*id);
+                items.extend(&self.closures[id].definitions);
+            }
+            // In a fixed order, though it does not matter for the answer.
+            let specs = self.formals.iter().filter(|f| items.contains(&f.id));
+            let specs = specs.filter_map(|f| match &self.head.state[&f.id].body {
+                Body::Definition(text) | Body::Contract(text) => Some(text.clone()),
+                _ => None,
+            });
+            let (Question::Program { instance, .. } | Question::Contract { instance }) = &question;
+            let subject = Subject {
+                repo: stored.repo.clone(),
+                language: stored.language.clone(),
+                symbol: symbol.into(),
+                instance: instance.clone(),
+            };
+            let property = match &question {
+                Question::Program { .. } => "program",
+                Question::Contract { .. } => "contract",
+            };
+            let specs = specs.collect();
+            let request = Request { question, package: stored.hash, specs, cross_check: cross };
+            let closure = |id: Uuid| self.closures[&id].hash;
+            Job {
+                key,
+                property: property.into(),
+                subject,
+                contracts: ids.iter().map(|(i, id)| ((*i).clone(), *id, closure(*id))).collect(),
+                request: request.json(),
+            }
+        };
+        let program = |p: &Program| {
+            if contracts.get(p.instance.as_str()).is_some_and(|c| c.assumed.is_some()) {
+                return Task::Assumed;
+            }
+            let own = package.gaps.iter().find(|g| g.instance.as_ref() == Some(&p.instance));
+            if let Some(gap) = own {
+                return Task::Gap(format!("{}: {}", gap.reason, gap.explanation));
+            }
+            let (key, needed) = key::program(&package, p, &contracts, &options);
+            let question = Question::Program { instance: p.instance.clone(), view: p.view };
+            Task::Prove(job(key, question, &p.symbol, &needed.into_iter().collect::<Vec<_>>()))
+        };
+        let programs = package.programs.iter().map(program).collect();
+        let symbol = |instance: &str| {
+            let programs = package.programs.iter().map(|p| (&p.instance, &p.symbol));
+            let declared = package.declarations.iter().map(|d| (&d.instance, &d.symbol));
+            let mut all = programs.chain(declared);
+            all.find(|(i, _)| *i == instance).map_or(String::new(), |(_, s)| s.clone())
+        };
+        let examined = set.contracts.iter().map(|(_, c)| {
+            let key = key::contract(&package, c, &options);
+            let question = Question::Contract { instance: c.instance.clone() };
+            job(key, question, &symbol(&c.instance), std::slice::from_ref(&c.instance))
+        });
+        let examined = examined.collect();
+        drop(contracts);
+        Unit { stored, package, set, programs, contracts: examined }
+    }
+
+    /// Everything that a solver has to be asked for.
+    pub fn jobs(&self) -> Vec<&Job> {
+        let programs = self.units.iter().flat_map(|u| &u.programs).filter_map(|t| match t {
+            Task::Prove(job) => Some(job),
+            _ => None,
+        });
+        self.units.iter().flat_map(|u| &u.contracts).chain(programs).collect()
+    }
+}

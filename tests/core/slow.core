@@ -1,0 +1,24 @@
+// A proof that takes a few seconds, so that a worker can be stopped in the
+// middle of it: 6871947673 has no two factors of 17 bits, since it is prime.
+core 0
+adapter "handwritten" "0"
+language "none"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+symbol "factors" function "factors"
+  signature "bool factors(a, b)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000001"
+
+source 1 "x" 1:1-1:2
+
+program "factors" symbol "factors" {
+  params  a: bv34 as "a", b: bv34 as "b"
+  returns bool
+  raises  none
+  block entry:
+    return bvmul(a, b) == 6871947673:bv34  @1
+}

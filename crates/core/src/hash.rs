@@ -15,6 +15,11 @@ use crate::validate::reverse_postorder;
 /// variables and blocks renumbered, and names, locations and explanations
 /// taken out. The symbols of its callees and the reasons of its gaps follow.
 pub fn core_hash(package: &Package, program: &Program) -> Hash {
+    Sha256::digest(canonical(package, program).as_bytes()).into()
+}
+
+/// The canonical form as text.
+pub fn canonical(package: &Package, program: &Program) -> String {
     let mut names = Names::default();
     let order = reverse_postorder(program);
     for (i, block) in order.iter().enumerate() {
@@ -60,7 +65,15 @@ pub fn core_hash(package: &Package, program: &Program) -> Hash {
     for gap in &names.gaps {
         writeln!(text, "gap {:?}", package.gaps[*gap as usize - 1].reason).unwrap();
     }
-    Sha256::digest(text.as_bytes()).into()
+    text
+}
+
+/// The entries of the source map that a program refers to, in the order of its
+/// canonical form. Programs with the same `core_hash` have the same number, so a
+/// place in one of them can be found in the other.
+pub fn sources(program: &Program) -> Vec<u32> {
+    let blocks = reverse_postorder(program).into_iter().map(|b| &program.blocks[b]);
+    blocks.flat_map(|b| b.statements.iter().map(|s| s.source).chain([b.ending.source])).collect()
 }
 
 #[derive(Default)]
