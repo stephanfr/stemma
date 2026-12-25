@@ -4,22 +4,34 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use stemma_core::ast::*;
 use stemma_solver::z3::Model;
-use stemma_solver::z3::ast::Bool;
+use stemma_solver::z3::ast::{Ast, Bool};
 use stemma_solver::{Answer, Limits, Query};
 use stemma_spec::checked::{self, Contract};
 
-use crate::contract::required;
-use crate::contract::{Contracts, Given, Scope, contract_needs_whole, has_pointer, needs_whole};
+use crate::contract::{
+    Arguments, Contracts, Given, Scope, arguments, contract_needs_whole, has_pointer, missing,
+    needs_whole, required, valid_contents,
+};
 use crate::encode::{self, Encoded, Term};
 use crate::execute::{Execution, Exits, Free, Loops, Unsupported, What, programs_by_view};
-use crate::interpret::{End, Interpreter};
-use crate::memory::Memory;
+use crate::interpret::{End, Interpreter, changed};
+use crate::memory::{Memory, certain, never};
+use crate::pointer::Base;
 use crate::symbols::Symbols;
 use crate::value::Value;
 
 /// How often loops are gone around to look for a mistake, once a proof has
 /// failed.
 const AROUND: usize = 4;
+
+/// Terms of a sum in an example, once a few were not enough.
+const TERMS: u32 = 16;
+
+/// How many questions about one function are worth such a search.
+const SEARCHES: u32 = 3;
+
+/// Questions that are asked together.
+const GROUP: usize = 40;
 
 /// Statements in one run of the interpreter.
 const STEPS: u64 = 1_000_000;
@@ -64,6 +76,9 @@ pub struct Report {
     /// The functions whose contracts were used. The result only counts if those
     /// are proved too, or if one is willing to assume them.
     pub relies_on: Vec<String>,
+    /// It has no contract, and was checked for valid arguments only: references
+    /// lead to objects, and types keep their rules.
+    pub for_valid: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -92,16 +107,31 @@ pub struct Counterexample {
     pub end: End,
 }
 
+impl Counterexample {
+    /// The inputs for a person: each with its name. What a function is given to
+    /// put its result in is left out.
+    pub fn shown(&self, package: &Package) -> Vec<(&str, String)> {
+        let params = self
+            .inputs
+            .iter()
+            .map(|(p, _)| (p.source_name.as_deref().unwrap_or(&p.name), p.refers.as_ref()));
+        let params: Vec<_> = params.collect();
+        let values: Vec<_> = self.inputs.iter().map(|(_, v)| v.clone()).collect();
+        let shown = crate::store::shown(package, &params, &values);
+        params.iter().zip(shown).filter_map(|(p, value)| Some((p.0, value?))).collect()
+    }
+}
+
 /// Unknown inputs for a program.
-pub(crate) fn inputs(symbols: &Symbols, program: &Program) -> Result<Vec<Term>, Unsupported> {
-    let term = |p: &Variable| {
-        Term::fresh(&p.name, &p.ty, symbols).map_err(|reason| Unsupported {
-            reason: format!("parameter {}: {reason}", p.source_name.as_ref().unwrap_or(&p.name)),
-            instance: program.instance.clone(),
-            source: None,
-        })
-    };
-    program.params.iter().map(term).collect()
+pub(crate) fn inputs(symbols: &Symbols, program: &Program) -> Result<Arguments, Unsupported> {
+    let params = program.params.iter();
+    let params = params
+        .map(|p| (p.source_name.as_ref().unwrap_or(&p.name).as_str(), &p.ty, p.refers.as_ref()));
+    arguments(symbols, params).map_err(|reason| Unsupported {
+        reason,
+        instance: program.instance.clone(),
+        source: None,
+    })
 }
 
 /// Whether a program, with what is inlined into it, uses pointers, or relies on
@@ -115,8 +145,11 @@ pub(crate) fn whole(package: &Package, program: &Program, contracts: &Contracts)
         if !seen.insert(&p.instance) {
             continue;
         }
-        let contract = contracts.get(p.instance.as_str());
-        if contract.is_some_and(|c| contract_needs_whole(c)) {
+        let contract = match seen.len() {
+            1 => contracts.about(&p.instance),
+            _ => contracts.get(p.instance.as_str()).copied(),
+        };
+        if contract.is_some_and(contract_needs_whole) {
             return true;
         }
         if seen.len() > 1 && contract.is_some() {
@@ -156,8 +189,10 @@ pub fn check<'a>(
         unsupported: None,
         assumptions: vec![],
         relies_on: vec![],
+        for_valid: false,
     };
-    let contract = contracts.get(program.instance.as_str()).copied();
+    let contract = contracts.about(&program.instance);
+    report.for_valid = contract.is_some() && !contracts.contains_key(&*program.instance);
     if contract.is_some_and(|c| c.assumed.is_some()) {
         report.verdict = Verdict::Assumed;
         return report;
@@ -173,6 +208,7 @@ pub fn check<'a>(
     }
     if contract.is_none() && program.params.iter().any(|p| has_pointer(package, &p.ty)) {
         let reason = "it is given a pointer, so it needs a contract that says what is there";
+        let reason = contracts.unclear.get(&*program.instance).copied().unwrap_or(reason);
         report.unsupported = Some(cannot(reason.into()));
         return report;
     }
@@ -191,15 +227,36 @@ pub fn check<'a>(
 
     let loose = &attempt.execution.loose;
     let mut open = vec![];
-    for question in &attempt.questions {
-        let outcome = match attempt.ask(question, &[], options) {
+    let settled = attempt.settle(options);
+    let mut searches = SEARCHES;
+    for (question, settled) in attempt.questions.iter().zip(settled) {
+        let answered = match settled {
+            true => Answered::No,
+            false => attempt.ask(question, &[], options),
+        };
+        let outcome = match answered {
             Answered::No => Outcome::Proved,
             // What a cut loop leaves open need not be possible.
             Answered::Yes(_) if !loose.is_empty() => {
                 open.push(report.findings.len());
                 Outcome::Unknown("what is claimed about its loops is not enough".into())
             }
-            Answered::Yes(model) => task.example(&attempt, question, &model),
+            Answered::Yes(model) => {
+                let found = task.example(&attempt, question, &model);
+                let refuted = |f: &Finding| matches!(f.outcome, Outcome::Refuted(_));
+                // Looking further takes long, and one example is enough to see
+                // that something is wrong.
+                if let Outcome::Unknown(_) = found
+                    && searches > 0
+                    && !report.findings.iter().any(refuted)
+                {
+                    searches -= 1;
+                    let longer = task.longer_example(&attempt, question, whole);
+                    longer.map_or(found, Outcome::Refuted)
+                } else {
+                    found
+                }
+            }
             Answered::Unknown(reason) => {
                 open.push(report.findings.len());
                 Outcome::Unknown(reason)
@@ -275,9 +332,48 @@ struct Attempt<'a> {
     args: Vec<Term>,
     exits: Exits,
     questions: Vec<Question>,
+    /// So many of the first ones are about a condition that is known after
+    /// them.
+    asserted: usize,
 }
 
 impl Attempt<'_> {
+    /// Which questions can be answered with no several at a time.
+    ///
+    /// A group only knows what its first question does. That is enough if
+    /// nothing but the group's own conditions was learned on the way: the first
+    /// one to fail would do so with all of those before it met. Anything else,
+    /// such as what a contract promises, could rule out a run in which an
+    /// earlier question fails.
+    fn settle(&self, options: &Options) -> Vec<bool> {
+        let mut settled: Vec<bool> =
+            self.questions.iter().map(|q| q.more.iter().any(|b| never(&b.simplify()))).collect();
+        let mut start = 0;
+        while start < self.asserted {
+            let first = &self.questions[start];
+            let next = |n: &usize| {
+                *n < self.asserted && self.questions[*n].facts == first.facts + (*n - start)
+            };
+            let end = (start..start + GROUP).take_while(next).last().map_or(start + 1, |n| n + 1);
+            let open: Vec<usize> = (start..end).filter(|n| !settled[*n]).collect();
+            if open.len() > 1 {
+                let fails = open.iter().map(|n| encode::all(&self.questions[*n].more));
+                let together = Question {
+                    what: first.what.clone(),
+                    instance: first.instance.clone(),
+                    source: first.source,
+                    facts: first.facts,
+                    more: vec![encode::any(&fails.collect::<Vec<_>>())],
+                };
+                if let Answered::No = self.ask(&together, &[], options) {
+                    open.into_iter().for_each(|n| settled[n] = true);
+                }
+            }
+            start = end;
+        }
+        settled
+    }
+
     fn ask(&self, question: &Question, small: &[Bool], options: &Options) -> Answered {
         let facts = self.execution.symbols.facts();
         let own = &self.execution.facts[..question.facts];
@@ -322,13 +418,16 @@ impl<'a> Task<'a> {
         let cannot =
             |reason| Unsupported { reason, instance: self.program.instance.clone(), source: None };
         let mut execution = Execution::new(symbols, self.contracts, self.options, loops);
-        let args = inputs(symbols, self.program)?;
-        let scope = Scope::new(symbols, &args);
-        for (_, t) in self.contract.iter().flat_map(|c| &c.requires) {
+        let Arguments { terms: args, memory } = inputs(symbols, self.program)?;
+        execution.made = memory.own.len();
+        let scope = Scope::new(symbols, &args).in_memory(&memory, &memory);
+        let given = self.contract.iter().flat_map(|c| &c.given).map(|r| &r.truth);
+        let required = self.contract.iter().flat_map(|c| &c.requires).map(|(_, t)| t);
+        for t in given.chain(required) {
             execution.facts.push(scope.truth(t).map_err(cannot)?);
         }
         let always = Bool::from_bool(true);
-        let exits = execution.run(self.program, args.clone(), always, Memory::default())?;
+        let exits = execution.run(self.program, args.clone(), always, memory.clone())?;
 
         let obligations = execution.obligations.iter().map(|o| Question {
             what: o.what.clone(),
@@ -338,6 +437,7 @@ impl<'a> Task<'a> {
             more: vec![o.fails.clone()],
         });
         let mut questions: Vec<Question> = obligations.collect();
+        let asserted = questions.len();
         // No exception is allowed that no contract mentions.
         for r in &exits.raised {
             let mut more = vec![r.when.clone()];
@@ -358,20 +458,123 @@ impl<'a> Task<'a> {
         if let Some(contract) = self.contract
             && !(self.program.view == View::Safety && self.package.programs.iter().any(separate))
         {
+            let mut ask = |what, more| {
+                questions.push(Question {
+                    what,
+                    instance: instance.clone(),
+                    source: self.program.blocks[0].ending.source,
+                    facts: execution.facts.len(),
+                    more,
+                });
+            };
             for (i, case) in contract.cases.iter().enumerate() {
                 if case.outcome == checked::Outcome::Unspecified {
                     continue;
                 }
-                questions.push(Question {
-                    what: What::Case(i),
-                    instance: instance.clone(),
-                    source: self.program.blocks[0].ending.source,
-                    facts: execution.facts.len(),
-                    more: wrong(case, symbols, &args, &exits).map_err(cannot)?,
-                });
+                ask(What::Case(i), wrong(case, &scope, &exits).map_err(cannot)?);
+            }
+            if let Some((when, result, after)) = &exits.returned {
+                let mut scope = Scope::new(symbols, &args).in_memory(&memory, after);
+                scope.result = Some(result);
+                for (i, rule) in contract.kept.iter().enumerate() {
+                    let holds = scope.truth(&rule.truth).map_err(cannot)?;
+                    ask(What::Kept(i), vec![when.clone(), holds.not()]);
+                }
+            }
+            // Nobody relies on what a function without a contract changes.
+            if self.contracts.contains_key(&**instance) {
+                let ends = exits.returned.iter().map(|(when, _, after)| (when, after));
+                let ends = ends.chain(exits.raised.iter().map(|r| (&r.when, &r.memory)));
+                let mut bad = vec![];
+                for (when, after) in ends {
+                    for change in self.wrongly_changed(contract, &scope, after).map_err(cannot)? {
+                        bad.push(Bool::and(&[when, &change]));
+                    }
+                }
+                if !bad.is_empty() {
+                    ask(What::Changes, vec![encode::any(&bad)]);
+                }
             }
         }
-        Ok(Attempt { execution, args, exits, questions })
+        Ok(Attempt { execution, args, exits, questions, asserted })
+    }
+
+    /// Writes that the contract does not mention, and objects that are not valid
+    /// any more, each with the condition for it.
+    fn wrongly_changed(
+        &self,
+        contract: &Contract,
+        scope: &Scope,
+        after: &Memory,
+    ) -> Encoded<Vec<Bool>> {
+        let symbols = scope.symbols;
+        let mut allowed = vec![];
+        for (place, ty) in changed(contract) {
+            let size = ty.size(self.package).ok_or("a change of something without a size")?;
+            allowed.push((scope.value(&place)?, size));
+        }
+        let mut bad = vec![];
+        let mut next = &after.log;
+        while let Some(write) = next {
+            next = &write.earlier;
+            let end = &write.offset.value + write.cell.bytes;
+            let mut inside = vec![];
+            for (place, size) in &allowed {
+                for way in &place.pointer().ways {
+                    let Base::Given(region) = &way.base else { continue };
+                    let far =
+                        way.offset.distance(&write.offset).and_then(|n| u64::try_from(n).ok());
+                    let within = match far {
+                        Some(far) => {
+                            let end = far.checked_add(write.cell.bytes);
+                            Bool::from_bool(end.is_some_and(|end| end <= *size))
+                        }
+                        None => Bool::and(&[
+                            write.offset.value.ge(&way.offset.value),
+                            end.le(&way.offset.value + *size),
+                        ]),
+                    };
+                    let mut all = vec![way.when.clone(), within];
+                    if !std::rc::Rc::ptr_eq(region, &write.region) {
+                        all.push(region.id.eq(&write.region.id));
+                    }
+                    all.retain(|b| !certain(b));
+                    inside.push(encode::all(&all));
+                }
+            }
+            if !inside.iter().any(certain) {
+                bad.push(Bool::and(&[&write.when, &encode::any(&inside).not()]));
+            }
+        }
+        for (p, arg) in contract.params.iter().zip(scope.args) {
+            let Some(refers) = &p.refers else { continue };
+            match (refers.what, &arg.pointer().ways[0].base) {
+                (Referred::Object, _) if after.log.is_some() => {
+                    let valid = valid_contents(symbols, after, arg.pointer(), &refers.ty)?;
+                    if !certain(&valid) {
+                        bad.push(valid.not());
+                    }
+                }
+                (Referred::Place, Base::Own(n)) => {
+                    let whole = |(at, cell): (&u64, &crate::memory::Cell)| {
+                        allowed.iter().any(|(place, size)| {
+                            let way = &place.pointer().ways[0];
+                            let from =
+                                way.offset.known.as_ref().and_then(|n| u64::try_from(n).ok());
+                            let end = from.map(|from| from + size);
+                            way.base == Base::Own(*n)
+                                && from.is_some_and(|from| from <= *at)
+                                && end.is_some_and(|end| at + cell.bytes <= end)
+                        })
+                    };
+                    let others = after.own[n].cells.iter().filter(|c| !whole(*c));
+                    bad.extend(others.map(|(_, cell)| cell.written.clone()));
+                }
+                _ => {}
+            }
+        }
+        bad.retain(|b| !never(b));
+        Ok(bad)
     }
 
     /// The cases of the contract that allow an exception.
@@ -440,6 +643,33 @@ impl<'a> Task<'a> {
         }
     }
 
+    /// Tries again with sums that are written out further. A wrong value for the
+    /// rest of a sum is what makes most examples useless.
+    fn longer_example(
+        &self,
+        attempt: &Attempt,
+        question: &Question,
+        whole: bool,
+    ) -> Option<Counterexample> {
+        if attempt.execution.symbols.counts.borrow().is_empty() {
+            return None;
+        }
+        let position = attempt.questions.iter().position(|q| std::ptr::eq(q, question))?;
+        let mut symbols = Symbols::new(self.package, whole);
+        symbols.unfold = TERMS;
+        let attempt = self.attempt(&symbols, Loops::Cut).ok()?;
+        let question = attempt.questions.get(position)?;
+        let options = Options { cross_check: false, ..self.options.clone() };
+        for small in symbols.small() {
+            if let Answered::Yes(model) = attempt.ask(question, &small, &options)
+                && let Ok(found) = self.confirmed(&attempt, question, &model)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Runs a counterexample, to see that it is one.
     fn confirmed(
         &self,
@@ -466,8 +696,10 @@ impl<'a> Task<'a> {
         }
         interpreter.contracts = self.contracts.clone();
         let end = interpreter.run(self.program, values.clone());
-        let allowed = self.contract.is_none_or(|c| required(c, &values) == Ok(true));
-        if !self.shows(&question.what, &values, &end) || !allowed {
+        let start = &interpreter.start;
+        let allowed =
+            self.contract.is_none_or(|c| required(self.package, c, &values, start) == Ok(true));
+        if !self.shows(&question.what, &values, &end, &interpreter) || !allowed {
             return Err(format!("internal error: the solver's counterexample ends with {end:?}"));
         }
         let inputs = self.program.params.iter().cloned().zip(values).collect();
@@ -482,12 +714,32 @@ impl<'a> Task<'a> {
     }
 
     /// Whether a run ends in the way that a question is about.
-    fn shows(&self, what: &What, inputs: &[Value], end: &End) -> bool {
-        let given = Given::new(inputs);
+    fn shows(&self, what: &What, inputs: &[Value], end: &End, ran: &Interpreter) -> bool {
+        let mut given = Given::new(inputs, &ran.start, &ran.memory);
+        if let End::Returned(result) = end {
+            given.result = Some(result);
+        }
+        // Nothing holds about what is not there.
+        let broken = |holds: Result<bool, String>| match holds {
+            Ok(holds) => !holds,
+            Err(reason) => missing(&reason),
+        };
         match (what, end) {
             (What::Check(wanted), End::Failed { check, .. }) => check == wanted,
             (What::Requires { callee, condition }, End::Unmet { callee: c, condition: n, .. }) => {
                 (c, n) == (callee, condition)
+            }
+            (What::Object { callee, param }, End::NoObject { callee: c, param: n, .. }) => {
+                (c, n) == (callee, param)
+            }
+            (What::Rule { callee, rule }, End::Ruleless { callee: c, rule: n, .. }) => {
+                (c, n) == (callee, rule)
+            }
+            (What::Kept(i), End::Returned(_)) => {
+                broken(given.holds(&self.contract.expect("it has rules").kept[*i].truth))
+            }
+            (What::Changes, End::Returned(_) | End::Raised { .. }) => {
+                self.changed_wrongly(&given, ran)
             }
             (What::Claim { id, claim, .. }, End::Broken { id: i, claim: n, .. }) => {
                 (i, n) == (id, claim)
@@ -499,42 +751,79 @@ impl<'a> Task<'a> {
             (What::Case(i), End::Returned(result)) => {
                 let case = &self.contract.expect("it has cases").cases[*i];
                 let wrong = match &case.outcome {
-                    checked::Outcome::Returns(v) => given.compute(v).map(|v| v != *result),
-                    checked::Outcome::Such(t) => {
-                        let mut given = Given::new(inputs);
-                        given.result = Some(result);
-                        given.holds(t).map(|met| !met)
-                    }
-                    checked::Outcome::Raises(_) => Ok(true),
-                    checked::Outcome::Unspecified => Ok(false),
+                    checked::Outcome::Returns(v) => broken(given.compute(v).map(|v| v == *result)),
+                    checked::Outcome::Such(t) => broken(given.holds(t)),
+                    checked::Outcome::Raises(_) => true,
+                    checked::Outcome::Unspecified => false,
                 };
-                given.holds(&case.when) == Ok(true) && wrong == Ok(true)
+                given.holds(&case.when) == Ok(true) && wrong
             }
             _ => false,
         }
+    }
+
+    /// Whether a run has written to something that the contract does not
+    /// mention, or left an object without a value.
+    fn changed_wrongly(&self, given: &Given, ran: &Interpreter) -> bool {
+        let contract = self.contract.expect("it says what changes");
+        let mut allowed = vec![];
+        for (place, ty) in changed(contract) {
+            let (Ok(Value::Ptr(pointer)), Some(size)) =
+                (given.compute(&place), ty.size(self.package))
+            else {
+                return false;
+            };
+            allowed.push((pointer, size));
+        }
+        let outside = ran.memory.writes.iter().any(|(id, from, to)| {
+            !allowed.iter().any(|(pointer, size)| match &pointer.base {
+                crate::value::Base::Given(block) => {
+                    block.id == *id && pointer.offset <= *from && *to <= pointer.offset + size
+                }
+                _ => false,
+            })
+        });
+        let params = contract.params.iter().zip(given.args);
+        outside
+            || params.clone().any(|(p, arg)| match (&p.refers, arg) {
+                (Some(Refers { ty, what: Referred::Object }), Value::Ptr(pointer)) => {
+                    !ran.memory.has_contents(self.package, pointer, ty)
+                }
+                (Some(Refers { ty, what: Referred::Place }), Value::Ptr(pointer)) => {
+                    let size = ty.size(self.package).unwrap_or(0);
+                    (0..size).any(|at| {
+                        let place =
+                            crate::value::Pointer { base: pointer.base.clone(), offset: at };
+                        ran.memory.is_written(&place, 1)
+                            && !allowed.iter().any(|(p, n)| {
+                                p.base == place.base && p.offset <= at && at < p.offset + n
+                            })
+                    })
+                }
+                _ => false,
+            })
     }
 }
 
 /// When a case applies but the function returns something else. Exceptions are
 /// looked at elsewhere.
-fn wrong(
-    case: &checked::Case,
-    symbols: &Symbols,
-    args: &[Term],
-    exits: &Exits,
-) -> Encoded<Vec<Bool>> {
-    let mut scope = Scope::new(symbols, args);
+fn wrong(case: &checked::Case, scope: &Scope, exits: &Exits) -> Encoded<Vec<Bool>> {
     let applies = scope.truth(&case.when)?;
+    let after = exits.returned.as_ref().map(|(_, result, after)| {
+        let mut scope = Scope::new(scope.symbols, scope.args).in_memory(scope.before, after);
+        scope.result = Some(result);
+        scope
+    });
+    let after = || after.as_ref().expect("it returns");
     let wrong = match (&case.outcome, &exits.returned) {
         // It never returns, so it never returns something wrong.
         (_, None) | (checked::Outcome::Unspecified, _) => Bool::from_bool(false),
         (checked::Outcome::Raises(_), Some((when, ..))) => when.clone(),
         (checked::Outcome::Returns(v), Some((when, result, _))) => {
-            Bool::and(&[when, &result.equals(&scope.value(v)?).not()])
+            Bool::and(&[when, &after().is(v, result)?.not()])
         }
-        (checked::Outcome::Such(t), Some((when, result, _))) => {
-            scope.result = Some(result);
-            Bool::and(&[when, &scope.truth(t)?.not()])
+        (checked::Outcome::Such(t), Some((when, ..))) => {
+            Bool::and(&[when, &after().truth(t)?.not()])
         }
     };
     Ok(vec![applies, wrong])

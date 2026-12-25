@@ -18,6 +18,11 @@ pub fn core_hash(package: &Package, program: &Program) -> Hash {
     Sha256::digest(canonical(package, program).as_bytes()).into()
 }
 
+/// The hash of a file's contents.
+pub fn hash_of(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+
 /// The canonical form as text.
 pub fn canonical(package: &Package, program: &Program) -> String {
     let mut names = Names::default();
@@ -47,6 +52,7 @@ pub fn canonical(package: &Package, program: &Program) -> String {
             name: format!("v{i}"),
             ty: types[name].clone(),
             source_name: None,
+            refers: None,
         })
         .collect();
 
@@ -89,7 +95,7 @@ impl Names {
     fn declare(&mut self, param: &Variable) -> Variable {
         let name = format!("p{}", self.variables.len());
         self.variables.insert(param.name.clone(), name.clone());
-        Variable { name, ty: param.ty.clone(), source_name: None }
+        Variable { name, ty: param.ty.clone(), source_name: None, refers: param.refers.clone() }
     }
 
     fn variable(&mut self, name: &mut String) {

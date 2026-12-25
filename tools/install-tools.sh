@@ -7,7 +7,9 @@
 #   postgres  PostgreSQL server and client
 #   protobuf  Protocol Buffers for C++, into /opt/protobuf (built from source)
 #   cpp       LLVM/Clang, the AArch64 cross-compiler and QEMU
-# Only adapters/ needs the last two groups.
+#   release   Arm's bare-metal GCC and CppUTest for AArch64 Linux, into /opt;
+#             needs cpp. Only for tests of release builds
+# Only adapters/ needs the last three groups.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -113,10 +115,32 @@ install_cpp() {
   expect clang "$LLVM_VERSION" "$("/usr/lib/llvm-$LLVM_MAJOR/bin/llvm-config" --version)"
 }
 
-[[ $# -gt 0 ]] || { sed -n '2,11p' "$0"; exit 1; }
+install_release() {
+  local arm="arm-gnu-toolchain-$ARM_GCC_VERSION-x86_64-aarch64-none-elf"
+  fetch "https://developer.arm.com/-/media/Files/downloads/gnu/$ARM_GCC_VERSION/binrel/$arm.tar.xz" \
+    "$ARM_GCC_SHA256" "$tmp/arm.tar.xz"
+  rm -rf "/opt/$arm"
+  tar -xJf "$tmp/arm.tar.xz" -C /opt --no-same-owner
+  expect aarch64-none-elf-gcc "${ARM_GCC_VERSION%.rel*}" \
+    "$("/opt/$arm/bin/aarch64-none-elf-gcc" -dumpfullversion)"
+
+  # The verified projects are tested as AArch64 programs, under QEMU.
+  fetch "https://github.com/cpputest/cpputest/releases/download/v$CPPUTEST_VERSION/cpputest-$CPPUTEST_VERSION.tar.gz" \
+    "$CPPUTEST_SHA256" "$tmp/cpputest.tar.gz"
+  tar -xzf "$tmp/cpputest.tar.gz" -C "$tmp"
+  cmake -S "$tmp/cpputest-$CPPUTEST_VERSION" -B "$tmp/cpputest" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+    -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+    -DCMAKE_INSTALL_PREFIX=/opt/cpputest-aarch64 -DTESTS=OFF > "$tmp/configure.log" 2>&1 ||
+    { cat "$tmp/configure.log" >&2; exit 1; }
+  ninja -C "$tmp/cpputest" --quiet install
+  echo "cpputest $CPPUTEST_VERSION"
+}
+
+[[ $# -gt 0 ]] || { sed -n '2,13p' "$0"; exit 1; }
 for group in "$@"; do
   case "$group" in
-    base|rust|solvers|postgres|protobuf|cpp) "install_$group" ;;
+    base|rust|solvers|postgres|protobuf|cpp|release) "install_$group" ;;
     *) echo "unknown group: $group" >&2; exit 1 ;;
   esac
 done

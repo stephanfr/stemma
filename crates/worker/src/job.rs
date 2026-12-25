@@ -8,9 +8,12 @@ use serde_json::{Value as Json, json};
 use stemma_core::ast::{Hash, Package, View};
 use stemma_engine::contract::{Fault, Sample, examine, samples};
 use stemma_engine::interpret::End;
+use stemma_engine::value::Value;
 use stemma_engine::{
     Contracts, Counterexample, Free, Options, Outcome, Report, Verdict, What, check, key, places,
+    shown,
 };
+use stemma_spec::checked::Contract;
 use stemma_spec::set::Set;
 use stemma_spec::{Place, parse};
 
@@ -27,7 +30,8 @@ pub struct Request {
     pub question: Question,
     /// SHA-256 of the package.
     pub package: Hash,
-    /// The definitions, contracts and claims about loops it needs, each as text.
+    /// The definitions, contracts, rules of types and claims about loops it
+    /// needs, each as text.
     pub specs: Vec<String>,
     pub cross_check: bool,
 }
@@ -105,9 +109,7 @@ pub fn answer(request: &Request, wanted: Hash, package: &Package) -> Result<Answ
         items.extend(parsed.into_iter().map(|item| ((), item)));
     }
     let set = Set::new(&items, package).map_err(|((), e)| e.to_string())?;
-    let contracts: Contracts =
-        set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
-    let contracts = contracts.with_loops(set.loops.iter().map(|(_, l)| l));
+    let contracts = Contracts::of(&set);
     let options = options(request.cross_check);
     let mismatch = || Err("the key does not belong to this question".to_string());
     let mut solver = format!("z3 {}", stemma_engine::z3_version());
@@ -163,16 +165,20 @@ pub fn answer(request: &Request, wanted: Hash, package: &Package) -> Result<Answ
                         _ => None,
                     };
                     let example = p.example.as_ref();
+                    let example = example.map(|e| inputs(package, contract, e));
                     json!({
                         "what": what,
                         "cases": cases,
                         "reason": reason,
-                        "example": example.map(|e| texts(e)),
+                        "example": example,
                     })
                 })
                 .collect();
             let samples = match status {
-                "proved" => samples(package, contract, &options).iter().map(sample).collect(),
+                "proved" => {
+                    let samples = samples(package, contract, &options);
+                    samples.iter().map(|s| sample(package, contract, s)).collect()
+                }
                 _ => vec![],
             };
             let detail = json!({ "problems": shown, "samples": samples });
@@ -181,17 +187,19 @@ pub fn answer(request: &Request, wanted: Hash, package: &Package) -> Result<Answ
     }
 }
 
-fn texts(values: &[stemma_engine::value::Value]) -> Vec<String> {
-    values.iter().map(ToString::to_string).collect()
+/// One for each parameter. The place for a result has nothing to show.
+fn inputs(package: &Package, contract: &Contract, values: &[Value]) -> Vec<Option<String>> {
+    let params = contract.params.iter().map(|p| (p.name.as_str(), p.refers.as_ref()));
+    shown(package, &params.collect::<Vec<_>>(), values)
 }
 
-fn sample(s: &Sample) -> Json {
+fn sample(package: &Package, contract: &Contract, s: &Sample) -> Json {
     let (kind, value) = match &s.result {
         Some(Ok(value)) => ("returns", Some(value.to_string())),
         Some(Err(kind)) => ("raises", Some(kind.clone())),
         None => ("open", None),
     };
-    json!({ "case": s.case, "inputs": texts(&s.inputs), "outcome": kind, "value": value })
+    json!({ "case": s.case, "inputs": inputs(package, contract, &s.inputs), "outcome": kind, "value": value })
 }
 
 fn program_detail(package: &Package, view: View, report: &Report) -> Json {
@@ -209,12 +217,16 @@ fn program_detail(package: &Package, view: View, report: &Report) -> Json {
             What::Claim { id, claim, first } => {
                 json!({ "loop": [f.instance, id], "claim": claim, "first": first })
             }
+            What::Object { callee, param } => json!({ "object": callee, "param": param }),
+            What::Rule { callee, rule } => json!({ "rule": callee, "number": rule }),
+            What::Kept(i) => json!({ "kept": i }),
+            What::Changes => json!({ "changes": true }),
             What::Case(i) => json!({ "case": i }),
         };
         let mut finding = match &f.outcome {
             Outcome::Proved => continue,
             Outcome::Unknown(reason) => json!({ "reason": reason }),
-            Outcome::Refuted(c) => counterexample(c),
+            Outcome::Refuted(c) => counterexample(package, c),
         };
         finding["what"] = what;
         finding["at"] = place(&f.instance, f.source);
@@ -233,11 +245,17 @@ fn program_detail(package: &Package, view: View, report: &Report) -> Json {
         "at": report.unsupported.as_ref().and_then(|u| Some(place(&u.instance, u.source?))),
         "assumptions": assumptions,
         "relies_on": report.relies_on,
+        "for_valid": report.for_valid,
     })
 }
 
-fn counterexample(c: &Counterexample) -> Json {
-    let inputs: Vec<String> = c.inputs.iter().map(|(_, value)| value.to_string()).collect();
+fn counterexample(package: &Package, c: &Counterexample) -> Json {
+    let params = c
+        .inputs
+        .iter()
+        .map(|(p, _)| (p.source_name.as_deref().unwrap_or(&p.name), p.refers.as_ref()));
+    let values: Vec<Value> = c.inputs.iter().map(|(_, value)| value.clone()).collect();
+    let inputs = shown(package, &params.collect::<Vec<_>>(), &values);
     let choices: Vec<(String, String)> = c
         .choices
         .iter()
@@ -246,6 +264,7 @@ fn counterexample(c: &Counterexample) -> Json {
                 Free::Havoc => "an arbitrary value".to_string(),
                 Free::Result(callee) => format!("the result of {callee}"),
                 Free::Raised(callee) => format!("what {callee} raises"),
+                Free::Changed(callee) => format!("an object after {callee}"),
             };
             (what, value.to_string())
         })
@@ -254,7 +273,11 @@ fn counterexample(c: &Counterexample) -> Json {
         End::Returned(value) => format!("returns {value}"),
         End::Raised { kind, payload } => format!("raises {kind} with {payload}"),
         // The finding says the rest.
-        End::Failed { .. } | End::Unmet { .. } | End::Broken { .. } => "stops there".into(),
+        End::Failed { .. }
+        | End::Unmet { .. }
+        | End::Broken { .. }
+        | End::NoObject { .. }
+        | End::Ruleless { .. } => "stops there".into(),
         End::Impossible => "cannot run".into(),
         End::Unsupported(what) => format!("cannot be run: {what}"),
     };

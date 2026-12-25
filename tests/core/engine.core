@@ -1,7 +1,7 @@
 // Pairs of programs for the engine. In each pair, `broken.*` has a check that
 // can fail and `fixed.*` is its corrected twin. crates/engine/tests/corpus.rs
 // says how each broken one must fail.
-core 0
+core 1
 adapter "handwritten" "0"
 language "none"
 target "none" little pointer 64

@@ -243,7 +243,8 @@ fn version(v: &Option<Version>) -> Json {
             items::Body::Prose(text)
             | items::Body::Definition(text)
             | items::Body::Contract(text)
-            | items::Body::Loop(text),
+            | items::Body::Loop(text)
+            | items::Body::Type(text),
         ) => json!({ "text": text }),
     }
 }

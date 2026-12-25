@@ -83,16 +83,23 @@ fn corrected_twins_are_proved() {
 fn what_is_not_understood_is_never_proved() {
     let package = package();
     let set = set(&package);
-    for (instance, reason) in [
-        ("unsupported.silent", "keeps"),
-        ("unsupported.pointer", "needs a contract"),
-        ("unsupported.write", "a write through a pointer"),
-    ] {
+    for (instance, reason) in
+        [("unsupported.silent", "keeps"), ("unsupported.pointer", "needs a contract")]
+    {
         let report = report(&package, &set, instance);
         assert_eq!(report.verdict, Verdict::Unsupported, "{report:?}");
         let said = report.unsupported.expect("a reason").reason;
         assert!(said.contains(reason), "{instance}: {said}");
     }
+}
+
+/// Its contract does not say that it changes anything.
+#[test]
+fn a_write_that_no_contract_mentions_is_refuted() {
+    let package = package();
+    let report = report(&package, &set(&package), "unsupported.write");
+    assert_eq!(report.verdict, Verdict::Refuted, "{report:?}");
+    assert!(report.findings.iter().all(|f| f.what == What::Changes), "{report:?}");
 }
 
 /// A claim that is true but does not hold itself up proves nothing, and is not

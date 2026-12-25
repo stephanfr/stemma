@@ -1,8 +1,13 @@
-//! Memory that the program makes itself, such as local variables whose address
-//! is used. Everything is at a known place there, so each value that was stored
-//! is kept as a term of its own.
+//! Memory: what the program makes itself, such as local variables whose address
+//! is used, and what it was given.
+//!
+//! The first is at known places, so what is in it is kept piece by piece. The
+//! second may be anywhere, and two pointers may lead to the same place, so all
+//! writes to it are kept in a log, and a load looks through it for the last one
+//! that hits.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use num_bigint::BigUint;
 use stemma_core::ast::{ByteOrder, Type};
@@ -17,6 +22,7 @@ use crate::whole::{Nat, int};
 pub struct Memory {
     /// By number.
     pub own: BTreeMap<usize, Own>,
+    pub log: Log,
 }
 
 #[derive(Debug, Clone)]
@@ -24,30 +30,101 @@ pub struct Own {
     pub size: u64,
     pub align: u64,
     pub live: Bool,
-    /// By offset. They do not overlap.
-    pub cells: BTreeMap<u64, Cell>,
+    pub cells: Cells,
 }
+
+/// By offset. They do not overlap. Nothing was written between them.
+pub type Cells = BTreeMap<u64, Cell>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
-    pub ty: Type,
     pub bytes: u64,
-    pub value: Term,
+    pub content: Content,
+    /// If not, then whatever the content says, there is nothing there.
     pub written: Bool,
 }
 
-impl Own {
-    fn overlapping(&self, start: u64, bytes: u64) -> Vec<(u64, &Cell)> {
-        let near = self.cells.range(..start.saturating_add(bytes));
-        near.filter(|(at, cell)| *at + cell.bytes > start).map(|(at, cell)| (*at, cell)).collect()
+#[derive(Debug, Clone)]
+pub enum Content {
+    Value(Type, Term),
+    /// The same byte everywhere.
+    Filled(Nat),
+    /// What was at another place at some time.
+    Kept(Source),
+    /// One or the other, starting so many bytes after their start.
+    Either(Bool, Rc<Cells>, Rc<Cells>, u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub region: Rc<Region>,
+    pub offset: Nat,
+    pub log: Log,
+}
+
+/// The writes to memory that the function was given, the last one first.
+pub type Log = Option<Rc<Write>>;
+
+#[derive(Debug)]
+pub struct Write {
+    pub earlier: Log,
+    /// Otherwise nothing was written.
+    pub when: Bool,
+    pub region: Rc<Region>,
+    pub offset: Nat,
+    pub cell: Cell,
+    /// How many there are, with this one.
+    length: usize,
+}
+
+pub fn same_log(a: &Log, b: &Log) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
     }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        Rc::ptr_eq(&self.region, &other.region)
+            && self.offset == other.offset
+            && same_log(&self.log, &other.log)
+    }
+}
+
+impl PartialEq for Content {
+    fn eq(&self, other: &Content) -> bool {
+        match (self, other) {
+            (Content::Value(s, a), Content::Value(t, b)) => s == t && a == b,
+            (Content::Filled(a), Content::Filled(b)) => a == b,
+            (Content::Kept(a), Content::Kept(b)) => a == b,
+            (Content::Either(c, a, b, m), Content::Either(d, x, y, n)) => {
+                c == d && m == n && a == x && b == y
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What a load finds.
+#[derive(Clone)]
+pub struct Found {
+    pub value: Term,
+    pub written: Bool,
+    /// The value is arbitrary wherever nothing was written.
+    pub open: bool,
+    /// When the value does not say what is really there, because it was stored
+    /// as something else. A number is arbitrary then.
+    pub strange: Bool,
 }
 
 /// The bytes that a value takes.
 pub fn size_of(ty: &Type, symbols: &Symbols) -> Encoded<u64> {
     match ty {
-        Type::Bv(width) => Ok(u64::from(width / 8)),
-        Type::Ptr => Ok(u64::from(symbols.package.header.pointer_width / 8)),
+        Type::Bv(_) | Type::Ptr => {
+            Ok(ty.size(symbols.package).ok_or("a value of part of a byte")?)
+        }
         _ => Err(format!("a value of type {ty} in memory")),
     }
 }
@@ -61,115 +138,662 @@ fn place(way: &Way) -> Encoded<u64> {
     known(&way.offset, "a place in a local variable")
 }
 
-fn certain(b: &Bool) -> bool {
+pub fn certain(b: &Bool) -> bool {
     b.as_bool() == Some(true)
 }
 
-/// What stands for a value that is not there. Pointers cannot be made up: such
-/// a one could point anywhere, even into this memory.
-fn anything(ty: &Type, symbols: &Symbols) -> Encoded<Term> {
-    match ty {
-        Type::Ptr => Err("a pointer that may not have a value".into()),
-        _ => Term::fresh("anything", ty, symbols),
+pub fn never(b: &Bool) -> bool {
+    b.as_bool() == Some(false)
+}
+
+fn yes() -> Bool {
+    Bool::from_bool(true)
+}
+
+fn no() -> Bool {
+    Bool::from_bool(false)
+}
+
+fn both(a: &Bool, b: &Bool) -> Bool {
+    match () {
+        _ if certain(a) || never(b) => b.clone(),
+        _ if certain(b) || never(a) || a == b => a.clone(),
+        _ => Bool::and(&[a, b]),
     }
 }
 
-impl Memory {
-    pub fn load(&self, pointer: &Pointer, ty: &Type, symbols: &Symbols) -> Encoded<Term> {
+fn pick(condition: &Bool, x: &Bool, y: &Bool) -> Bool {
+    match () {
+        _ if x == y || certain(condition) => x.clone(),
+        _ if never(condition) => y.clone(),
+        _ if never(y) => both(condition, x),
+        _ => condition.ite(x, y),
+    }
+}
+
+/// What a byte counts that has so many lower ones.
+fn weight(lower: u64) -> Int {
+    int(&(BigUint::from(1u8) << (8 * lower)).into())
+}
+
+impl Found {
+    /// This where the condition holds, and `other` elsewhere.
+    fn choose(self, condition: &Bool, other: Found) -> Found {
+        if certain(condition) {
+            return self;
+        }
+        Found {
+            value: self.value.choose(condition, &other.value),
+            written: pick(condition, &self.written, &other.written),
+            open: self.open && other.open,
+            strange: pick(condition, &self.strange, &other.strange),
+        }
+    }
+
+    /// Where nothing was written. The value is always the same one, so that sums
+    /// over it are too, and must not be used.
+    fn nothing(ty: &Type) -> Encoded<Found> {
+        let value = match ty {
+            Type::Ptr => Term::Ptr(Pointer::to(Base::Null)),
+            Type::Bv(width) => Term::Nat(Nat::constant(*width, &BigUint::ZERO)),
+            _ => return Err(format!("a value of type {ty} in memory")),
+        };
+        Ok(Found { value, written: no(), open: false, strange: no() })
+    }
+
+    fn odd(ty: &Type, symbols: &Symbols) -> Encoded<Found> {
+        symbols.approximate.set(true);
+        let written = Bool::fresh_const("written");
+        let value = Term::fresh("anything", ty, symbols)?;
+        Ok(Found { value, written, open: true, strange: yes() })
+    }
+}
+
+/// How far into something a place is.
+#[derive(Clone)]
+enum Skip {
+    Constant(u64),
+    Some(Int),
+}
+
+impl Skip {
+    fn add(&self, n: u64) -> Skip {
+        match self {
+            Skip::Constant(m) => Skip::Constant(m + n),
+            Skip::Some(m) => Skip::Some(m + Int::from_u64(n)),
+        }
+    }
+
+    fn value(&self) -> Int {
+        match self {
+            Skip::Constant(n) => Int::from_u64(*n),
+            Skip::Some(n) => n.clone(),
+        }
+    }
+
+    fn after(&self, offset: &Nat) -> Nat {
+        match self {
+            Skip::Constant(n) => offset.plus(&BigUint::from(*n)),
+            Skip::Some(n) => Nat::new(64, &offset.value + n),
+        }
+    }
+}
+
+fn overlapping(cells: &Cells, start: u64, bytes: u64) -> Vec<(u64, &Cell)> {
+    let near = cells.range(..start.saturating_add(bytes));
+    near.filter(|(at, cell)| *at + cell.bytes > start).map(|(at, cell)| (*at, cell)).collect()
+}
+
+impl Cell {
+    pub fn value(ty: &Type, bytes: u64, value: Term) -> Cell {
+        Cell { bytes, content: Content::Value(ty.clone(), value), written: yes() }
+    }
+
+    pub fn kept(bytes: u64, region: Rc<Region>, offset: Nat, log: Log) -> Cell {
+        let content = Content::Kept(Source { region, offset, log });
+        Cell { bytes, content, written: yes() }
+    }
+
+    /// Only these bytes of it. `None` if it is one value.
+    fn part(&self, skip: u64, bytes: u64) -> Option<Cell> {
+        if (skip, bytes) == (0, self.bytes) {
+            return Some(self.clone());
+        }
+        let content = match &self.content {
+            Content::Value(..) => return None,
+            Content::Filled(b) => Content::Filled(b.clone()),
+            Content::Kept(s) => {
+                let offset = s.offset.plus(&BigUint::from(skip));
+                Content::Kept(Source { offset, ..s.clone() })
+            }
+            Content::Either(c, a, b, n) => {
+                Content::Either(c.clone(), a.clone(), b.clone(), n + skip)
+            }
+        };
+        Some(Cell { bytes, content, written: self.written.clone() })
+    }
+
+    /// The value of this type so many bytes after its start.
+    fn load(&self, skip: &Skip, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
         let bytes = size_of(ty, symbols)?;
-        let one = |way: &Way| match &way.base {
-            Base::Null => anything(ty, symbols),
-            Base::Given(region) => given(region, &way.offset, ty, symbols),
-            Base::Own(n) => {
-                let (own, at) = (&self.own[n], place(way)?);
-                let cell = match own.overlapping(at, bytes)[..] {
-                    [] => return anything(ty, symbols),
-                    [(start, cell)] if start == at && cell.ty == *ty => cell,
-                    _ => return Err("bytes of a value that was stored as something else".into()),
-                };
-                if certain(&own.live) && certain(&cell.written) {
-                    return Ok(cell.value.clone());
+        let found = match (&self.content, skip) {
+            (Content::Value(t, value), Skip::Constant(0)) if t == ty => {
+                Found { value: value.clone(), written: yes(), open: false, strange: no() }
+            }
+            (Content::Value(Type::Bv(_), Term::Nat(n)), _) if bytes == 1 => {
+                let mut byte = Int::from_i64(0);
+                for i in (0..self.bytes).rev() {
+                    let lower = match symbols.package.header.byte_order {
+                        ByteOrder::Little => i,
+                        ByteOrder::Big => self.bytes - 1 - i,
+                    };
+                    let this = (&n.value / weight(lower)).modulo(weight(1));
+                    byte = match skip {
+                        Skip::Constant(at) if *at == i => this,
+                        Skip::Constant(_) => byte,
+                        Skip::Some(at) => at.eq(Int::from_u64(i)).ite(&this, &byte),
+                    };
                 }
-                let there = Bool::and(&[&own.live, &cell.written]);
-                Ok(cell.value.choose(&there, &anything(ty, symbols)?))
+                let value = Term::Nat(Nat::new(8, byte));
+                Found { value, written: yes(), open: false, strange: no() }
+            }
+            (Content::Value(..), _) => Found::odd(ty, symbols)?,
+            (Content::Filled(byte), _) => match ty {
+                Type::Bv(_) if bytes == 1 => {
+                    let value = Term::Nat(byte.clone());
+                    Found { value, written: yes(), open: false, strange: no() }
+                }
+                Type::Bv(width) => {
+                    let value = match &byte.known {
+                        Some(n) => {
+                            let ones = (0..bytes).map(|i| BigUint::from(1u8) << (8 * i));
+                            Nat::constant(*width, &(n * ones.sum::<BigUint>()))
+                        }
+                        None => {
+                            let each = (0..bytes).map(|i| &byte.value * weight(i));
+                            Nat::new(*width, each.reduce(|a, b| a + b).expect("one byte"))
+                        }
+                    };
+                    Found { value: Term::Nat(value), written: yes(), open: false, strange: no() }
+                }
+                // As languages have it: no other bytes are known to be a pointer.
+                _ if byte.known == Some(BigUint::ZERO) => {
+                    let value = Term::Ptr(Pointer::to(Base::Null));
+                    Found { value, written: yes(), open: false, strange: no() }
+                }
+                _ => Found::odd(ty, symbols)?,
+            },
+            (Content::Kept(s), _) => given(&s.region, &skip.after(&s.offset), ty, &s.log, symbols)?,
+            (Content::Either(c, a, b, n), _) => {
+                let (a, b) = (
+                    search(a, &skip.add(*n), ty, symbols)?,
+                    search(b, &skip.add(*n), ty, symbols)?,
+                );
+                a.choose(c, b)
+            }
+        };
+        let open = found.open && certain(&self.written);
+        Ok(Found { written: both(&self.written, &found.written), open, ..found })
+    }
+
+    /// Whether so many bytes, that many after its start, have been written.
+    fn written(&self, skip: &Skip, count: &Int, symbols: &Symbols) -> Bool {
+        let there = match &self.content {
+            Content::Value(..) | Content::Filled(_) => yes(),
+            Content::Kept(s) => written(&s.region, &skip.after(&s.offset), count, &s.log, symbols),
+            Content::Either(c, a, b, n) => {
+                let written = |cells| cells_written(cells, &skip.add(*n), count, symbols);
+                pick(c, &written(a), &written(b))
+            }
+        };
+        both(&self.written, &there)
+    }
+}
+
+/// A value among cells.
+fn search(cells: &Cells, at: &Skip, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
+    let bytes = size_of(ty, symbols)?;
+    match at {
+        Skip::Constant(at) => match overlapping(cells, *at, bytes)[..] {
+            [] => Found::nothing(ty),
+            [(start, cell)] if start <= *at && at + bytes <= start + cell.bytes => {
+                cell.load(&Skip::Constant(at - start), ty, symbols)
+            }
+            _ => Found::odd(ty, symbols),
+        },
+        Skip::Some(at) if bytes == 1 && cells.len() <= 64 => {
+            let mut found = Found::nothing(ty)?;
+            for (start, cell) in cells {
+                let skip = at - Int::from_u64(*start);
+                let here = Bool::and(&[skip.ge(0), skip.lt(Int::from_u64(cell.bytes))]);
+                found = cell.load(&Skip::Some(skip), ty, symbols)?.choose(&here, found);
+            }
+            Ok(found)
+        }
+        Skip::Some(_) => Found::odd(ty, symbols),
+    }
+}
+
+/// Whether bytes among cells have been written.
+fn cells_written(cells: &Cells, from: &Skip, count: &Int, symbols: &Symbols) -> Bool {
+    if let (Skip::Constant(at), Some(count)) = (from, count.as_u64()) {
+        let found = overlapping(cells, *at, count);
+        let end = at.saturating_add(count);
+        let part = |(start, c): &(u64, &Cell)| (*start.max(at), (start + c.bytes).min(end));
+        let covered: u64 = found.iter().map(part).map(|(a, b)| b - a).sum();
+        if covered < count {
+            return no();
+        }
+        let each = found.iter().map(|(start, c)| {
+            let (first, last) = part(&(*start, c));
+            c.written(&Skip::Constant(first - start), &Int::from_u64(last - first), symbols)
+        });
+        let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
+        return if each.iter().any(never) { no() } else { all(&each) };
+    }
+    // Every byte is either not one of these, or in a cell and written there.
+    let (from, end) = (from.value(), from.value() + count);
+    let mut each = vec![];
+    let mut done = Int::from_i64(0);
+    for (start, cell) in cells {
+        let (first, last) = (Int::from_u64(*start), Int::from_u64(start + cell.bytes));
+        each.push(between(&done, &first, &from, &end).not());
+        let (a, b) = (largest(&first, &from), smallest(&last, &end));
+        let these = cell.written(&Skip::Some(&a - &first), &(&b - &a), symbols);
+        if !certain(&these) {
+            each.push(Bool::or(&[&a.ge(&b), &these]));
+        }
+        done = last;
+    }
+    each.push(end.le(&done));
+    each.push(from.ge(0));
+    Bool::or(&[&count.le(0), &all(&each)])
+}
+
+/// Whether two ranges have a place in common.
+fn between(a: &Int, b: &Int, c: &Int, d: &Int) -> Bool {
+    largest(a, c).lt(smallest(b, d))
+}
+
+fn largest(a: &Int, b: &Int) -> Int {
+    a.ge(b).ite(a, b)
+}
+
+fn smallest(a: &Int, b: &Int) -> Int {
+    a.le(b).ite(a, b)
+}
+
+/// How a place in given memory is related to a write.
+enum Relation {
+    /// It is all inside of it, if it is the same region.
+    Inside(u64),
+    /// No byte is.
+    Apart,
+    Open,
+}
+
+fn relation(write: &Write, offset: &Nat, count: u64) -> Relation {
+    // They are both inside of their regions, so nothing wraps around.
+    let Some(far) = write.offset.distance(offset) else { return Relation::Open };
+    let around = (BigUint::from(1u8) << 64) - &far;
+    if &far + count <= BigUint::from(write.cell.bytes) {
+        Relation::Inside(u64::try_from(far).expect("less than the write"))
+    } else if far >= BigUint::from(write.cell.bytes) && around >= BigUint::from(count) {
+        Relation::Apart
+    } else {
+        Relation::Open
+    }
+}
+
+/// When a write is to the region.
+fn hits(write: &Write, region: &Region) -> Bool {
+    match std::ptr::eq(&*write.region, region) {
+        true => write.when.clone(),
+        false => both(&write.when, &region.id.eq(&write.region.id)),
+    }
+}
+
+/// A value in memory that the function was given.
+fn given(region: &Region, offset: &Nat, ty: &Type, log: &Log, symbols: &Symbols) -> Encoded<Found> {
+    let count = size_of(ty, symbols)?;
+    let bytes = Int::from_u64(count);
+    let mut later: Vec<(Bool, Found)> = vec![];
+    let mut next = log;
+    let mut found = loop {
+        let Some(write) = next else { break original(region, offset, ty, symbols)? };
+        next = &write.earlier;
+        let hit = hits(write, region);
+        match relation(write, offset, count) {
+            _ if never(&hit) => {}
+            Relation::Apart => {}
+            Relation::Inside(skip) => {
+                let value = write.cell.load(&Skip::Constant(skip), ty, symbols)?;
+                if certain(&hit) {
+                    break value;
+                }
+                later.push((hit, value));
+            }
+            Relation::Open => {
+                let far = &offset.value - &write.offset.value;
+                let size = Int::from_u64(write.cell.bytes);
+                let whole = matches!(&write.cell.content, Content::Value(t, _) if t == ty);
+                let (inside, skip) = match whole {
+                    true => (far.eq(Int::from_i64(0)), Skip::Constant(0)),
+                    false => {
+                        let inside = [far.ge(0), (&far + &bytes).le(&size)];
+                        (Bool::and(&inside), Skip::Some(far.clone()))
+                    }
+                };
+                let value = write.cell.load(&skip, ty, symbols)?;
+                later.push((both(&hit, &inside), value));
+                if count > 1 {
+                    let touches = [far.lt(&size), (&far + &bytes).gt(0), inside.not()];
+                    later.push((both(&hit, &Bool::and(&touches)), Found::odd(ty, symbols)?));
+                }
+            }
+        }
+    };
+    for (hit, value) in later.into_iter().rev() {
+        found = value.choose(&hit, found);
+    }
+    Ok(found)
+}
+
+/// A value in given memory that nothing was written to.
+fn original(region: &Region, offset: &Nat, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
+    let count = size_of(ty, symbols)?;
+    let written = written(region, offset, &Int::from_u64(count), &None, symbols);
+    let value = match ty {
+        Type::Ptr => Term::Ptr(symbols.pointer(region, &offset.value)),
+        Type::Bv(width) => {
+            let each = (0..count).map(|i| {
+                let lower = match symbols.package.header.byte_order {
+                    ByteOrder::Little => i,
+                    ByteOrder::Big => count - 1 - i,
+                };
+                let byte = symbols.byte(region, &(&offset.value + i));
+                if lower == 0 { byte } else { byte * weight(lower) }
+            });
+            Term::Nat(Nat::new(*width, each.reduce(|a, b| a + b).expect("at least one byte")))
+        }
+        _ => unreachable!("it has a size"),
+    };
+    Ok(Found { value, written, open: true, strange: no() })
+}
+
+/// Whether bytes of given memory have been written.
+fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbols) -> Bool {
+    let known = count.as_u64();
+    if known == Some(0) {
+        return yes();
+    }
+    // Writes that these bytes have nothing to do with are left out.
+    let mut log = log;
+    while let (Some(write), Some(count)) = (log, known) {
+        let hit = hits(write, region);
+        match relation(write, from, count) {
+            Relation::Apart => {}
+            Relation::Inside(skip) if certain(&hit) => {
+                let skip = Skip::Constant(skip);
+                return write.cell.written(&skip, &Int::from_u64(count), symbols);
+            }
+            _ if never(&hit) => {}
+            _ => break,
+        }
+        log = &write.earlier;
+    }
+    if let Some(claimed) = symbols.claimed(region, &from.value, count, log) {
+        return claimed;
+    }
+    match known {
+        Some(count) if log.is_none() && region.is_filled(from, count) => yes(),
+        Some(count) if count <= 16 => {
+            let each = (0..count).map(|i| written_at(region, &(&from.value + i), log, symbols));
+            let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
+            all(&each)
+        }
+        _ => symbols.all_written(region, &from.value, count, log),
+    }
+}
+
+/// The same for one byte.
+pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bool {
+    let mut later = vec![];
+    let mut next = log;
+    while let Some(write) = next {
+        next = &write.earlier;
+        let far = at - &write.offset.value;
+        let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
+        let one = Int::from_i64(1);
+        let written = write.cell.written(&Skip::Some(far), &one, symbols);
+        later.push((both(&hits(write, region), &inside), written));
+    }
+    let first = symbols.written(region, at);
+    later.into_iter().rev().fold(first, |rest, (hit, written)| pick(&hit, &written, &rest))
+}
+
+impl Own {
+    pub fn new(size: u64, align: u64) -> Own {
+        Own { size, align, live: yes(), cells: Cells::new() }
+    }
+
+    /// Puts something into it, if the condition holds.
+    fn put(&mut self, at: u64, cell: Cell, when: &Bool) -> Encoded<()> {
+        let there: Vec<(u64, Cell)> = overlapping(&self.cells, at, cell.bytes)
+            .into_iter()
+            .map(|(start, c)| (start, c.clone()))
+            .collect();
+        let end = at + cell.bytes;
+        let mut replaced = Cells::new();
+        for (start, old) in there {
+            let (first, last) = (start.max(at), (start + old.bytes).min(end));
+            let part = |from: u64, to: u64| {
+                let part = old.part(from - start, to - from);
+                part.ok_or("a write to a part of a value")
+            };
+            replaced.insert(first - at, part(first, last)?);
+            let before = (start < first).then(|| part(start, first)).transpose()?;
+            let after = (last < start + old.bytes).then(|| part(last, start + old.bytes));
+            let after = after.transpose()?;
+            self.cells.remove(&start);
+            before.into_iter().for_each(|c| drop(self.cells.insert(start, c)));
+            after.into_iter().for_each(|c| drop(self.cells.insert(last, c)));
+        }
+        let new = if certain(when) { cell } else { either(when, cell, replaced) };
+        self.cells.insert(at, new);
+        Ok(())
+    }
+}
+
+/// A cell where the condition holds, and what else is at its place elsewhere.
+fn either(condition: &Bool, new: Cell, old: Cells) -> Cell {
+    if old.is_empty() {
+        return Cell { written: both(condition, &new.written), ..new };
+    }
+    if let (Content::Value(s, a), Some(Cell { bytes, content: Content::Value(t, b), written })) =
+        (&new.content, old.get(&0))
+        && s == t
+        && *bytes == new.bytes
+    {
+        let content = Content::Value(s.clone(), a.choose(condition, b));
+        return Cell { bytes: *bytes, content, written: pick(condition, &new.written, written) };
+    }
+    let bytes = new.bytes;
+    let new = Rc::new(Cells::from([(0, new)]));
+    Cell { bytes, content: Content::Either(condition.clone(), new, old.into(), 0), written: yes() }
+}
+
+impl Memory {
+    pub fn load(&self, pointer: &Pointer, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
+        self.load_after(pointer, &Skip::Constant(0), ty, symbols)
+    }
+
+    /// The byte that is so many after the first.
+    pub fn byte(&self, pointer: &Pointer, place: &Int, symbols: &Symbols) -> Encoded<Int> {
+        let skip = match place.as_u64() {
+            Some(n) => Skip::Constant(n),
+            None => Skip::Some(place.clone()),
+        };
+        match self.load_after(pointer, &skip, &Type::Bv(8), symbols)?.value {
+            Term::Nat(n) => Ok(n.value),
+            _ => unreachable!("a byte"),
+        }
+    }
+
+    fn load_after(
+        &self,
+        pointer: &Pointer,
+        skip: &Skip,
+        ty: &Type,
+        symbols: &Symbols,
+    ) -> Encoded<Found> {
+        let one = |way: &Way| match &way.base {
+            Base::Null => Found::nothing(ty),
+            Base::Given(region) => given(region, &skip.after(&way.offset), ty, &self.log, symbols),
+            Base::Own(n) => {
+                let own = &self.own[n];
+                let at = match (place(way), skip) {
+                    (Ok(at), skip) => skip.add(at),
+                    (Err(_), _) => Skip::Some(&way.offset.value + skip.value()),
+                };
+                let found = search(&own.cells, &at, ty, symbols)?;
+                let open = found.open && certain(&own.live);
+                Ok(Found { written: both(&own.live, &found.written), open, ..found })
             }
         };
         let (last, others) = pointer.ways.split_last().expect("at least one");
-        others.iter().try_fold(one(last)?, |rest, way| Ok(one(way)?.choose(&way.when, &rest)))
+        others.iter().try_fold(one(last)?, |rest, way| Ok(one(way)?.choose(&way.when, rest)))
     }
 
+    /// `surely` tells of a condition that it is known to hold here.
     pub fn store(
         &mut self,
         pointer: &Pointer,
         ty: &Type,
         value: &Term,
         symbols: &Symbols,
+        surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
         let bytes = size_of(ty, symbols)?;
+        self.put(pointer, &[(0, Cell::value(ty, bytes, value.clone()))], bytes, surely)
+    }
+
+    /// Writes one after the other, all inside of so many bytes.
+    pub fn put(
+        &mut self,
+        pointer: &Pointer,
+        cells: &[(u64, Cell)],
+        bytes: u64,
+        surely: &dyn Fn(&Bool) -> bool,
+    ) -> Encoded<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let count = Nat::constant(64, &bytes.into());
+        let there = [self.live(pointer), self.in_bounds(pointer, &count)];
+        let sure = there.iter().all(|b| certain(b) || surely(b));
         for way in &pointer.ways {
-            let n = match &way.base {
+            match &way.base {
                 // Nothing is stored there.
-                Base::Null => continue,
-                Base::Given(_) => {
-                    return Err("a write through a pointer that the function was given".into());
+                Base::Null => {}
+                Base::Given(region) => {
+                    let inside = within(&way.offset, &count.value, &region.size.value);
+                    let when = match sure {
+                        true => way.when.clone(),
+                        false => both(&way.when, &both(&region.live, &inside)),
+                    };
+                    for (at, cell) in cells {
+                        let offset = way.offset.plus(&(*at).into());
+                        self.note(when.clone(), region.clone(), offset, cell.clone());
+                    }
                 }
-                Base::Own(n) => n,
-            };
-            let at = place(way)?;
-            let own = self.own.get_mut(n).expect("made before");
-            if at.checked_add(bytes).is_none_or(|end| end > own.size) {
-                continue;
-            }
-            let mut cell =
-                Cell { ty: ty.clone(), bytes, value: value.clone(), written: way.when.clone() };
-            let there: Vec<(u64, Cell)> =
-                own.overlapping(at, bytes).into_iter().map(|(at, c)| (at, c.clone())).collect();
-            if !certain(&way.when)
-                && let Some((start, old)) = there.first()
-            {
-                if *start != at || old.ty != *ty {
-                    return Err("a write that may change a part of a value".into());
+                Base::Own(n) => {
+                    let at = place(way)?;
+                    let own = self.own.get_mut(n).expect("made before");
+                    if at.checked_add(bytes).is_none_or(|end| end > own.size) {
+                        continue;
+                    }
+                    for (more, cell) in cells {
+                        own.put(at + more, cell.clone(), &way.when)?;
+                    }
                 }
-                cell.value = value.choose(&way.when, &old.value);
-                cell.written = Bool::or(&[&way.when, &old.written]);
             }
-            if there.iter().any(|(start, c)| *start < at || start + c.bytes > at + bytes) {
-                return Err("a write to a part of a value".into());
-            }
-            there.iter().for_each(|(at, _)| drop(own.cells.remove(at)));
-            own.cells.insert(at, cell);
         }
         Ok(())
     }
 
-    /// Copies whole values within this memory.
-    pub fn copy(&mut self, to: &Pointer, from: &Pointer, count: &Nat) -> Encoded<()> {
-        let count = known(count, "a number of bytes to copy")?;
-        let ([Way { base: Base::Own(m), .. }], [Way { base: Base::Own(n), .. }]) =
-            (&to.ways[..], &from.ways[..])
-        else {
-            return Err("a copy between other things than local variables".into());
+    fn note(&mut self, when: Bool, region: Rc<Region>, offset: Nat, cell: Cell) {
+        let earlier = self.log.take();
+        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+        self.log = Some(Rc::new(Write { earlier, when, region, offset, cell, length }));
+    }
+
+    /// What is in so many bytes, as cells that cover all of them.
+    fn pieces(&self, from: &Pointer, count: u64) -> Encoded<Vec<(u64, Cell)>> {
+        let way = match &from.ways[..] {
+            [only] => only,
+            _ => return Err("a copy from one of several places".into()),
         };
-        let (to, from) = (place(&to.ways[0])?, place(&from.ways[0])?);
-        let inside = |own: &Own, at: u64| at.checked_add(count).is_some_and(|end| end <= own.size);
-        if !inside(&self.own[m], to) || !inside(&self.own[n], from) {
-            return Err("a copy past the end of a local variable".into());
-        }
-        let whole = |own: &Own, at: u64| -> Encoded<Vec<(u64, Cell)>> {
-            let cells = own.overlapping(at, count).into_iter();
-            let cells: Vec<_> = cells.map(|(start, c)| (start, c.clone())).collect();
-            let split = |(start, c): &(u64, Cell)| *start < at || start + c.bytes > at + count;
-            if cells.iter().any(split) {
-                return Err("a copy of a part of a value".into());
+        match &way.base {
+            Base::Null => Err("a copy from a null pointer".into()),
+            Base::Given(region) => {
+                let cell = Cell::kept(count, region.clone(), way.offset.clone(), self.log.clone());
+                Ok(vec![(0, cell)])
             }
-            Ok(cells)
-        };
-        let copied = whole(&self.own[n], from)?;
-        let replaced = whole(&self.own[m], to)?;
-        let own = self.own.get_mut(m).expect("made before");
-        replaced.iter().for_each(|(at, _)| drop(own.cells.remove(at)));
-        own.cells.extend(copied.into_iter().map(|(at, cell)| (at - from + to, cell)));
-        Ok(())
+            Base::Own(n) => {
+                let (own, at) = (&self.own[n], place(way)?);
+                if at.checked_add(count).is_none_or(|end| end > own.size) {
+                    return Err("a copy past the end of a local variable".into());
+                }
+                let mut pieces = vec![];
+                let mut done = at;
+                let nothing = |bytes| Cell {
+                    bytes,
+                    content: Content::Filled(Nat::constant(8, &BigUint::ZERO)),
+                    written: no(),
+                };
+                for (start, cell) in overlapping(&own.cells, at, count) {
+                    let (first, last) = (start.max(at), (start + cell.bytes).min(at + count));
+                    if done < first {
+                        pieces.push((done - at, nothing(first - done)));
+                    }
+                    let part = cell.part(first - start, last - first);
+                    pieces.push((first - at, part.ok_or("a copy of a part of a value")?));
+                    done = last;
+                }
+                if done < at + count {
+                    pieces.push((done - at, nothing(at + count - done)));
+                }
+                Ok(pieces)
+            }
+        }
+    }
+
+    pub fn copy(
+        &mut self,
+        to: &Pointer,
+        from: &Pointer,
+        count: &Nat,
+        surely: &dyn Fn(&Bool) -> bool,
+    ) -> Encoded<()> {
+        let count = known(count, "a number of bytes to copy")?;
+        if count == 0 {
+            return Ok(());
+        }
+        let pieces = self.pieces(from, count)?;
+        self.put(to, &pieces, count, surely)
+    }
+
+    pub fn fill(
+        &mut self,
+        to: &Pointer,
+        byte: &Nat,
+        count: &Nat,
+        surely: &dyn Fn(&Bool) -> bool,
+    ) -> Encoded<()> {
+        let bytes = known(count, "a number of bytes to fill")?;
+        let cell = Cell { bytes, content: Content::Filled(byte.clone()), written: yes() };
+        self.put(to, &[(0, cell)], bytes, surely)
     }
 
     pub fn free(&mut self, pointer: &Pointer) -> Encoded<()> {
@@ -179,7 +803,7 @@ impl Memory {
             };
             let own = self.own.get_mut(n).expect("made before");
             own.live = match certain(&way.when) {
-                true => Bool::from_bool(false),
+                true => no(),
                 false => Bool::and(&[&own.live, &way.when.not()]),
             };
         }
@@ -189,7 +813,7 @@ impl Memory {
     pub fn live(&self, pointer: &Pointer) -> Bool {
         let one = |way: &Way| {
             Ok(match &way.base {
-                Base::Null => Bool::from_bool(false),
+                Base::Null => no(),
                 Base::Given(region) => region.live.clone(),
                 Base::Own(n) => self.own[n].live.clone(),
             })
@@ -201,7 +825,15 @@ impl Memory {
         let one = |way: &Way| {
             let size = match &way.base {
                 Base::Null => Int::from_i64(0),
-                Base::Given(region) => region.size.value.clone(),
+                Base::Given(region) => {
+                    let at = region.start.distance(&way.offset);
+                    if let (Some(at), Some(count)) = (at, &count.known)
+                        && at + count <= BigUint::from(region.room)
+                    {
+                        return Ok(yes());
+                    }
+                    region.size.value.clone()
+                }
                 Base::Own(n) => Int::from_u64(self.own[n].size),
             };
             Ok(within(&way.offset, &count.value, &size))
@@ -209,49 +841,87 @@ impl Memory {
         pointer.truth(one).expect("always known")
     }
 
-    pub fn aligned(&self, pointer: &Pointer, by: &Nat) -> Encoded<Bool> {
+    pub fn aligned(&self, pointer: &Pointer, by: &Nat, symbols: &Symbols) -> Encoded<Bool> {
         pointer.truth(|way| match &way.base {
             Base::Null => Ok(way.offset.value.modulo(&by.value).eq(Int::from_i64(0))),
             Base::Given(region) => Ok(aligned(region, &way.offset, &by.value)),
             Base::Own(n) => {
-                let (at, by) = (place(way)?, known(by, "an alignment")?);
-                match by != 0 && self.own[n].align.is_multiple_of(by) {
-                    true => Ok(Bool::from_bool(at % by == 0)),
-                    false => Err("a local variable aligned by chance".into()),
+                let by = known(by, "an alignment")?;
+                match (by != 0 && self.own[n].align.is_multiple_of(by), place(way)) {
+                    (true, Ok(at)) => Ok(Bool::from_bool(at % by == 0)),
+                    _ if pointer.ways.len() > 1 => {
+                        symbols.approximate.set(true);
+                        Ok(Bool::fresh_const("aligned"))
+                    }
+                    _ => Err("a local variable aligned by chance".into()),
                 }
             }
         })
     }
 
-    pub fn initialized(&self, pointer: &Pointer, count: &Nat, symbols: &Symbols) -> Encoded<Bool> {
-        pointer.truth(|way| match &way.base {
-            Base::Null => Ok(count.value.eq(Int::from_i64(0))),
-            Base::Given(region) => Ok(match count.known.as_ref().map(u64::try_from) {
-                Some(Ok(n @ 0..=16)) => {
-                    let each = (0..n).map(|i| symbols.written(region, &(&way.offset.value + i)));
-                    all(&each.collect::<Vec<_>>())
+    /// Whether so many bytes from a place have all been written.
+    pub fn initialized(&self, pointer: &Pointer, count: &Int, symbols: &Symbols) -> Bool {
+        let one = |way: &Way| {
+            Ok(match &way.base {
+                Base::Null => count.le(0),
+                Base::Given(region) => written(region, &way.offset, count, &self.log, symbols),
+                Base::Own(n) => {
+                    let from = match place(way) {
+                        Ok(at) => Skip::Constant(at),
+                        Err(_) => Skip::Some(way.offset.value.clone()),
+                    };
+                    cells_written(&self.own[n].cells, &from, count, symbols)
                 }
-                _ => symbols.all_written(region, &way.offset.value, &count.value),
-            }),
-            Base::Own(n) => {
-                let (own, at) = (&self.own[n], place(way)?);
-                let count = known(count, "a number of bytes")?;
-                let cells = own.overlapping(at, count);
-                let covered: u64 = cells
-                    .iter()
-                    .map(|(start, c)| (start + c.bytes).min(at + count) - (*start).max(at))
-                    .sum();
-                if covered < count {
-                    return Ok(Bool::from_bool(false));
+            })
+        };
+        pointer.truth(one).expect("always known")
+    }
+
+    /// Whether so many bytes are there and have been written.
+    pub fn readable(&self, pointer: &Pointer, count: &Int, symbols: &Symbols) -> Bool {
+        let size = Nat::new(64, count.clone());
+        let there = [
+            self.live(pointer),
+            self.in_bounds(pointer, &size),
+            self.initialized(pointer, count, symbols),
+        ];
+        let there: Vec<Bool> = there.into_iter().filter(|b| !certain(b)).collect();
+        Bool::or(&[&count.le(0), &all(&there)])
+    }
+
+    /// The memory that the program made and that one can get to from here.
+    pub fn reached(&self, pointers: Vec<Pointer>) -> Vec<usize> {
+        let mut waiting = pointers;
+        // Any of what was written to given memory may be found there.
+        let mut next = &self.log;
+        while let Some(write) = next {
+            held(&write.cell.content, &mut waiting);
+            next = &write.earlier;
+        }
+        let mut found = vec![];
+        while let Some(pointer) = waiting.pop() {
+            for way in &pointer.ways {
+                let owns = match &way.base {
+                    Base::Null => &[][..],
+                    Base::Given(region) => &region.owns,
+                    Base::Own(n) => std::slice::from_ref(n),
+                };
+                for n in owns {
+                    if !found.contains(n) {
+                        found.push(*n);
+                        self.own[n].cells.values().for_each(|c| held(&c.content, &mut waiting));
+                    }
                 }
-                Ok(all(&cells.iter().map(|(_, c)| c.written.clone()).collect::<Vec<_>>()))
             }
-        })
+        }
+        found.sort_unstable();
+        found
     }
 
     /// This memory where the condition holds, and `other` elsewhere.
     pub fn choose(self, condition: &Bool, mut other: Memory) -> Memory {
-        let mut merged = Memory::default();
+        let mut merged =
+            Memory { log: chosen(condition, self.log, other.log), ..Memory::default() };
         for (n, a) in self.own {
             let Some(b) = other.own.remove(&n) else {
                 merged.own.insert(n, a);
@@ -264,53 +934,83 @@ impl Memory {
     }
 }
 
-fn together(condition: &Bool, a: Own, mut b: Own) -> Own {
-    let pick = |x: &Bool, y: &Bool| if x == y { x.clone() } else { condition.ite(x, y) };
-    let no = Bool::from_bool(false);
-    let mut cells = BTreeMap::new();
-    let mut left = vec![];
-    for (at, x) in a.cells {
-        match b.cells.get(&at) {
-            Some(y) if y.ty == x.ty => {
-                let y = b.cells.remove(&at).expect("just seen");
-                let value = x.value.choose(condition, &y.value);
-                cells.insert(at, Cell { value, written: pick(&x.written, &y.written), ..x });
+/// The pointers in something that was stored.
+fn held(content: &Content, into: &mut Vec<Pointer>) {
+    match content {
+        Content::Value(_, Term::Ptr(p)) => into.push(p.clone()),
+        Content::Value(..) | Content::Filled(_) => {}
+        Content::Kept(s) => {
+            into.push(Pointer::to(Base::Given(s.region.clone())));
+            let mut next = &s.log;
+            while let Some(write) = next {
+                held(&write.cell.content, into);
+                next = &write.earlier;
             }
-            _ => left.push((at, Cell { written: pick(&x.written, &no), ..x })),
         }
-    }
-    let others =
-        b.cells.into_iter().map(|(at, y)| (at, Cell { written: pick(&no, &y.written), ..y }));
-    left.extend(others);
-    // Where the two ways stored different things, nothing counts as written.
-    for (i, (at, cell)) in left.iter().enumerate() {
-        let hit = |other: &(u64, Cell)| other.0 < at + cell.bytes && *at < other.0 + other.1.bytes;
-        let clash = left.iter().enumerate().any(|(j, other)| i != j && hit(other));
-        if !clash {
-            cells.insert(*at, cell.clone());
+        Content::Either(_, a, b, _) => {
+            a.values().chain(b.values()).for_each(|c| held(&c.content, into));
         }
-    }
-    Own {
-        live: pick(&a.live, &b.live),
-        cells,
-        ..Own { size: a.size, align: a.align, live: no, cells: BTreeMap::new() }
     }
 }
 
-/// A number made of bytes that the function was given.
-fn given(region: &Region, offset: &Nat, ty: &Type, symbols: &Symbols) -> Encoded<Term> {
-    let Type::Bv(width) = ty else {
-        return Err("a pointer in memory that the function was given".into());
-    };
-    let bytes = width / 8;
-    let each = (0..bytes).map(|i| {
-        let weight = match symbols.package.header.byte_order {
-            ByteOrder::Little => i,
-            ByteOrder::Big => bytes - 1 - i,
+/// All writes of both, each under its condition, after those they share.
+fn chosen(condition: &Bool, a: Log, b: Log) -> Log {
+    let length = |log: &Log| log.as_ref().map_or(0, |w| w.length);
+    let (mut x, mut y) = (a.clone(), b.clone());
+    let (mut left, mut right) = (vec![], vec![]);
+    while !same_log(&x, &y) {
+        let (from, into) = match length(&x) >= length(&y) {
+            true => (&mut x, &mut left),
+            false => (&mut y, &mut right),
         };
-        let byte = symbols.byte(region, &(&offset.value + u64::from(i)));
-        if weight == 0 { byte } else { byte * int(&(BigUint::from(1u8) << (8 * weight)).into()) }
-    });
-    let value = each.reduce(|a, b| a + b).expect("at least one byte");
-    Ok(Term::Nat(Nat::new(*width, value)))
+        let write = from.clone().expect("the longer one");
+        *from = write.earlier.clone();
+        into.push(write);
+    }
+    let mut merged = Memory { own: BTreeMap::new(), log: x };
+    let otherwise = condition.not();
+    for (writes, side) in [(right, &otherwise), (left, condition)] {
+        for w in writes.into_iter().rev() {
+            merged.note(both(side, &w.when), w.region.clone(), w.offset.clone(), w.cell.clone());
+        }
+    }
+    merged.log
+}
+
+fn together(condition: &Bool, a: Own, b: Own) -> Own {
+    let mut cells = Cells::new();
+    let mut waiting: Vec<(u64, u64)> =
+        a.cells.iter().chain(&b.cells).map(|(at, c)| (*at, *at + c.bytes)).collect();
+    waiting.sort_unstable();
+    // Cells that overlap on the two sides are looked at together.
+    let mut groups: Vec<(u64, u64)> = vec![];
+    for (start, end) in waiting {
+        match groups.last_mut() {
+            Some((_, last)) if start < *last => *last = end.max(*last),
+            _ => groups.push((start, end)),
+        }
+    }
+    for (start, end) in groups {
+        let these = |own: &Own| -> Cells {
+            let found = own.cells.range(start..end);
+            found.map(|(at, c)| (at - start, c.clone())).collect()
+        };
+        let (x, y) = (these(&a), these(&b));
+        if x == y {
+            cells.extend(x.into_iter().map(|(at, c)| (at + start, c)));
+            continue;
+        }
+        let bytes = end - start;
+        let whole = |cells: &Cells| cells.get(&0).is_some_and(|c| c.bytes == bytes);
+        let cell = match (x.len(), y.len()) {
+            (1, _) if whole(&x) => either(condition, x[&0].clone(), y),
+            (_, 1) if whole(&y) => either(&condition.not(), y[&0].clone(), x),
+            _ => {
+                let content = Content::Either(condition.clone(), x.into(), y.into(), 0);
+                Cell { bytes, content, written: yes() }
+            }
+        };
+        cells.insert(start, cell);
+    }
+    Own { live: pick(condition, &a.live, &b.live), cells, size: a.size, align: a.align }
 }

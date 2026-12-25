@@ -780,6 +780,10 @@ fn restated(item: &Json, used: &[&Json]) -> Result<Vec<String>> {
             let text = english::a_loop(l, &definitions.reached(&items[0]), &definitions);
             text.contract.into_iter().chain(text.definitions).collect()
         }
+        Item::Type(t) => {
+            let text = english::a_type(t, &definitions.reached(&items[0]), &definitions);
+            text.contract.into_iter().chain(text.definitions).collect()
+        }
     })
 }
 

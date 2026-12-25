@@ -45,7 +45,7 @@ clang::CharSourceRange written_range(clang::SourceRange range,
                                      const clang::SourceManager &sources,
                                      const clang::LangOptions &language);
 
-core::v0::Location location(clang::CharSourceRange range,
+core::v1::Location location(clang::CharSourceRange range,
                             const clang::SourceManager &sources,
                             FileNames &files);
 

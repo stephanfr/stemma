@@ -45,6 +45,21 @@ impl Query {
         Query { solver }
     }
 
+    /// Adds something to all further questions.
+    pub fn assert(&self, more: &Bool) {
+        self.solver.assert(more);
+    }
+
+    /// Asks with one more assertion, which is forgotten afterwards. Many
+    /// questions about the same things are faster this way.
+    pub fn with<T>(&self, more: &Bool, ask: impl FnOnce(&Query) -> T) -> T {
+        self.solver.push();
+        self.solver.assert(more);
+        let result = ask(self);
+        self.solver.pop(1).expect("it was pushed");
+        result
+    }
+
     pub fn ask(&self, limits: Limits) -> Answer {
         let mut params = Params::new();
         let time = u32::try_from(limits.time.as_millis()).unwrap_or(u32::MAX - 1);

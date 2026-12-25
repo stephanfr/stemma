@@ -27,6 +27,9 @@ pub struct Check {
     /// List every function, not only those that fail
     #[arg(long)]
     all: bool,
+    /// Only the functions that have a contract, and what their proofs rely on
+    #[arg(long, requires = "specs", conflicts_with = "function")]
+    contracts: bool,
     /// A chapter with contracts and definitions. Can be given more than once
     #[arg(long = "spec", value_name = "FILE")]
     specs: Vec<PathBuf>,
@@ -42,6 +45,10 @@ impl Check {
             Some(wanted) => find(&package, wanted),
             None => package.programs.iter().collect(),
         };
+        if self.contracts {
+            let known = specs.by_instance();
+            programs.retain(|p| known.contains_key(p.instance.as_str()));
+        }
         // A function that was not translated has only a gap.
         let named = |s: &str| self.function.as_ref().is_none_or(|w| s.contains(w.as_str()));
         let name = |id: &str| {
@@ -49,7 +56,8 @@ impl Check {
             symbol.map_or(id, |s| s.name.as_str()).to_string()
         };
         let mut gaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for gap in package.gaps.iter().filter(|g| g.instance.is_none() && named(&name(&g.symbol))) {
+        let gone = package.gaps.iter().filter(|g| g.instance.is_none() && !self.contracts);
+        for gap in gone.filter(|g| named(&name(&g.symbol))) {
             let what = format!("{}: {}", gap.reason, gap.explanation);
             gaps.entry(gap.symbol.clone()).or_default().push(what);
         }
@@ -99,6 +107,9 @@ impl Check {
                 continue;
             }
             println!("{:<12} {}", word(report.verdict), display_name(&package, program));
+            if report.for_valid {
+                println!("    has no contract, so this is about all valid arguments");
+            }
             for line in describe(&package, report, &specs) {
                 println!("    {line}");
             }
@@ -199,7 +210,7 @@ pub fn check_all(
 
 /// The functions for which something is still open: those not proved, and those
 /// that rely on the contract of such a function.
-fn unproved<'a>(
+pub fn unproved<'a>(
     package: &'a Package,
     reports: &'a [Report],
     contracts: &Contracts<'a>,
@@ -241,17 +252,15 @@ pub fn place(package: &Package, source: u32) -> String {
     format!("{}:{}:{}", l.file, l.begin.line, l.begin.column)
 }
 
-pub fn inputs(counterexample: &Counterexample) -> String {
-    let named = counterexample
-        .inputs
-        .iter()
-        .map(|(p, value)| format!("{} = {value}", p.source_name.as_deref().unwrap_or(&p.name)));
-    let mut all: Vec<_> = named.collect();
+pub fn inputs(package: &Package, counterexample: &Counterexample) -> String {
+    let shown = counterexample.shown(package).into_iter();
+    let mut all: Vec<_> = shown.map(|(name, value)| format!("{name} = {value}")).collect();
     for (free, value) in &counterexample.choices {
         all.push(match free {
             Free::Havoc => format!("an arbitrary value = {value}"),
             Free::Result(callee) => format!("the result of {callee} = {value}"),
             Free::Raised(callee) => format!("what {callee} raises = {value}"),
+            Free::Changed(callee) => format!("an object after {callee} = {value}"),
         });
     }
     if all.is_empty() { "every run".into() } else { all.join(", ") }
@@ -279,6 +288,22 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
                 let required = contracts[callee.as_str()].requires[*condition].0;
                 format!("The call meets what {} requires", specs.place(callee, required))
             }
+            What::Object { callee, param } => {
+                let name = &contracts[callee.as_str()].params[*param].name;
+                format!("The call gives {callee} an object for {name} that is there and has values")
+            }
+            What::Rule { callee, rule } => {
+                let rule = specs.rule(&contracts[callee.as_str()].given[*rule]);
+                format!("What the call gives {callee} keeps the rule in {rule}")
+            }
+            What::Kept(i) => {
+                let rule = &contracts.about(instance).expect("it has rules").kept[*i];
+                at = specs.rule(rule);
+                format!("{} keeps the rule of its type", rule.about)
+            }
+            What::Changes => {
+                "Only what the contract names is changed, and all of it has values".to_string()
+            }
             What::Claim { id, claim, first } => {
                 at = specs.claim(instance, id, *claim);
                 let when = if *first { "when the loop begins" } else { "each time around" };
@@ -298,8 +323,8 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
             Outcome::Proved => {}
             Outcome::Refuted(c) => {
                 lines.push(head);
-                lines.push(format!("  is false for {}", inputs(c)));
-                if matches!(what, What::Case(_)) {
+                lines.push(format!("  is false for {}", inputs(package, c)));
+                if matches!(what, What::Case(_) | What::Kept(_)) {
                     lines.push(format!("  where it {}", ending(package, &c.end)));
                 }
             }

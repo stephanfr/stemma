@@ -22,6 +22,8 @@ pub enum Body {
     Contract(String),
     /// What stays true in a loop.
     Loop(String),
+    /// What always holds for the objects of a type.
+    Type(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,13 +60,16 @@ impl Body {
             Body::Definition(_) => "definition",
             Body::Contract(_) => "contract",
             Body::Loop(_) => "loop_invariant",
+            Body::Type(_) => "type_invariant",
         }
     }
 
     /// The text of a formal item.
     pub fn formal(&self) -> Option<&str> {
         match self {
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) => Some(text),
+            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
+                Some(text)
+            }
             Body::Chapter(_) | Body::Prose(_) => None,
         }
     }
@@ -75,7 +80,8 @@ impl Body {
             Body::Prose(text)
             | Body::Definition(text)
             | Body::Contract(text)
-            | Body::Loop(text) => json!({ "text": text }),
+            | Body::Loop(text)
+            | Body::Type(text) => json!({ "text": text }),
             Body::Chapter(c) => {
                 let parts: Vec<Json> = c.parts.iter().map(part_json).collect();
                 json!({ "name": c.name, "parts": parts })
@@ -93,6 +99,7 @@ impl Body {
             "definition" => Body::Definition(text("text")?),
             "contract" => Body::Contract(text("text")?),
             "loop_invariant" => Body::Loop(text("text")?),
+            "type_invariant" => Body::Type(text("text")?),
             "chapter" => {
                 let parts = value["parts"].as_array().ok_or_else(broken)?;
                 let parts = parts.iter().map(|p| part(p).ok_or_else(broken));
@@ -114,7 +121,7 @@ impl Body {
         match self {
             Body::Chapter(c) => c.name.clone(),
             Body::Prose(text) => first_line(text),
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) => {
+            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
                 match formal(text, START) {
                     Ok(item) => item.name().to_string(),
                     Err(_) => first_line(text),
@@ -245,6 +252,7 @@ fn key(item: &Item) -> String {
             let types: Vec<_> = l.params.iter().map(|p| p.ty.as_str()).collect();
             format!("loop {} of {}({})", l.number, l.function, types.join(", "))
         }
+        Item::Type(t) => format!("type {}", t.name),
     }
 }
 
@@ -268,7 +276,7 @@ pub fn edit(state: &State, name: &str, text: Option<&str>) -> Result<Vec<(Uuid, 
     for id in old.iter().flat_map(|(_, c)| members(c)) {
         match &state.get(&id).ok_or_else(|| Error::Invalid(format!("{id} is gone")))?.body {
             Body::Prose(text) => proses.push((id, text, before)),
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) => {
+            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
                 let item = formal(text, START)?;
                 formals.push((id, key(&item), item.name().into()));
             }
@@ -338,6 +346,7 @@ pub fn edit(state: &State, name: &str, text: Option<&str>) -> Result<Vec<(Uuid, 
                         Item::Define(_) => Body::Definition(piece.text.into()),
                         Item::Contract(_) => Body::Contract(piece.text.into()),
                         Item::Loop(_) => Body::Loop(piece.text.into()),
+                        Item::Type(_) => Body::Type(piece.text.into()),
                     };
                     used += piece.before.len() + piece.text.len();
                     items.push((piece.before.into(), id));
@@ -375,7 +384,8 @@ pub struct Formal {
     pub at: Place,
 }
 
-/// All definitions, contracts and claims about loops, by chapter and place.
+/// All definitions, contracts, rules of types and claims about loops, by chapter
+/// and place.
 pub fn formals(state: &State) -> Result<Vec<Formal>> {
     let mut all = vec![];
     for (_, chapter) in chapters(state) {

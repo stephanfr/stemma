@@ -173,11 +173,10 @@ fn block() -> impl Strategy<Value = Block> {
 }
 
 fn variable() -> impl Strategy<Value = Variable> {
-    (name(), ty(), option::of(name())).prop_map(|(name, ty, source_name)| Variable {
-        name,
-        ty,
-        source_name,
-    })
+    let what = proptest::sample::select(vec![Referred::Object, Referred::Place, Referred::Result]);
+    let refers = (ty(), what).prop_map(|(ty, what)| Refers { ty, what });
+    (name(), ty(), option::of(name()), option::of(refers))
+        .prop_map(|(name, ty, source_name, refers)| Variable { name, ty, source_name, refers })
 }
 
 fn program() -> impl Strategy<Value = Program> {

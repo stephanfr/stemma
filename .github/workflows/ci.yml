@@ -32,10 +32,14 @@ jobs:
           chown -R builder .
           su builder -c 'export PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup; ./build.sh core'
 
-  # A clean checkout, in the dev container, with one command.
-  all:
+  # A clean checkout, in the dev container. The stages do not need each other.
+  dev:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        stages: ["core cpp targets history", "release"]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -52,4 +56,5 @@ jobs:
       - name: Build and test
         run: |
           chmod -R a+rwX .
-          docker run --rm --user vscode -v "$PWD:/workspaces/stemma" -w /workspaces/stemma stemma-dev ./build.sh
+          docker run --rm --user vscode -v "$PWD:/workspaces/stemma" -w /workspaces/stemma stemma-dev \
+            bash -ec 'for stage in ${{ matrix.stages }}; do ./build.sh "$stage"; done'

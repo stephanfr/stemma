@@ -49,6 +49,10 @@ check cpp.misaligned broken::halves fixed::halves
 check cpp.signed-overflow broken::end_of fixed::end_of
 check cpp.signed-overflow broken::through_reference fixed::through_reference
 check cpp.signed-overflow broken::through_wide fixed::through_wide
+check cpp.signed-overflow broken::width_of fixed::width_of
+check cpp.signed-overflow broken::widen fixed::widen
+check cpp.signed-overflow broken::Counter::next fixed::Counter::next
+check cpp.overlapping-copy broken::slide fixed::slide
 check cpp.signed-overflow broken::count_to fixed::count_to
 check cpp.signed-overflow broken::nested fixed::nested
 check cpp.division-by-zero broken::share_of fixed::share_of

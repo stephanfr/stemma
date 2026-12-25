@@ -38,6 +38,10 @@ struct Passing {
     std::optional<clang::QualType> small;
     /// It is a class, and what is passed is where the caller has put a copy.
     bool in_memory = false;
+    /// What a reference or `this` refers to, or the result that belongs where
+    /// the pointer points.
+    std::optional<clang::QualType> object = std::nullopt;
+    enum class What { Object, Place, Result } what = What::Object;
   };
   /// One for each parameter of the compiled function, or none if they do not
   /// match those in the source.

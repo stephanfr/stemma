@@ -1,7 +1,7 @@
 // One small function each from Rust, Python and Go, translated by hand as an
 // adapter would, to show that Core fits languages other than C++. In each, a
 // broken version has a fault that the corrected one does not.
-core 0
+core 1
 adapter "handwritten" "0"
 language "mixed"
 target "none" little pointer 64

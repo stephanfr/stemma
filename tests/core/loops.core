@@ -1,7 +1,7 @@
 // Loops and byte memory. In each pair, `broken.*` is wrong in some way and
 // `fixed.*` is its corrected twin. Their contracts are in loops.md, and
 // crates/engine/tests/loops.rs says how each broken one must fail.
-core 0
+core 1
 adapter "handwritten" "0"
 language "none"
 target "none" little pointer 64

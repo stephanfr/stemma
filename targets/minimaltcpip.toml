@@ -9,11 +9,37 @@ flags = [
   "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mstrict-align", "-mno-outline-atomics",
   "-std=c++20", "-Wall", "-ffreestanding", "-nostdlibinc",
   "-fno-rtti", "-fno-exceptions", "-fno-unwind-tables", "-fno-threadsafe-statics", "-fno-stack-protector",
-  "-Og", "-fno-inline", "-fextend-variable-liveness=none",
 ]
+# What is verified: like the project's own build, and easy to follow.
+checked = ["-Og", "-fno-inline", "-fextend-variable-liveness=none"]
+# What is measured and optimized with facts.
+release = ["-O2"]
 
 [commits]
 minimaltcpip = "53dee45bf27b716cc8ae9246e02bf82520ae55da"
 minimalstdlib = "61339dc0f5bcc6c3f99b39e6343a49bf19e95c3e"
 minimalclib = "c6a565909101a173214be6f93d2f3bf45f9d30e9"
 minimalstdio = "f518ff60c223926e08b0f1467a673ad205f69ff2"
+
+# The project's own tests, for release builds. See Makefile.test.mk there.
+[tests]
+defines = ["INCLUDE_TEST_HELPERS"]
+include = ["test/src"]
+
+# These draw several random numbers in the arguments of one call. The order of
+# those is another one for AArch64 than for x86-64 with GCC, and always with
+# Clang. Then the tests see too few packets of some kind, and say so.
+[tests.known]
+FrameClassifierIpv6FuzzTests = "CHECK_TRUE(rebuilt > 100) failed"
+NetworkStackIpv6FuzzTests = "CHECK(reached_.dhcpv6_states_[static_cast<size_t>(state)] > 0) failed"
+
+[tests.suites.main]
+sources = ["test/src/*.cpp"]
+
+[tests.suites.small_config]
+sources = ["test/small_config/*.cpp", "test/src/cpputest_main.cpp"]
+include = ["test/small_config"]
+
+[tests.suites.long_link_config]
+sources = ["test/long_link_config/*.cpp", "test/src/cpputest_main.cpp"]
+include = ["test/long_link_config"]

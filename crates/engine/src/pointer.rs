@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use num_bigint::BigUint;
 use stemma_solver::z3::Model;
 use stemma_solver::z3::ast::{Bool, Int};
 
@@ -67,6 +68,25 @@ impl Pointer {
         pointer.ways[0].when = null;
         pointer.ways.push(there);
         pointer
+    }
+
+    /// The same, or into memory that the program made.
+    pub fn fresh_or_own(name: &str, owns: &[usize], symbols: &Symbols) -> Pointer {
+        let mut pointer = Pointer::fresh(name, symbols);
+        for n in owns {
+            let here = Bool::fresh_const(name);
+            for way in &mut pointer.ways {
+                way.when = Bool::and(&[&here.not(), &way.when]);
+            }
+            let offset = symbols.nat(name, 64);
+            pointer.ways.push(Way { when: here, base: Base::Own(*n), offset });
+        }
+        pointer
+    }
+
+    /// Whether it may lead to memory that the program did not make.
+    pub fn is_given(&self) -> bool {
+        self.ways.iter().any(|way| matches!(way.base, Base::Given(_)))
     }
 
     pub fn equals(&self, other: &Pointer) -> Bool {
@@ -171,5 +191,12 @@ pub fn within(offset: &Nat, count: &Int, size: &Int) -> Bool {
 
 /// Whether this address is a multiple of `by`.
 pub fn aligned(region: &Region, offset: &Nat, by: &Int) -> Bool {
+    if let (Some(at), Some(n)) = (region.start.distance(offset), by.as_u64())
+        && n > 0
+        && region.align > 0
+        && region.align.is_multiple_of(n)
+    {
+        return Bool::from_bool(at % n == BigUint::ZERO);
+    }
     ((&region.address + &offset.value).modulo(power(64))).modulo(by).eq(Int::from_i64(0))
 }

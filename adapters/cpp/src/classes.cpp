@@ -87,16 +87,27 @@ Passing passing(const clang::FunctionDecl &declared,
                    compiled.hasRetAttribute(llvm::Attribute::NoUndef), context))
     result.result = declared.getReturnType();
 
+  const unsigned first =
+      compiled.arg_size() && compiled.getArg(0)->hasStructRetAttr();
   const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&declared);
   const unsigned hidden = method && method->isInstance() &&
                           !method->isExplicitObjectMemberFunction();
-  if (compiled.arg_size() != declared.getNumParams() + hidden)
+  if (compiled.arg_size() != declared.getNumParams() + hidden + first)
     return result;
+  using What = Passing::Parameter::What;
+  if (first)
+    result.parameters.push_back({"(result)", std::nullopt, false,
+                                 declared.getReturnType(), What::Result});
+  // An object that is being made has no value yet.
   if (hidden)
-    result.parameters.push_back({"this", std::nullopt, false});
+    result.parameters.push_back(
+        {"this", std::nullopt, false,
+         clang::QualType(context.getCanonicalTagType(method->getParent())),
+         llvm::isa<clang::CXXConstructorDecl>(method) ? What::Place
+                                                      : What::Object});
   for (unsigned i = 0; i < declared.getNumParams(); ++i) {
     const clang::ParmVarDecl &param = *declared.getParamDecl(i);
-    const llvm::Argument &arg = *compiled.getArg(i + hidden);
+    const llvm::Argument &arg = *compiled.getArg(i + hidden + first);
     Passing::Parameter passed{param.getName().str(), std::nullopt, false};
     if (in_registers(param.getType(), *arg.getType(),
                      arg.hasAttribute(llvm::Attribute::NoUndef), context))
@@ -104,6 +115,13 @@ Passing passing(const clang::FunctionDecl &declared,
     else
       passed.in_memory =
           param.getType()->isRecordType() && arg.getType()->isPointerTy();
+    if (const auto *reference =
+            param.getType()->getAs<clang::ReferenceType>()) {
+      const clang::QualType object = reference->getPointeeType();
+      if (object->isObjectType() && !object->isIncompleteType() &&
+          !object.isVolatileQualified())
+        passed.object = object;
+    }
     result.parameters.push_back(std::move(passed));
   }
   return result;

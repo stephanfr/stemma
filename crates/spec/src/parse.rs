@@ -5,7 +5,7 @@ use num_bigint::BigInt;
 use crate::syntax::*;
 use crate::{Place, Result, error, limits};
 
-/// Words with a fixed meaning. Later milestones give the last ones theirs.
+/// Words with a fixed meaning. A later milestone gives the last one its own.
 const RESERVED: &[&str] = &[
     "define",
     "contract",
@@ -29,15 +29,16 @@ const RESERVED: &[&str] = &[
     "keeps",
     "nothing",
     "changes",
+    "leaves",
     "if",
     "else",
     "for",
 ];
 
-const LATER: &[&str] = &["always", "nothing", "changes"];
+const LATER: &[&str] = &["nothing"];
 
 /// What a definition cannot be called, though a parameter can.
-const BUILT_IN: &[&str] = &["memory", "readable", "size"];
+const BUILT_IN: &[&str] = &["memory", "readable", "size", "apart"];
 
 /// Longest first.
 const SYMBOLS: &[&str] =
@@ -76,8 +77,10 @@ pub fn pieces(text: &str, start: Place) -> Result<Vec<Piece<'_>>> {
             Token::Word("define") => Item::Define(parser.define()?),
             Token::Word("contract") => Item::Contract(parser.contract()?),
             Token::Word("loop") => Item::Loop(parser.a_loop()?),
+            Token::Word("type") => Item::Type(parser.a_type()?),
             other => {
-                return error(at, format!("expected `define`, `contract` or `loop`, not {other}"));
+                let message = "expected `define`, `contract`, `loop` or `type`";
+                return error(at, format!("{message}, not {other}"));
             }
         };
         let piece = &text[done..parser.used];
@@ -223,12 +226,14 @@ impl<'a> Parser<'a> {
         if BUILT_IN.contains(&name.as_str()) {
             return error(at, format!("`{name}` has a fixed meaning"));
         }
-        let params = if self.peek()?.0 == Token::Symbol("(") { self.params()? } else { vec![] };
+        let given = self.peek()?.0 == Token::Symbol("(");
+        let params = if given { self.params(false)? } else { vec![] };
         self.expect(Token::Symbol("="))?;
         Ok(Define { at, name, params, value: self.expr()? })
     }
 
-    fn params(&mut self) -> Result<Vec<Param>> {
+    /// A method can also have `this`, whose type its name says.
+    fn params(&mut self, method: bool) -> Result<Vec<Param>> {
         self.expect(Token::Symbol("("))?;
         let mut params: Vec<Param> = vec![];
         if self.take(Token::Symbol(")"))? {
@@ -239,8 +244,12 @@ impl<'a> Parser<'a> {
             if params.iter().any(|p| p.name == name) {
                 return error(at, format!("there are two parameters `{name}`"));
             }
-            self.expect(Token::Symbol(":"))?;
-            let ty = self.type_name()?;
+            let ty = if method && params.is_empty() && name == "this" {
+                String::new()
+            } else {
+                self.expect(Token::Symbol(":"))?;
+                self.type_name()?
+            };
             params.push(Param { at, name, ty });
             match self.next()? {
                 (Token::Symbol(","), _) => {}
@@ -291,6 +300,7 @@ impl<'a> Parser<'a> {
                     let colon = after[n..].trim_start();
                     // Parameters may go on in the next line.
                     after.is_empty()
+                        || (&after[..n] == "this" && colon.starts_with([',', ')']))
                         || (n > 0 && colon.starts_with(':') && !colon.starts_with("::"))
                 }
             }
@@ -326,7 +336,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::Word("of"))?;
         let (function, at) = self.function_name()?;
-        let params = self.params()?;
+        let params = self.params(true)?;
         let mut l = Loop { at, number, function, params, lets: vec![], keeps: vec![] };
         loop {
             match self.peek()? {
@@ -338,7 +348,7 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     l.keeps.push(self.expr()?);
                 }
-                (Token::End | Token::Word("define" | "contract" | "loop"), _) => break,
+                (Token::End | Token::Word("define" | "contract" | "loop" | "type"), _) => break,
                 (token, at) => return error(at, format!("expected `keeps`, not {token}")),
             }
         }
@@ -348,16 +358,45 @@ impl<'a> Parser<'a> {
         Ok(l)
     }
 
+    /// `type T` with what always holds for its objects. The name takes up the
+    /// rest of the line, since languages write types in very different ways.
+    fn a_type(&mut self) -> Result<Type> {
+        self.expect(Token::Word("type"))?;
+        self.blanks();
+        let at = self.at;
+        let line = self.rest.lines().next().unwrap_or("");
+        let name = self.skip(line.find('#').unwrap_or(line.len())).trim();
+        if name.is_empty() {
+            return error(at, "expected a type");
+        }
+        let mut always = vec![];
+        loop {
+            match self.peek()? {
+                (Token::Word("always"), _) => {
+                    self.next()?;
+                    always.push(self.expr()?);
+                }
+                (Token::End | Token::Word("define" | "contract" | "loop" | "type"), _) => break,
+                (token, at) => return error(at, format!("expected `always`, not {token}")),
+            }
+        }
+        if always.is_empty() {
+            return error(at, "this does not say what always holds");
+        }
+        Ok(Type { at, name: name.into(), always })
+    }
+
     fn contract(&mut self) -> Result<Contract> {
         self.expect(Token::Word("contract"))?;
         let (function, at) = self.function_name()?;
-        let params = self.params()?;
+        let params = self.params(true)?;
         let mut c = Contract {
             at,
             function,
             params,
             lets: vec![],
             requires: vec![],
+            changes: vec![],
             cases: vec![],
             assumed: None,
         };
@@ -372,16 +411,23 @@ impl<'a> Parser<'a> {
             let closed =
                 matches!(c.cases.last(), Some(Case { when, .. }) if !matches!(when, When::If(_)));
             match word {
-                "define" | "contract" | "loop" => break,
+                "define" | "contract" | "loop" | "type" => break,
                 "let" if c.cases.is_empty() => c.lets.push(self.a_let()?),
                 "requires" if c.cases.is_empty() => {
                     self.next()?;
                     c.requires.push(self.expr()?);
                 }
-                "let" | "requires" => {
+                "changes" if c.cases.is_empty() => {
+                    self.next()?;
+                    c.changes.push(self.expr()?);
+                    while self.take(Token::Symbol(","))? {
+                        c.changes.push(self.expr()?);
+                    }
+                }
+                "let" | "requires" | "changes" => {
                     return error(at, format!("`{word}` comes before the cases"));
                 }
-                "when" | "otherwise" | "returns" | "raises" | "unspecified" => {
+                "when" | "otherwise" | "returns" | "leaves" | "raises" | "unspecified" => {
                     if closed {
                         return error(at, "no case can follow this one, which covers the rest");
                     }
@@ -432,6 +478,7 @@ impl<'a> Parser<'a> {
     fn outcome(&mut self) -> Result<Outcome> {
         match self.next()? {
             (Token::Word("returns"), _) => self.returned(),
+            (Token::Word("leaves"), _) => Ok(Outcome::Leaves(self.expr()?)),
             (Token::Word("unspecified"), _) => Ok(Outcome::Unspecified),
             (Token::Word("raises"), _) => {
                 let mut kind = self.name("an exception")?.0;
@@ -441,7 +488,8 @@ impl<'a> Parser<'a> {
                 Ok(Outcome::Raises(kind))
             }
             (token, at) => {
-                error(at, format!("expected `returns`, `raises` or `unspecified`, not {token}"))
+                let message = "expected `returns`, `leaves`, `raises` or `unspecified`";
+                error(at, format!("{message}, not {token}"))
             }
         }
     }

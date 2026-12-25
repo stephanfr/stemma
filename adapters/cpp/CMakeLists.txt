@@ -30,6 +30,8 @@ if(NOT LLVM_PACKAGE_VERSION MATCHES "^${PIN_LLVM_VERSION}(\\.|$)")
   message(FATAL_ERROR "LLVM ${PIN_LLVM_VERSION} is pinned, found ${LLVM_PACKAGE_VERSION}")
 endif()
 
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../cpp-opt cpp-opt)
+
 add_executable(stemma-adapter-cpp
   src/main.cpp src/arguments.cpp src/classes.cpp src/compile.cpp src/ingest.cpp src/programs.cpp src/replay.cpp
   src/run.cpp src/source_text.cpp src/translate.cpp src/translation_unit.cpp)
@@ -38,7 +40,7 @@ target_include_directories(stemma-adapter-cpp SYSTEM PRIVATE
 target_compile_definitions(stemma-adapter-cpp PRIVATE
   STEMMA_CLANG_VERSION="${LLVM_PACKAGE_VERSION}")
 target_compile_options(stemma-adapter-cpp PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(stemma-adapter-cpp PRIVATE core_package clang-cpp LLVM)
+target_link_libraries(stemma-adapter-cpp PRIVATE core_package release_code clang-cpp LLVM)
 
 enable_testing()
 add_executable(write_sample test/write_sample.cpp)

@@ -28,6 +28,10 @@ pub fn contract(c: &Contract, used: &[&Define], definitions: &Definitions) -> Re
     for e in &c.requires {
         lines.push(format!("Whoever calls it must make sure that {}.", truth(e)));
     }
+    if !c.changes.is_empty() {
+        let these: Vec<_> = c.changes.iter().map(value).collect();
+        lines.push(format!("It may change {}, and nothing else.", these.join(" and ")));
+    }
     for case in &c.cases {
         let outcome = match &case.outcome {
             Outcome::Unspecified => "it returns, but the contract does not say what".to_string(),
@@ -35,6 +39,7 @@ pub fn contract(c: &Contract, used: &[&Define], definitions: &Definitions) -> Re
             Outcome::Such(name, e) => {
                 format!("it returns some `{name}`, and the contract only says that {}", truth(e))
             }
+            Outcome::Leaves(e) => format!("once it is done, {}", truth(e)),
             Outcome::Returns(e) => match &e.kind {
                 ExprKind::Bool(b) => format!("it returns {b}"),
                 _ if is_truth(e, definitions) => {
@@ -66,6 +71,16 @@ pub fn a_loop(l: &Loop, used: &[&Define], definitions: &Definitions) -> Restatem
     }
     Restatement {
         contract: lines,
+        definitions: used.iter().map(|d| definition(d, definitions)).collect(),
+    }
+}
+
+/// Says what always holds for the objects of a type.
+pub fn a_type(t: &Type, used: &[&Define], definitions: &Definitions) -> Restatement {
+    let line =
+        |e| format!("For every `{}` that a function is given or returns, {}.", t.name, truth(e));
+    Restatement {
+        contract: t.always.iter().map(line).collect(),
         definitions: used.iter().map(|d| definition(d, definitions)).collect(),
     }
 }
@@ -143,6 +158,13 @@ fn truth(e: &Expr) -> String {
                 value(&args[0])
             )
         }
+        ExprKind::Call(name, args) if name == "apart" && args.len() == 4 => format!(
+            "the {} bytes at {} and the {} bytes at {} have none in common",
+            value(&args[1]),
+            value(&args[0]),
+            value(&args[3]),
+            value(&args[2])
+        ),
         ExprKind::Call(..) => format!("`{}` holds", written(e)),
         _ => format!("`{}` is true", written(e)),
     }
@@ -261,7 +283,11 @@ fn constant(e: &Expr) -> Option<BigInt> {
 /// mean the same.
 pub fn canonical(item: &Item) -> String {
     let params = |params: &[Param]| {
-        let all: Vec<_> = params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+        let one = |p: &Param| match p.ty.is_empty() {
+            true => p.name.clone(),
+            false => format!("{}: {}", p.name, p.ty),
+        };
+        let all: Vec<_> = params.iter().map(one).collect();
         format!("({})", all.join(", "))
     };
     match item {
@@ -274,6 +300,7 @@ pub fn canonical(item: &Item) -> String {
                 text += &format!("let {} = {}\n", l.name, written(&l.value));
             }
             c.requires.iter().for_each(|e| text += &format!("requires {}\n", written(e)));
+            c.changes.iter().for_each(|e| text += &format!("changes {}\n", written(e)));
             for case in &c.cases {
                 text += &match &case.when {
                     When::Always => String::new(),
@@ -285,6 +312,7 @@ pub fn canonical(item: &Item) -> String {
                     Outcome::Such(name, e) => {
                         format!("returns some {name} where {}\n", written(e))
                     }
+                    Outcome::Leaves(e) => format!("leaves {}\n", written(e)),
                     Outcome::Raises(kind) => format!("raises {kind}\n"),
                     Outcome::Unspecified => "unspecified\n".into(),
                 };
@@ -300,6 +328,11 @@ pub fn canonical(item: &Item) -> String {
                 text += &format!("let {} = {}\n", one.name, written(&one.value));
             }
             l.keeps.iter().for_each(|e| text += &format!("keeps {}\n", written(e)));
+            text
+        }
+        Item::Type(t) => {
+            let mut text = format!("type {}\n", t.name);
+            t.always.iter().for_each(|e| text += &format!("always {}\n", written(e)));
             text
         }
     }

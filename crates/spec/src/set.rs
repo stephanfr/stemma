@@ -1,11 +1,13 @@
 //! All items that belong together, resolved against one package.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use stemma_core::ast::Package;
 
-use crate::checked::{Contract, Loop};
-use crate::resolve::{Definitions, contract, definition, knows, loops};
+use crate::checked::{Contract, Loop, Rule};
+use crate::resolve::{
+    Definitions, contract, definition, knows, knows_type, loops, type_rules, valid,
+};
 use crate::syntax::Item;
 use crate::{Error, Place};
 
@@ -14,6 +16,14 @@ use crate::{Error, Place};
 pub struct Set<O> {
     pub contracts: Vec<(O, Contract)>,
     pub loops: Vec<(O, Loop)>,
+    /// The types with rules, by their name in the source, and where each rule
+    /// stands.
+    pub types: Vec<(O, String, Vec<Place>)>,
+    /// What the functions without a contract are checked for: that they work
+    /// with every valid argument. No caller relies on these.
+    pub valid: Vec<Contract>,
+    /// Why others without a contract cannot be checked, by instance.
+    pub unclear: Vec<(String, String)>,
     /// Contracts for functions that the package could not translate.
     pub untranslated: Vec<(O, Place, String)>,
     /// Contracts for functions that the package does not have.
@@ -27,25 +37,49 @@ impl<O: Clone> Set<O> {
             let origin = origin.clone();
             move |e| (origin, e)
         };
-        let mut seen: HashMap<&str, ()> = HashMap::new();
+        let (mut seen, mut types) = (HashMap::new(), HashMap::new());
         for (origin, item) in items {
-            if let Item::Define(d) = item
-                && seen.insert(&d.name, ()).is_some()
-            {
-                let message = format!("`{}` is defined twice", d.name);
-                return Err((origin.clone(), Error { at: d.at, message }));
+            let (known, message) = match item {
+                Item::Define(d) => (&mut seen, format!("`{}` is defined twice", d.name)),
+                Item::Type(t) => (&mut types, format!("`{}` has rules in two places", t.name)),
+                Item::Contract(_) | Item::Loop(_) => continue,
+            };
+            if known.insert(item.name(), ()).is_some() {
+                return Err((origin.clone(), Error { at: item.at(), message }));
             }
         }
         let definitions =
             Definitions::new(items.iter().map(|(_, item)| item)).expect("no name comes twice");
-        let mut set =
-            Set { contracts: vec![], loops: vec![], untranslated: vec![], unknown: vec![] };
+        let mut set = Set {
+            contracts: vec![],
+            loops: vec![],
+            types: vec![],
+            valid: vec![],
+            unclear: vec![],
+            untranslated: vec![],
+            unknown: vec![],
+        };
         let mut known: HashMap<String, ()> = HashMap::new();
+        let mut tried: HashSet<&str> = HashSet::new();
         for (origin, item) in items {
             match item {
                 Item::Define(d) => {
                     definition(d, &definitions, package).map_err(fail(origin))?;
                 }
+                Item::Type(t) => match type_rules(t, &definitions, package) {
+                    Err(e) if !knows_type(package, &t.name) => {
+                        set.unknown.push((origin.clone(), e))
+                    }
+                    found => {
+                        let name = found.map_err(fail(origin))?;
+                        if set.types.iter().any(|(_, other, _)| *other == name) {
+                            let message = format!("`{name}` has rules in two places");
+                            return Err((origin.clone(), Error { at: t.at, message }));
+                        }
+                        let places = t.always.iter().map(|e| e.at).collect();
+                        set.types.push((origin.clone(), name, places));
+                    }
+                },
                 Item::Contract(c) => {
                     let found = match contract(c, &definitions, package) {
                         Err(e) if !knows(package, &c.function) => {
@@ -88,6 +122,26 @@ impl<O: Clone> Set<O> {
                 }
             }
         }
+        for p in &package.programs {
+            if known.contains_key(&p.instance) || !tried.insert(&p.instance) {
+                continue;
+            }
+            match valid(p, &definitions, package) {
+                Ok(c) => {
+                    let pointers = c.params.iter().any(|p| p.ty.holds_pointers(package));
+                    if pointers || !c.types().is_empty() {
+                        set.valid.push(c);
+                    }
+                }
+                Err(reason) => set.unclear.push((p.instance.clone(), reason)),
+            }
+        }
         Ok(set)
+    }
+
+    /// Where a rule of a type stands.
+    pub fn place(&self, rule: &Rule) -> Option<(&O, Place)> {
+        let (origin, _, places) = self.types.iter().find(|(_, name, _)| *name == rule.ty)?;
+        Some((origin, *places.get(rule.number)?))
     }
 }

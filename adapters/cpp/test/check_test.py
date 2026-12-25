@@ -92,6 +92,26 @@ def checksum(scratch):
     print(f"checksum: {len(names)} broken functions refuted, their twins proved for every length")
 
 
+def record(scratch):
+    """Functions that are given objects, and that change them."""
+    directory = CORPUS.parent / "contracts"
+    _, _, package = ingest(scratch / "record", {"record.cpp": (directory / "record.cpp").read_text()})
+    chapter = directory / "record.md"
+    check = [STEMMA, "check", package, "::", "--all", "--cross-check", "--spec"]
+    result = run(*check, chapter, ok=False)
+    found = verdicts(result)
+    names = ["parse", "count"]
+    for name in names:
+        expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
+        expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
+    # Without the rule for views, nothing says that there is anything to read.
+    changed = scratch / "record.md"
+    changed.write_text(chapter.read_text().replace("always readable(data_, length_)", "always length_ == length_"))
+    result = run(*check, changed, ok=False)
+    expect(verdicts(result).get("fixed::parse") == "refuted", result.stdout)
+    print(f"record: {len(names)} broken functions refuted, their twins proved for every valid object")
+
+
 def contracts(scratch):
     """Functions against the contracts of a chapter."""
     directory = CORPUS.parent / "contracts"
@@ -126,6 +146,7 @@ def contracts(scratch):
 def main(scratch):
     contracts(scratch)
     checksum(scratch)
+    record(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 
@@ -143,8 +164,8 @@ def main(scratch):
     written = sorted(tests.glob("*.cpp"))
     with ThreadPoolExecutor() as pool:
         trapped = sum(pool.map(lambda test: replayed(test, project), written))
-    # Compiled code notices neither reads of what has no value, nor pointers to the wrong place.
-    unnoticed = len(re.findall(r"^check cpp\.(uninitialized-read|out-of-bounds|lifetime|pointer-range) ",
+    # Compiled code notices no reads of what has no value, no pointers to the wrong place and no overlap.
+    unnoticed = len(re.findall(r"^check cpp\.(uninitialized-read|out-of-bounds|lifetime|pointer-range|overlapping-copy) ",
                                (CORPUS / "cases").read_text(), re.MULTILINE))
     expect(len(written) > 30 and trapped >= len(written) - unnoticed, f"{trapped} of {len(written)} tests trap")
     print(f"{len(written)} tests written in C++: {trapped} trap, as they should")

@@ -571,7 +571,18 @@ impl Parser {
             true => Some(self.text()?),
             false => None,
         };
-        Ok(Variable { name, ty, source_name })
+        let refers = match self.take_word("to") {
+            true => {
+                let what = match (self.take_word("place"), self.take_word("result")) {
+                    (true, _) => Referred::Place,
+                    (_, true) => Referred::Result,
+                    _ => Referred::Object,
+                };
+                Some(Refers { ty: self.ty()?, what })
+            }
+            false => None,
+        };
+        Ok(Variable { name, ty, source_name, refers })
     }
 
     fn program(&mut self) -> Result<Program> {

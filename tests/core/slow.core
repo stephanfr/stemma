@@ -1,6 +1,6 @@
 // A proof that takes a few seconds, so that a worker can be stopped in the
 // middle of it: 6871947673 has no two factors of 17 bits, since it is prime.
-core 0
+core 1
 adapter "handwritten" "0"
 language "none"
 target "none" little pointer 64

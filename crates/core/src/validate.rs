@@ -258,6 +258,16 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Whether it is known how many bytes such a value takes.
+    fn has_size(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Bool | Type::Ptr | Type::Mem(_) => true,
+            Type::Bv(width) => width % 8 == 0,
+            Type::Rec(name) => self.types.get(name.as_str()).is_some_and(|t| t.layout.is_some()),
+            _ => false,
+        }
+    }
+
     fn type_def(&self, t: &TypeDef) -> Check {
         name(&t.name).and(text(&t.source_name))?;
         unique(t.fields.iter().map(|f| &f.name), "field")?;
@@ -458,6 +468,7 @@ impl<'a> Checker<'a> {
             self.context.ty(&v.ty)?;
             v.source_name.as_deref().map_or(Ok(()), name)?;
         }
+        self.referred()?;
         ensure(!p.blocks.is_empty(), || "it has no blocks".into())?;
         ensure(
             p.blocks.len().saturating_mul(p.locals.len()) <= limits::BLOCKS_TIMES_LOCALS,
@@ -468,6 +479,30 @@ impl<'a> Checker<'a> {
         }
         self.control_flow()?;
         self.assignments()
+    }
+
+    fn referred(&self) -> Check {
+        let p = self.program;
+        ensure(p.locals.iter().all(|v| v.refers.is_none()), || {
+            "only parameters say what they refer to".into()
+        })?;
+        for v in &p.params {
+            let Some(refers) = &v.refers else { continue };
+            ensure(v.ty == Type::Ptr, || {
+                format!("{:?} refers to something, but is no pointer", v.name)
+            })?;
+            self.context.ty(&refers.ty)?;
+            ensure(self.context.has_size(&refers.ty), || {
+                format!("{:?} refers to something without a size in memory", v.name)
+            })?;
+        }
+        let result =
+            |v: &&Variable| matches!(v.refers, Some(Refers { what: Referred::Result, .. }));
+        match p.params.iter().filter(result).count() {
+            0 => Ok(()),
+            1 => ensure(p.returns == Type::Unit, || "it has two results".into()),
+            _ => Err("it has two places for its result".into()),
+        }
     }
 
     fn block(&self, block: &Block) -> Check {

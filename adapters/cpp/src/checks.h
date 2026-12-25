@@ -36,6 +36,8 @@ inline constexpr CheckInfo checks[] = {
      false},
     {"cpp.pointer-range",
      "A pointer that is moved stays inside of the object or at its end", false},
+    {"cpp.overlapping-copy",
+     "An object is copied to itself or to a place apart from it", false},
 };
 
 struct GapInfo {

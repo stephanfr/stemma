@@ -277,6 +277,8 @@ async fn loops_are_proved_and_not_approved(pool: PgPool) {
         let name = item["name"].as_str().unwrap();
         let wanted = match name.trim_start_matches("loop 1 of ") {
             name if name.starts_with("broken.") => "refuted",
+            // It writes, and its contract does not say so.
+            "unsupported.write" => "refuted",
             name if name.starts_with("unsupported.") => "unsupported",
             _ => "proved",
         };
@@ -311,6 +313,64 @@ async fn loops_are_proved_and_not_approved(pool: PgPool) {
     assert_eq!(verdict(&status, "loop 1 of fixed.claim"), "proved");
     let queued = setup.good("author", &["prove", "-w", "w"]);
     assert!(queued.starts_with("1 new"), "{queued}");
+}
+
+/// What always holds for a type is approved like a contract, and proofs rest
+/// on it.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn rules_for_types_are_approved_and_relied_on(pool: PgPool) {
+    let setup = Setup::new(pool, &[]).await;
+    let chapter = include_str!("../../../tests/core/objects.md");
+    setup.start(include_str!("../../../tests/core/objects.core"), chapter);
+    setup.good("author", &["prove", "-w", "w"]);
+    assert!(setup.worker(&["--once"]).0.wait().unwrap().success());
+    let status = setup.status();
+    let find = |status: &Json, list: &str, name: &str| {
+        let mut items = status[list].as_array().unwrap().iter();
+        items.find(|i| i["name"] == name).unwrap_or_else(|| panic!("{name}")).clone()
+    };
+    for item in status["items"].as_array().unwrap() {
+        let name = item["name"].as_str().unwrap();
+        match name {
+            // Nothing to prove by itself.
+            "Range" | "View" => assert!(item["verdict"].is_null(), "{item}"),
+            name if name.starts_with("broken.") => assert_eq!(item["verdict"], "refuted", "{item}"),
+            _ => assert_eq!(item["verdict"], "proved", "{item}"),
+        }
+    }
+    // No contract, but a rule for what it is given.
+    let valid = find(&status, "functions", "fixed.valid");
+    assert_eq!(valid["verdict"], "proved");
+    assert!(valid.to_string().contains("this is about all valid arguments"), "{valid}");
+    assert_eq!(find(&status, "functions", "broken.valid")["verdict"], "refuted");
+
+    let approvals = |name: &str| {
+        let item = find(&setup.status(), "items", name);
+        (item["approvals"].as_array().unwrap().len(), item["lapsed"] == true)
+    };
+    let approve = |name: &str| {
+        let done = run(setup.command("approver").args(["approve", name, "-w", "w"]), "yes\n");
+        assert!(done.status.success(), "{}", text(&done));
+    };
+    approve("Range");
+    approve("fixed.always");
+    assert_eq!((approvals("Range"), approvals("fixed.always")), ((1, false), (1, false)));
+
+    setup.good("viewer", &["weave", "c", "--out", "c.html", "-w", "w"]);
+    let page = std::fs::read_to_string(setup.directory.join("c.html")).unwrap();
+    for part in ["For every", "that a function is given or returns", "what always holds for"] {
+        assert!(page.contains(part), "{part}");
+    }
+    setup.good("viewer", &["spec", "export", "--out", "all", "-w", "w"]);
+    assert_eq!(std::fs::read_to_string(setup.directory.join("all/c.md")).unwrap(), chapter);
+
+    // Another rule needs another approval, and other proofs.
+    setup.change(&chapter.replace("uint32(low) <= uint32(high)", "uint32(low) < uint32(high)"));
+    assert_eq!(approvals("Range"), (0, true));
+    let status = setup.status();
+    assert_eq!(verdict(&status, "fixed.always"), "unchecked");
+    assert_eq!(find(&status, "functions", "fixed.valid")["verdict"], "unchecked");
+    assert_eq!(verdict(&status, "fixed.leaves"), "proved");
 }
 
 /// A proof that rests on something false is not shown as proved.

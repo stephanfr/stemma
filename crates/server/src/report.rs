@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value as Json, json};
-use stemma_core::ast::{Package, Program, SymbolKind};
+use stemma_core::ast::{Package, Program, Referred, SymbolKind};
 use stemma_engine::places;
-use stemma_spec::checked::{Contract, Outcome};
+use stemma_spec::checked::{Contract, Outcome, Rule};
 use stemma_spec::syntax::Item;
 use stemma_store::items::Formal;
 use stemma_store::proofs::{Approvals, Job, Proof, Status};
@@ -111,7 +111,8 @@ impl Report {
             entry.lines = vec![message.clone()];
         }
         for f in &project.formals {
-            if !matches!(f.item, Item::Define(_)) {
+            // These are not about code, only what is about code uses them.
+            if !matches!(f.item, Item::Define(_) | Item::Type(_)) {
                 report.contracts.entry(f.id).or_insert_with(|| ItemReport {
                     verdict: Verdict::Unchecked,
                     lines: vec!["There is no code to check it against.".into()],
@@ -305,13 +306,17 @@ impl View<'_> {
             if let Some(reason) = &contract.assumed {
                 entry.lines.push(format!("nothing is proved; it is assumed because: {reason}"));
             }
+            if !contract.types().is_empty() {
+                let types: Vec<_> = contract.types().into_iter().collect();
+                entry.lines.push(format!("uses what always holds for {}", types.join(", ")));
+            }
             for case in contract.cases.iter().filter(|c| c.outcome == Outcome::Unspecified) {
                 let chapter = self.chapter(contract);
                 entry.lines.push(format!("left open on purpose: {chapter}:{}", case.at.line));
             }
             entry.verdict = entry.verdict.min(verdict);
             entry.samples = samples.clone();
-            entry.params = contract.params.iter().map(|p| p.name.clone()).collect();
+            entry.params = shown_params(contract).map(String::from).collect();
             entry.lines.dedup();
             entry.code.dedup();
         }
@@ -437,6 +442,14 @@ impl View<'_> {
             let contract = contracts.get(instance)?;
             Some(format!("{}:{}", self.chapter(contract), line(contract)?))
         };
+        let rule = |rule: Option<&Rule>| {
+            let (item, at) = self.unit.set.place(rule?)?;
+            let chapter = &self.project.formal(*item)?.chapter;
+            Some(format!("{chapter}:{}", at.line))
+        };
+        if detail["for_valid"] == true {
+            lines.push("has no contract, so this is about all valid arguments".into());
+        }
         if let Some(reason) = detail["reason"].as_str() {
             let at = place(&detail["at"]).map(|p| p + ": ").unwrap_or_default();
             lines.push(format!("{at}{reason}"));
@@ -453,6 +466,25 @@ impl View<'_> {
                 let n = what["condition"].as_u64().unwrap_or(0) as usize;
                 let there = spec(callee, &|c| Some(c.requires.get(n)?.0.line));
                 format!("the call meets what {} requires", there.as_deref().unwrap_or(callee))
+            } else if let Some(callee) = what["object"].as_str() {
+                let n = what["param"].as_u64().unwrap_or(0) as usize;
+                let name = contracts.get(callee).and_then(|c| c.params.get(n));
+                let name = name.map_or("?", |p| &p.name);
+                format!("the call gives {callee} an object for {name} that is there and has values")
+            } else if let Some(callee) = what["rule"].as_str() {
+                let n = what["number"].as_u64().unwrap_or(0) as usize;
+                let there = rule(contracts.get(callee).and_then(|c| c.given.get(n)));
+                let there = there.as_deref().unwrap_or("its type");
+                format!("what the call gives {callee} keeps the rule in {there}")
+            } else if let Some(n) = what["kept"].as_u64() {
+                let own = contracts.about(&program.instance);
+                let own = own.and_then(|c| c.kept.get(n as usize));
+                let about = own.map_or("the result", |r| &r.about);
+                let text = format!("{about} keeps the rule of its type");
+                at = rule(own).unwrap_or(at);
+                text
+            } else if what["changes"] == true {
+                "only what the contract names is changed, and all of it has values".into()
             } else if let (Some(instance), Some(id)) =
                 (what["loop"][0].as_str(), what["loop"][1].as_str())
             {
@@ -476,11 +508,9 @@ impl View<'_> {
             lines.push(match f["reason"].as_str() {
                 Some(reason) => format!("{at}: could not be decided ({reason}): {text}"),
                 None => {
-                    let values = strings(&f["inputs"]);
                     let names = program.params.iter();
-                    let names = names.map(|p| p.source_name.as_ref().unwrap_or(&p.name));
-                    let mut all: Vec<String> =
-                        names.zip(values).map(|(n, v)| format!("{n} = {v}")).collect();
+                    let names = names.map(|p| p.source_name.as_ref().unwrap_or(&p.name).as_str());
+                    let mut all = named(names, &f["inputs"]);
                     for choice in f["choices"].as_array().into_iter().flatten() {
                         let part = |i: usize| choice[i].as_str().unwrap_or("?");
                         all.push(format!("{} = {}", part(0), part(1)));
@@ -502,6 +532,19 @@ fn verdict(status: Status) -> Verdict {
         Status::Unknown => Verdict::Unknown,
         Status::Unsupported => Verdict::Unsupported,
     }
+}
+
+/// Inputs with the names of their parameters. The place for a result has none.
+fn named<'a>(names: impl Iterator<Item = &'a str>, values: &Json) -> Vec<String> {
+    let values = values.as_array().into_iter().flatten();
+    names.zip(values).filter_map(|(n, v)| Some(format!("{n} = {}", v.as_str()?))).collect()
+}
+
+/// The parameters that a caller sees.
+fn shown_params(contract: &Contract) -> impl Iterator<Item = &str> {
+    let result = |r: &stemma_core::ast::Refers| r.what == Referred::Result;
+    let seen = contract.params.iter().filter(move |p| !p.refers.as_ref().is_some_and(result));
+    seen.map(|p| p.name.as_str())
 }
 
 fn strings(value: &Json) -> Vec<String> {
@@ -529,10 +572,8 @@ fn faults(contract: &Contract, detail: &Json, chapter: &str) -> Vec<String> {
             "trivial" => "remark: any implementation would satisfy it".into(),
             _ => format!("could not be decided: {}", problem["reason"].as_str().unwrap_or("?")),
         };
-        let values = strings(&problem["example"]);
-        if !values.is_empty() {
-            let named = contract.params.iter().zip(values);
-            let named: Vec<_> = named.map(|(p, v)| format!("{} = {v}", p.name)).collect();
+        let named = named(contract.params.iter().map(|p| p.name.as_str()), &problem["example"]);
+        if !named.is_empty() {
             line += &format!(" (for {})", named.join(", "));
         }
         lines.push(line);

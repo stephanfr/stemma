@@ -8,7 +8,7 @@ use stemma_core::ast::{Package, Program};
 use stemma_engine::key::Needed;
 use stemma_engine::{Contracts, key};
 use stemma_spec::checked;
-use stemma_spec::resolve::knows;
+use stemma_spec::resolve::{knows, knows_type};
 use stemma_spec::set::Set;
 use stemma_spec::syntax::Item;
 use stemma_store::history::{Code, Head};
@@ -49,19 +49,13 @@ pub enum Task {
 
 impl Unit {
     pub fn contracts(&self) -> Contracts<'_> {
-        contracts(&self.set)
+        Contracts::of(&self.set)
     }
 
     /// The item with the contract for a function.
     pub fn item(&self, instance: &str) -> Option<Uuid> {
         self.set.contracts.iter().find(|(_, c)| c.instance == instance).map(|(id, _)| *id)
     }
-}
-
-fn contracts(set: &Set<Uuid>) -> Contracts<'_> {
-    let contracts: Contracts =
-        set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
-    contracts.with_loops(set.loops.iter().map(|(_, l)| l))
 }
 
 impl Project {
@@ -130,6 +124,7 @@ impl Project {
                 let relevant = match &f.item {
                     Item::Contract(c) => knows(package, &c.function),
                     Item::Loop(l) => knows(package, &l.function),
+                    Item::Type(t) => knows_type(package, &t.name),
                     Item::Define(_) => true,
                 };
                 if relevant {
@@ -147,11 +142,11 @@ impl Project {
 
     fn unit(&self, stored: Stored, package: Arc<Package>, set: Set<Uuid>, cross: bool) -> Unit {
         let options = options(cross);
-        let contracts = contracts(&set);
+        let contracts = Contracts::of(&set);
         let owner: HashMap<&str, Uuid> =
             set.contracts.iter().map(|(id, c)| (c.instance.as_str(), *id)).collect();
-        // The items that a question needs: contracts, claims about loops, and
-        // all they reach.
+        // The items that a question needs: contracts, rules of types, claims about
+        // loops, and all they reach.
         let job = |key: Hash, question: Question, symbol: &str, needed: Needed| {
             let contracts = needed.contracts.iter();
             let ids: Vec<(&String, Uuid)> =
@@ -160,7 +155,9 @@ impl Project {
                 |l: &checked::Loop| needed.loops.contains(&(l.instance.clone(), l.id.clone()));
             let loops = set.loops.iter().filter(|(_, l)| claimed(l)).map(|(id, _)| *id);
             let mut items: HashSet<Uuid> = HashSet::new();
-            for id in ids.iter().map(|(_, id)| *id).chain(loops) {
+            let types = set.types.iter().filter(|(_, name, _)| needed.types.contains(name));
+            let types = types.map(|(id, _, _)| *id);
+            for id in ids.iter().map(|(_, id)| *id).chain(loops).chain(types) {
                 items.insert(id);
                 items.extend(&self.closures[&id].definitions);
             }
@@ -213,7 +210,9 @@ impl Project {
             let key = key::contract(&package, c, &options);
             let question = Question::Contract { instance: c.instance.clone() };
             let contracts = [c.instance.clone()].into();
-            job(key, question, &symbol(&c.instance), Needed { contracts, ..Needed::default() })
+            let types = c.types().into_iter().map(String::from).collect();
+            let needed = Needed { contracts, types, ..Needed::default() };
+            job(key, question, &symbol(&c.instance), needed)
         });
         let examined = examined.collect();
         drop(contracts);

@@ -24,7 +24,7 @@ pub struct Pointer {
     pub offset: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Base {
     Null,
     /// Memory that was there before the function was called.
@@ -32,6 +32,20 @@ pub enum Base {
     /// Memory that the running program made, by its number.
     Own(usize),
 }
+
+/// Two pointers are the same if they lead to the same place, whatever is there.
+impl PartialEq for Base {
+    fn eq(&self, other: &Base) -> bool {
+        match (self, other) {
+            (Base::Null, Base::Null) => true,
+            (Base::Given(a), Base::Given(b)) => a.id == b.id,
+            (Base::Own(a), Base::Own(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Base {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
@@ -41,6 +55,8 @@ pub struct Block {
     pub live: bool,
     /// `None` for those that were never written.
     pub bytes: Vec<Option<u8>>,
+    /// Those that are in it, by their place. The bytes there do not count.
+    pub pointers: Vec<(u64, Pointer)>,
 }
 
 impl Pointer {
@@ -50,7 +66,7 @@ impl Pointer {
     pub fn to_bytes(id: u64, bytes: &[u8]) -> Pointer {
         let bytes = bytes.iter().map(|b| Some(*b)).collect();
         // Aligned for anything.
-        let block = Block { id, address: 4096 * id, live: true, bytes };
+        let block = Block { id, address: 4096 * id, live: true, bytes, pointers: vec![] };
         Pointer { base: Base::Given(block.into()), offset: 0 }
     }
 }

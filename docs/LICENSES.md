@@ -24,7 +24,8 @@ These are neither linked into Stemma nor distributed with it.
 | --- | --- |
 | cvc5, in the build without GPL components | BSD-3-Clause, with bundled libraries under their own licenses |
 | PostgreSQL | PostgreSQL License |
-| QEMU and the AArch64 GCC toolchain, for tests | GPL |
+| QEMU, Ubuntu's AArch64 GCC and Arm's GCC toolchain, for tests | GPL |
+| CppUTest, linked with the projects' own tests | BSD-3-Clause |
 
 ## If Stemma is distributed as binaries
 

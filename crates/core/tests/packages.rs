@@ -61,13 +61,22 @@ fn invalid_packages_are_rejected() {
     // Each case is the corrected sample with one thing broken.
     for (from, to, message) in [
         // Versions and header
-        ("core 0", "core 1", "version 1 is not supported"),
+        ("core 1", "core 2", "version 2 is not supported"),
         ("pointer 64", "pointer 63", "pointer width"),
         ("\"note\" =", "\"std\" =", "appears twice"),
         // References
         ("check cpp.unreachable \"", "check cpp.other \"", "not declared"),
         ("free \"x.addr\"  @1", "free \"x.addr\"  @3", "no source location @3"),
         ("free \"x.addr\"  @1", "free \"x.addr\"  @0", "no source location @0"),
+        // What a parameter refers to
+        ("n: bv64\n", "n: bv64 to bv8\n", "is no pointer"),
+        ("to rec Pair", "to rec Pear", "Pear"),
+        ("to rec Pair", "to int", "without a size"),
+        ("to rec Pair", "to bv12", "without a size"),
+        ("to rec Pair", "to rec \"demo::Box<int>\"", "without a size"),
+        ("to rec Pair", "to result rec Pair", "two results"),
+        ("to place bv32", "to result bv32", "two places for its result"),
+        ("e: ptr,", "e: ptr to bv8,", "only parameters"),
         ("    gap 1  @1", "    gap 3  @1", "no gap 3"),
         ("    gap 1  @1", "    gap 2  @1", "another program"),
         ("r := new Node", "r := new Pair", "not an object"),

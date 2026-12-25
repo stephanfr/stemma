@@ -18,7 +18,7 @@
 
 namespace stemma {
 
-namespace ir = core::v0;
+namespace ir = core::v1;
 
 namespace {
 
@@ -130,12 +130,12 @@ public:
       : function(function), infos(infos), sources(sources),
         dominators(const_cast<llvm::Function &>(function)) {}
 
-  TranslatedFunction run(const FunctionInfo &info) {
+  TranslatedFunction run(const FunctionInfo &info, ir::View view) {
     result.info = info;
     ir::Program &program = result.program;
     program.set_instance(info.instance);
     program.set_symbol(info.symbol);
-    program.set_view(ir::VIEW_SAFETY);
+    program.set_view(view);
     if (info.has_open_enum)
       gap("cpp.enum-range",
           "it has a parameter of an enumeration without a fixed underlying "
@@ -152,20 +152,27 @@ public:
     find_blocks();
     find_tests();
     find_variables();
-    for (const llvm::BasicBlock &block : function)
+    uint32_t number = 0;
+    for (const llvm::BasicBlock &block : function) {
+      block_number = number++;
       if (reachable.contains(&block)) {
         current = program.add_blocks();
         current->set_name(name_of(block));
+        result.block_numbers[name_of(block)] = block_number;
         if (const auto loop = loops.find(&block); loop != loops.end())
           current->set_loop(loop->second);
         if (block.isEntryBlock())
           references();
-        for (const llvm::Instruction &i : block)
+        instruction_number = 0;
+        for (const llvm::Instruction &i : block) {
           if (i.isTerminator())
             ending(i);
           else
             instruction(i);
+          ++instruction_number;
+        }
       }
+    }
     if (static_cast<uint64_t>(program.blocks_size()) *
             static_cast<uint64_t>(program.locals_size()) >
         blocks_times_locals)
@@ -343,9 +350,13 @@ private:
       const std::string what = whose + "parameter " +
                                (a.hasName() ? "`" + a.getName().str() + "`"
                                             : std::to_string(a.getArgNo() + 1));
-      const bool in_memory = a.hasStructRetAttr() || a.hasByValAttr() ||
-                             (a.getArgNo() < about.parameters.size() &&
-                              about.parameters[a.getArgNo()].in_memory);
+      const auto *known = a.getArgNo() < about.parameters.size()
+                              ? &about.parameters[a.getArgNo()]
+                              : nullptr;
+      const bool in_memory =
+          a.hasStructRetAttr()
+              ? !known || !known->refers
+              : a.hasByValAttr() || (known && known->in_memory);
       if (in_memory) {
         gap("cpp.class-value",
             a.hasStructRetAttr() ? whose + "the result is a class in memory"
@@ -358,6 +369,9 @@ private:
         complete = false;
       } else if (const SmallClass *small = small_parameter(about, a.getArgNo()))
         *d.add_params() = record(*small);
+      else if (a.hasStructRetAttr())
+        // Clang does not mark it, but it always has a value.
+        d.add_params()->mutable_ptr();
       else if (const auto t = passed(*a.getType(),
                                      a.hasAttribute(llvm::Attribute::NoUndef),
                                      what, where))
@@ -396,8 +410,13 @@ private:
       param.set_name(name_of(a));
       *param.mutable_type() = found->params(static_cast<int>(a.getArgNo()));
       const SmallClass *small = small_parameter(result.info, a.getArgNo());
-      param.set_source_name(small ? result.info.parameters[a.getArgNo()].name
-                                  : a.getName().str());
+      const auto *known = a.getArgNo() < result.info.parameters.size()
+                              ? &result.info.parameters[a.getArgNo()]
+                              : nullptr;
+      if (known && known->refers)
+        *param.mutable_refers() = *known->refers;
+      param.set_source_name(small || a.hasStructRetAttr() ? known->name
+                                                          : a.getName().str());
       if (small)
         parts[&a] = parts_of(name_of(a), *small);
     }
@@ -1468,26 +1487,29 @@ private:
     }
   }
 
-  /// Whether the value is only given to a function or returned, as part of a
-  /// class. That interprets nothing.
-  bool passed_on(const llvm::Value &value) {
-    return llvm::any_of(value.users(), [&](const llvm::User *user) {
-      if (llvm::isa<llvm::ZExtInst>(user))
-        return passed_on(*user);
-      if (llvm::isa<llvm::ReturnInst>(user))
-        return result.info.small_result.has_value();
+  /// The class that a value carries, if it is given to a function or returned.
+  /// That interprets nothing.
+  const SmallClass *passed_on(const llvm::Value &value) {
+    for (const llvm::User *user : value.users()) {
+      if (llvm::isa<llvm::ZExtInst>(user)) {
+        if (const SmallClass *found = passed_on(*user))
+          return found;
+        continue;
+      }
+      if (llvm::isa<llvm::ReturnInst>(user) && result.info.small_result)
+        return &*result.info.small_result;
       const auto *call = llvm::dyn_cast<llvm::CallInst>(user);
       const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
       const auto info =
           callee ? infos.find(callee->getName().str()) : infos.end();
       if (info == infos.end())
-        return false;
+        continue;
       for (unsigned n = 0; n < call->arg_size(); ++n)
-        if (call->getArgOperand(n) == &value &&
-            small_parameter(info->second, n))
-          return true;
-      return false;
-    });
+        if (call->getArgOperand(n) == &value)
+          if (const SmallClass *found = small_parameter(info->second, n))
+            return found;
+    }
+    return nullptr;
   }
 
   void may_be_unset(const llvm::Instruction &i) {
@@ -1860,8 +1882,9 @@ private:
     const llvm::Value &pointer = *i.getPointerOperand();
     const uint64_t bytes =
         function.getDataLayout().getTypeStoreSize(i.getType()).getFixedValue();
-    const bool a_class = i.getType()->isArrayTy() ||
-                         (i.getType()->isIntegerTy() && passed_on(i));
+    const SmallClass *passed = passed_on(i);
+    const bool a_class =
+        i.getType()->isArrayTy() || (i.getType()->isIntegerTy() && passed);
     if (!a_class) {
       const auto t = held(*i.getType(), i);
       if (!t)
@@ -1873,7 +1896,14 @@ private:
     // The fields one by one, since the bytes between them have no value.
     const llvm::AllocaInst *own = inside(pointer, bytes);
     auto fields = own ? fields_of(*own) : std::nullopt;
-    const uint64_t start = base_of(&pointer).second;
+    uint64_t start = base_of(&pointer).second;
+    if (!fields && passed) {
+      start = 0;
+      fields.emplace(ClassVariable{nullptr, passed->size, {}});
+      for (const SmallClass::Field &field : passed->fields)
+        fields->slots.push_back(
+            {field.offset, field.width, field.pointer, {}, {}, {}});
+    }
     const auto wanted =
         fields ? fields->inside(start, bytes * 8) : std::nullopt;
     if (!wanted || wanted->empty())
@@ -1931,21 +1961,70 @@ private:
     store(operand(pointer, i), *t, operand(value, i));
   }
 
-  /// A copy of one variable to another.
+  /// What is copied to itself stays as it is, but a copy to a place that it
+  /// shares only some bytes with is undefined.
+  void check_apart(const llvm::Value &to, const llvm::Value &from,
+                   uint64_t bytes, const llvm::Instruction &user,
+                   uint32_t where) {
+    const auto *a = inside(to, bytes), *b = inside(from, bytes);
+    if (a && b && a != b)
+      return;
+    const auto part = [&](ir::Op op, const llvm::Value &of) {
+      return apply(op, {operand(of, user)});
+    };
+    const auto before = [&](const llvm::Value &first,
+                            const llvm::Value &second) {
+      return apply(ir::OP_ULE, {apply(ir::OP_BVADD, {part(ir::OP_OFFSET, first),
+                                                     bits(64, bytes)}),
+                                part(ir::OP_OFFSET, second)});
+    };
+    const auto either = [](ir::Expr x, ir::Expr y) {
+      return apply(ir::OP_OR, {std::move(x), std::move(y)});
+    };
+    check(either(either(apply(ir::OP_NE, {part(ir::OP_REGION, to),
+                                          part(ir::OP_REGION, from)}),
+                        apply(ir::OP_EQ, {part(ir::OP_OFFSET, to),
+                                          part(ir::OP_OFFSET, from)})),
+                 either(before(to, from), before(from, to))),
+          "cpp.overlapping-copy", where);
+  }
+
+  /// A copy of an object, or of the bytes that the source asks for.
   void copy(const llvm::MemCpyInst &i) {
     const uint32_t where = source(i);
     const auto *length = constant(i.getLength());
-    const uint64_t bytes = length ? length->getZExtValue() : 0;
-    const llvm::Value &to = *i.getRawDest(), &from = *i.getRawSource();
-    const auto *a = inside(to, bytes), *b = inside(from, bytes);
-    if (!length || i.isVolatile() || !a || !b || a == b)
-      return gap("cpp.memory", "it copies memory other than its own variables",
+    if (!length || i.isVolatile())
+      return gap("cpp.memory", "it copies a number of bytes that varies",
                  where);
-    check_there(to, bytes, i, where);
-    check_there(from, bytes, i, where);
+    const uint64_t bytes = length->getZExtValue();
+    const llvm::Value &to = *i.getRawDest(), &from = *i.getRawSource();
+    if (!bytes)
+      return;
+    check_access(to, bytes, i.getDestAlign().valueOrOne().value(), i, where);
+    check_access(from, bytes, i.getSourceAlign().valueOrOne().value(), i,
+                 where);
+    check_apart(to, from, bytes, i, where);
     ir::Copy &made = *statement(where).mutable_copy();
     *made.mutable_destination() = operand(to, i);
     *made.mutable_source() = operand(from, i);
+    *made.mutable_count() = bits(64, bytes);
+  }
+
+  /// Bytes that are all set to one value, such as those of an object that
+  /// starts out as zeros.
+  void fill(const llvm::MemSetInst &i) {
+    const uint32_t where = source(i);
+    const auto *length = constant(i.getLength());
+    if (!length || i.isVolatile())
+      return gap("cpp.memory", "it fills a number of bytes that varies", where);
+    const uint64_t bytes = length->getZExtValue();
+    const llvm::Value &to = *i.getRawDest();
+    if (!bytes)
+      return;
+    check_access(to, bytes, i.getDestAlign().valueOrOne().value(), i, where);
+    ir::Fill &made = *statement(where).mutable_fill();
+    *made.mutable_destination() = operand(to, i);
+    *made.mutable_byte() = operand(*i.getValue(), i);
     *made.mutable_count() = bits(64, bytes);
   }
 
@@ -2005,6 +2084,9 @@ private:
     if (has_result)
       made.set_target(name_of(i));
     made.set_direct(info->second.instance);
+    result.call_numbers[{current->name(),
+                         static_cast<uint32_t>(current->statements_size()) -
+                             1}] = {block_number, instruction_number};
     for (ir::Expr &arg : args)
       *made.add_args() = std::move(arg);
   }
@@ -2099,6 +2181,8 @@ private:
         return copy_fields(copy, *to->variable, *from->variable);
       return this->copy(copy);
     }
+    case Intrinsic::memset:
+      return fill(cast<MemSetInst>(i));
     default:
       if (i.getCalledFunction()->getName().starts_with("llvm.mem"))
         return gap("cpp.memory", "it copies or fills memory", where);
@@ -2116,6 +2200,8 @@ private:
   llvm::DominatorTree dominators;
   TranslatedFunction result;
   ir::Block *current = nullptr;
+  /// Where it is in the IR.
+  uint32_t block_number = 0, instruction_number = 0;
   std::set<const llvm::BasicBlock *> reachable;
   std::set<std::string> taken;
   std::map<const llvm::Value *, std::string> value_names, source_names;
@@ -2195,9 +2281,10 @@ uint32_t SourceMap::add(ir::Location location, bool synthesized) {
 }
 
 TranslatedFunction translate(const llvm::Function &function,
-                             const FunctionInfos &infos, SourceMap &sources) {
+                             const FunctionInfos &infos, SourceMap &sources,
+                             ir::View view) {
   return Translator(function, infos, sources)
-      .run(infos.at(function.getName().str()));
+      .run(infos.at(function.getName().str()), view);
 }
 
 } // namespace stemma

@@ -6,6 +6,7 @@
 
 pub mod ast;
 mod binary;
+pub mod facts;
 pub mod graph;
 mod hash;
 pub mod limits;
@@ -16,7 +17,7 @@ mod print;
 mod validate;
 
 pub use binary::{decode, encode};
-pub use hash::{canonical, core_hash, sources};
+pub use hash::{canonical, core_hash, hash_of, sources};
 pub use ops::Op;
 pub use parse::parse;
 pub use print::print;
@@ -25,7 +26,11 @@ pub use validate::validate;
 /// The generated Protocol Buffers types.
 #[allow(clippy::all)]
 mod proto {
-    include!(concat!(env!("OUT_DIR"), "/stemma.core.v0.rs"));
+    include!(concat!(env!("OUT_DIR"), "/stemma.core.v1.rs"));
+
+    pub mod facts {
+        include!(concat!(env!("OUT_DIR"), "/stemma.facts.v1.rs"));
+    }
 
     pub mod listing {
         include!(concat!(env!("OUT_DIR"), "/stemma.listing.v0.rs"));
@@ -33,7 +38,7 @@ mod proto {
 }
 
 /// The only package format this version reads and writes.
-pub const FORMAT_VERSION: u32 = 0;
+pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

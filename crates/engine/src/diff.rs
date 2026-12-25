@@ -69,7 +69,7 @@ fn compare(
     }
     let whole = [old, new].iter().any(|(package, program)| whole(package, program, &none));
     let (a, b) = (Symbols::new(old.0, whole), Symbols::new(new.0, whole));
-    let args = inputs(&a, old.1)?;
+    let args = inputs(&a, old.1)?.terms;
     let always = Bool::from_bool(true);
     let mut a = Execution::new(&a, &none, options, Loops::Refuse);
     let old_exits = a.run(old.1, args.clone(), always.clone(), Memory::default())?;

@@ -1,6 +1,6 @@
 // Uses every construct of Core. adapters/cpp/test/write_sample.cpp writes the
 // same package in binary form, and build.sh checks that the two are equal.
-core 0
+core 1
 adapter "sample" "0.1"
 language "c++"
 target "aarch64-none-elf" little pointer 64
@@ -66,7 +66,7 @@ declare "_Z4nonev" symbol "c:@F@other" () returns {}
 program "statements" symbol "c:@F@all" {
   view    safety
   build   "0707070707070707070707070707070707070707070707070707070707070707"
-  params  a: bv32 as "a", p: ptr, n: bv64
+  params  a: bv32 as "a", p: ptr to rec Pair, n: bv64
   returns bv32
   raises  cpp.exception(int), rust.panic
 
@@ -125,7 +125,7 @@ program "statements" symbol "c:@F@all" {
 }
 
 program "expressions" symbol "c:@F@all" {
-  params  a: bv32, b: bv32, i: int, s: seq<int>, t: bool, p: ptr, m: mem8, q: rec Pair, x: rec "demo::Box<int>"
+  params  a: bv32, b: bv32, i: int, s: seq<int>, t: bool, p: ptr to place bv32, m: mem8, q: rec Pair, x: rec "demo::Box<int>", u: ptr to result mem16
   returns {}
   raises  none
 

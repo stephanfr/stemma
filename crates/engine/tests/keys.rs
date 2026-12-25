@@ -14,9 +14,7 @@ fn key_of(code: &str, chapter: &str, instance: &str, options: &Options) -> Hash 
     let parts = chapter::read(chapter).unwrap();
     let items: Vec<_> = chapter::items(&parts).map(|i| ((), i.clone())).collect();
     let set = Set::new(&items, &package).unwrap();
-    let contracts: Contracts =
-        set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
-    let contracts = contracts.with_loops(set.loops.iter().map(|(_, l)| l));
+    let contracts = Contracts::of(&set);
     let program = package.programs.iter().find(|p| p.instance == instance).unwrap();
     key::program(&package, program, &contracts, options).0
 }
@@ -107,4 +105,43 @@ fn what_a_loop_keeps_changes_only_its_function() {
     assert_eq!(key(chapter, "broken.total"), key(&changed, "broken.total"));
     let remark = format!("{before}{}", after.replacen("keeps", "# a remark\n  keeps", 1));
     assert_eq!(key(chapter, "fixed.total"), key(&remark, "fixed.total"));
+}
+
+#[test]
+fn a_rule_changes_whoever_has_to_do_with_the_type() {
+    let code = include_str!("../../../tests/core/objects.core");
+    let chapter = include_str!("../../../tests/core/objects.md");
+    let rule = "always uint32(low) <= uint32(high)";
+    let stricter = chapter.replace(rule, "always uint32(low) < uint32(high)");
+    let remark = chapter.replace(rule, "# a remark\n  always uint32(low)<=uint32(high)");
+    let without = chapter.replace(&format!("type Range\n  {rule}\n"), "");
+    let usual = Options::default();
+    let changes = |other: &str, instance: &str| {
+        assert_ne!(other, chapter, "nothing was replaced");
+        key_of(code, other, instance, &usual) != key_of(code, chapter, instance, &usual)
+    };
+    // By a contract, without one, for a result, and in a call.
+    for instance in ["fixed.always", "fixed.valid", "fixed.places", "fixed.rule"] {
+        assert!(changes(&stricter, instance), "{instance}");
+        assert!(changes(&without, instance), "{instance}");
+        assert!(!changes(&remark, instance), "{instance}");
+    }
+    for instance in ["fixed.leaves", "fixed.view", "fixed.plus"] {
+        assert!(!changes(&stricter, instance), "{instance}");
+        assert!(!changes(&without, instance), "{instance}");
+    }
+}
+
+/// Without a contract, what makes the arguments valid is part of the question.
+#[test]
+fn what_a_reference_refers_to_counts() {
+    let code = include_str!("../../../tests/core/objects.core");
+    let chapter = include_str!("../../../tests/core/objects.md");
+    let options = Options::default();
+    let at = code.find("program \"fixed.valid\"").unwrap();
+    let (before, after) = code.split_at(at);
+    let other = format!("{before}{}", after.replacen("to rec Range", "to rec Loose", 1));
+    assert_ne!(other, code);
+    let key = |code: &str| key_of(code, chapter, "fixed.valid", &options);
+    assert_ne!(key(code), key(&other));
 }

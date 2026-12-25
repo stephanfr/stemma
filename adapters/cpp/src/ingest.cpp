@@ -66,6 +66,9 @@ Config read_config(const std::string &path) {
       config.may_fail.insert(file.getAsString().value_or("").str());
 
   config.symbols_only = object->getBoolean("symbols_only").value_or(false);
+  config.release = object->getBoolean("release").value_or(false);
+  if (config.symbols_only && config.release)
+    throw BadInput(path + ": `symbols_only` and `release` exclude each other");
 
   const llvm::json::Value database = read_json(commands->str());
   const llvm::json::Array *entries = database.getAsArray();
@@ -111,13 +114,15 @@ std::string shown_flags(const CompileCommand &command,
   return flags;
 }
 
-std::vector<TranslationUnit> read_all(const Config &config) {
+std::vector<TranslationUnit> read_all(const Config &config,
+                                      const facts::v1::Facts &facts) {
   std::vector<TranslationUnit> units(config.commands.size());
   std::atomic<size_t> next = 0;
   const auto work = [&] {
     for (size_t i; (i = next++) < units.size();)
-      units[i] = read_translation_unit(config.commands[i], config.roots,
-                                       !config.symbols_only);
+      units[i] =
+          read_translation_unit(config.commands[i], config.roots,
+                                !config.symbols_only, config.release, facts);
   };
   std::vector<std::jthread> threads;
   const size_t count = std::min<size_t>(
@@ -128,11 +133,34 @@ std::vector<TranslationUnit> read_all(const Config &config) {
   return units;
 }
 
+/// Takes each part from the first file that has it. A file only fills in what
+/// the code decides, which is the same in all of them.
+void fill_in(facts::v1::Facts &facts,
+             const std::vector<TranslationUnit> &units) {
+  for (const TranslationUnit &unit : units) {
+    for (int n = 0; n < facts.code_size(); ++n)
+      if (facts.code(n).name().empty())
+        *facts.mutable_code(n) = unit.facts.code(n);
+    for (int n = 0; n < facts.copies_size(); ++n)
+      if (facts.copies(n).build_hash().empty())
+        *facts.mutable_copies(n) = unit.facts.copies(n);
+    for (int n = 0; n < facts.callers_size(); ++n)
+      if (facts.callers(n).changed_hash().empty())
+        *facts.mutable_callers(n) = unit.facts.callers(n);
+  }
+  for (const facts::v1::Caller &caller : facts.callers())
+    if (caller.changed_hash().empty())
+      throw BadInput(
+          "a change to " +
+          facts.code(static_cast<int>(caller.code()) - 1).instance() +
+          " could not be made");
+}
+
 /// Merges the units in the order of the configuration.
 class Merger {
 public:
   void add(TranslationUnit &unit) {
-    for (core::v0::Symbol &symbol : unit.symbols)
+    for (core::v1::Symbol &symbol : unit.symbols)
       if (const auto [known, added] =
               symbols.try_emplace(symbol.id(), package.symbols_size());
           added)
@@ -140,7 +168,7 @@ public:
       else if (package.symbols(known->second).source_hash() !=
                symbol.source_hash())
         conflicts.push_back("symbol " + symbol.id());
-    for (core::v0::TypeDef &type : unit.types)
+    for (core::v1::TypeDef &type : unit.types)
       if (const auto [known, added] =
               types.try_emplace(type.name(), type.SerializeAsString());
           added)
@@ -170,9 +198,9 @@ public:
   /// After the last unit.
   void finish(bool symbols_only) {
     if (symbols_only) {
-      for (const core::v0::Symbol &symbol : package.symbols())
-        if (symbol.kind() == core::v0::SYMBOL_KIND_FUNCTION) {
-          core::v0::Gap &gap = *package.add_gaps();
+      for (const core::v1::Symbol &symbol : package.symbols())
+        if (symbol.kind() == core::v1::SYMBOL_KIND_FUNCTION) {
+          core::v1::Gap &gap = *package.add_gaps();
           gap.set_reason("cpp.not-translated");
           gap.set_explanation("The configuration asks for symbols only");
           *gap.mutable_location() = symbol.location();
@@ -183,7 +211,10 @@ public:
     }
   }
 
-  core::v0::Package package;
+  /// Functions without a release program, although they have one with checks.
+  size_t left_out() const { return programs.left_out(); }
+
+  core::v1::Package package;
   listing::v0::Listing listing;
   /// Two units that disagree about one name. Nothing about it can be trusted.
   std::vector<std::string> conflicts;
@@ -200,9 +231,17 @@ private:
 
 void ingest(const std::filesystem::path &config_file,
             const std::filesystem::path &package_file,
-            const std::optional<std::filesystem::path> &listing_file) {
+            const std::optional<std::filesystem::path> &listing_file,
+            const std::optional<FactsFiles> &facts_files) {
   const Config config = read_config(config_file.string());
-  std::vector<TranslationUnit> units = read_all(config);
+  facts::v1::Facts facts;
+  if (facts_files) {
+    if (!config.release)
+      throw BadInput(config_file.string() + ": facts need `release`");
+    if (!facts.ParseFromString(read_file(facts_files->in.string())))
+      throw BadInput(facts_files->in.string() + ": not a facts file");
+  }
+  std::vector<TranslationUnit> units = read_all(config, facts);
 
   std::string errors;
   std::vector<std::string> left_out;
@@ -226,15 +265,15 @@ void ingest(const std::filesystem::path &config_file,
     throw BadInput("no file compiles");
 
   Merger merger;
-  core::v0::Header &header = *merger.package.mutable_header();
-  header.set_format_version(0);
+  core::v1::Header &header = *merger.package.mutable_header();
+  header.set_format_version(1);
   header.set_adapter_name(adapter_name);
   header.set_adapter_version(adapter_version);
   header.set_language("c++");
   header.set_target(units.front().target);
   header.set_byte_order(units.front().little_endian
-                            ? core::v0::BYTE_ORDER_LITTLE
-                            : core::v0::BYTE_ORDER_BIG);
+                            ? core::v1::BYTE_ORDER_LITTLE
+                            : core::v1::BYTE_ORDER_BIG);
   header.set_pointer_width(units.front().pointer_width);
   header.set_revision(config.roots.front().revision);
 
@@ -250,7 +289,7 @@ void ingest(const std::filesystem::path &config_file,
       settings["flags " + std::to_string(entry->second)] = entry->first;
   llvm::SHA256 hash;
   for (const auto &[key, value] : settings) {
-    core::v0::Setting &setting = *header.add_build_config();
+    core::v1::Setting &setting = *header.add_build_config();
     setting.set_key(key);
     setting.set_value(value);
     for (const std::string &part : {key, value})
@@ -259,6 +298,10 @@ void ingest(const std::filesystem::path &config_file,
   const auto digest = hash.final();
   header.set_build_config_hash(std::string(digest.begin(), digest.end()));
 
+  if (facts_files) {
+    fill_in(facts, units);
+    write_package(facts, facts_files->out);
+  }
   for (TranslationUnit &unit : units) {
     if (unit.target != header.target())
       throw BadInput("the files are compiled for different targets");
@@ -272,6 +315,10 @@ void ingest(const std::filesystem::path &config_file,
   }
 
   merger.finish(config.symbols_only);
+  if (const size_t n = merger.left_out())
+    llvm::errs() << n
+                 << " functions are translated with checks, but not as in a "
+                    "release build\n";
   write_package(merger.package, package_file);
   if (listing_file) {
     const std::string written = read_file(package_file.string());

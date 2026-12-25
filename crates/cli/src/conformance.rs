@@ -10,10 +10,11 @@ use std::process::Stdio;
 
 use clap::Args;
 use num_bigint::BigUint;
-use stemma_core::ast::{Package, Program, Type};
+use stemma_core::ast::{Package, Program, Referred, Refers, Type};
 use stemma_engine::interpret::{End, Interpreter};
-use stemma_engine::value::{Pointer, Value};
+use stemma_engine::value::{Base, Pointer, Value};
 use stemma_engine::{Contracts, Options, Outcome, Report, Verdict, What};
+use stemma_spec::set::Set;
 
 use crate::check::{check_all, find, in_parallel, inputs, symbol_name};
 use crate::json::Json;
@@ -89,7 +90,9 @@ impl Conformance {
         let cases = self.cases(&description, &mut problems)?;
         let programs: Vec<&Program> = package.programs.iter().collect();
         let options = Options { cross_check: self.cross_check, ..Options::default() };
-        let reports = check_all(&package, &programs, &Contracts::new(), &options);
+        // Without a contract, functions are checked for valid arguments.
+        let set = Set::<()>::new(&[], &package).map_err(|(_, e)| e.to_string())?;
+        let reports = check_all(&package, &programs, &Contracts::of(&set), &options);
         let mut refuted = vec![];
         for (function, case) in &cases {
             match verdict(&package, &reports, function, case) {
@@ -101,7 +104,7 @@ impl Conformance {
 
         let before = problems.len();
         let results = in_parallel(&refuted, |(report, case)| {
-            self.replays(&description, report, case).map_err(|e| e.to_string())
+            self.replays(&package, &description, report, case).map_err(|e| e.to_string())
         });
         for ((report, _), result) in refuted.iter().zip(results) {
             match result {
@@ -190,7 +193,13 @@ impl Conformance {
     }
 
     /// Runs the compiled code on a counterexample, and has a test written.
-    fn replays(&self, d: &Description, report: &Report, case: &Case) -> Result<Vec<String>> {
+    fn replays(
+        &self,
+        package: &Package,
+        d: &Description,
+        report: &Report,
+        case: &Case,
+    ) -> Result<Vec<String>> {
         let Case::Broken(wanted) = case else { return Ok(vec![]) };
         let mut problems = vec![];
         for finding in &report.findings {
@@ -199,7 +208,7 @@ impl Conformance {
                 continue;
             };
             let values: Vec<Value> = c.inputs.iter().map(|(_, v)| v.clone()).collect();
-            let name = format!("{}, {}", report.instance, inputs(c));
+            let name = format!("{}, {}", report.instance, inputs(package, c));
             if d.checks[check] {
                 let result = self.execute(&report.instance, std::slice::from_ref(&values))?;
                 if !result[0].trapped.contains(check) {
@@ -229,6 +238,11 @@ impl Conformance {
     ) -> (usize, usize) {
         // Functions that call something without a program cannot be run as Core.
         let runs = |p: &&Program| {
+            // The harness cannot take a result that is written to memory.
+            let result = |r: &Refers| r.what == Referred::Result;
+            if p.params.iter().any(|p| p.refers.as_ref().is_some_and(result)) {
+                return false;
+            }
             let types = p.params.iter().map(|p| &p.ty);
             let Some(zeros) = types.map(|t| zero(package, t)).collect() else { return false };
             // An address says nothing that could be compared.
@@ -250,20 +264,23 @@ impl Conformance {
             let compiled = self.execute(&program.instance, &rows).map_err(|e| e.to_string())?;
             let mut interpreter = Interpreter::new(package);
             // A small type repeats its values, and a loop can take long.
-            let mut known: HashMap<String, End> = HashMap::new();
+            let mut known: HashMap<String, (End, Memory)> = HashMap::new();
             let mut found: BTreeMap<String, (usize, String)> = BTreeMap::new();
             for (row, result) in rows.into_iter().zip(compiled) {
                 let shown = || row.iter().map(plain).collect::<Vec<_>>().join(" ");
-                let end = known
-                    .entry(format!("{row:?}"))
-                    .or_insert_with(|| interpreter.run(program, row.clone()));
+                let (end, memory) = known.entry(format!("{row:?}")).or_insert_with(|| {
+                    let end = interpreter.run(program, row.clone());
+                    let mut given = vec![];
+                    row.iter().for_each(|value| pointers(value, &mut given));
+                    (end, given.into_iter().map(|p| interpreter.left(p)).collect())
+                });
                 // Only some inputs may lead to what the engine cannot do yet
                 // with memory that a function is given.
                 if given && matches!(end, End::Unsupported(_)) {
                     count -= 1;
                     continue;
                 }
-                if let Some(difference) = result.differs(end, d) {
+                if let Some(difference) = result.differs(end, memory, d) {
                     let entry = found.entry(difference).or_insert_with(|| (0, shown()));
                     entry.0 += 1;
                 }
@@ -331,17 +348,40 @@ struct Compiled {
     trapped: Vec<String>,
     /// What the optimized code returned, if that was something else.
     optimized: Option<String>,
+    /// What each buffer then holds, and what it holds after the optimized code.
+    memory: [Memory; 2],
+}
+
+/// The bytes of each buffer that a function was given, where they are known.
+type Memory = Vec<Vec<Option<u8>>>;
+
+/// The pointers in a value that lead to a buffer, in the order of the adapter.
+fn pointers<'a>(value: &'a Value, all: &mut Vec<&'a Pointer>) {
+    match value {
+        Value::Ptr(p @ Pointer { base: Base::Given(_), .. }) => all.push(p),
+        Value::Rec(_, fields) => fields.iter().for_each(|(_, value)| pointers(value, all)),
+        _ => {}
+    }
 }
 
 impl Compiled {
     fn parse(line: &str) -> Result<Compiled> {
         let json = Json::parse(line)?;
         let text = |key: &str| json.get(key).and_then(Json::str).map(str::to_string);
+        let memory = |key: &str| -> Result<Memory> {
+            let buffers = json.get(key).and_then(Json::array).unwrap_or(&[]).iter();
+            let bytes = |text: &str| {
+                let all = text.trim_matches(['[', ']']).split(',').filter(|b| !b.is_empty());
+                all.map(|b| Ok(Some(b.parse()?))).collect()
+            };
+            buffers.map(|b| bytes(b.str().ok_or("run: unexpected memory")?)).collect()
+        };
         let trapped = json.get("trapped").and_then(Json::array).unwrap_or(&[]);
         let result = Compiled {
             returned: text("returned"),
             trapped: trapped.iter().filter_map(Json::str).map(str::to_string).collect(),
             optimized: text("optimized"),
+            memory: [memory("memory")?, memory("optimized_memory")?],
         };
         if result.returned.is_some() == result.trapped.is_empty() {
             Ok(result)
@@ -351,7 +391,14 @@ impl Compiled {
     }
 
     /// How the compiled code did something else than the Core.
-    fn differs(&self, core: &End, d: &Description) -> Option<String> {
+    fn differs(&self, core: &End, left: &Memory, d: &Description) -> Option<String> {
+        // Core does not say what is in padding.
+        let differ = |found: &Memory| {
+            let same = |(a, b): (&Vec<Option<u8>>, &Vec<Option<u8>>)| {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_none() || a == b)
+            };
+            left.len() != found.len() || !left.iter().zip(found).all(same)
+        };
         match core {
             End::Returned(value) => match (&self.returned, &self.optimized) {
                 (None, _) => Some(format!("Core returns, but the code fails {:?}", self.trapped)),
@@ -359,6 +406,12 @@ impl Compiled {
                     Some("Core and the code return different values".into())
                 }
                 (_, Some(_)) => Some("the optimized code does something else".into()),
+                _ if differ(&self.memory[0]) => {
+                    Some("Core and the code leave different values in memory".into())
+                }
+                _ if differ(&self.memory[1]) => {
+                    Some("the optimized code leaves something else in memory".into())
+                }
                 _ => None,
             },
             // The code has no way to tell, and goes on with whatever it finds.

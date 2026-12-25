@@ -20,6 +20,8 @@ pub struct Nat {
     bound: u32,
     /// So many of its lowest bits are 0.
     zeros: u32,
+    /// It is this number plus a constant, wrapped around.
+    from: Option<(Int, BigUint)>,
 }
 
 pub fn int(n: &BigInt) -> Int {
@@ -42,12 +44,13 @@ impl Nat {
             bound: n.bits() as u32,
             zeros: n.trailing_zeros().map_or(width, |z| z as u32),
             known: Some(n.clone()),
+            from: None,
         }
     }
 
     /// The caller knows that the value is in range.
     pub fn new(width: u32, value: Int) -> Nat {
-        Nat { width, value, known: None, bound: width, zeros: 0 }
+        Nat { width, value, known: None, bound: width, zeros: 0, from: None }
     }
 
     /// A number known to be less than 2 to the power of `bound`.
@@ -67,7 +70,40 @@ impl Nat {
             known: None,
             bound: self.bound.max(other.bound),
             zeros: self.zeros.min(other.zeros),
+            from: None,
         }
+    }
+
+    /// As something unknown, if it is not a constant, and what is added to it.
+    fn parts(&self) -> (Option<&Int>, BigUint) {
+        match (&self.known, &self.from) {
+            (Some(n), _) => (None, n.clone()),
+            (None, Some((from, more))) => (Some(from), more.clone()),
+            (None, None) => (Some(&self.value), BigUint::ZERO),
+        }
+    }
+
+    /// How much further `other` is, wrapped around, if that is a constant.
+    pub fn distance(&self, other: &Nat) -> Option<BigUint> {
+        let ((a, m), (b, n)) = (self.parts(), other.parts());
+        let size = BigUint::from(1u8) << self.width;
+        (a == b).then(|| (n + &size - m) % size)
+    }
+
+    pub fn plus(&self, more: &BigUint) -> Nat {
+        let size = BigUint::from(1u8) << self.width;
+        let (from, already) = self.parts();
+        let more = (already + more) % &size;
+        let Some(from) = from else { return Nat::constant(self.width, &more) };
+        let from = from.clone();
+        if more == BigUint::ZERO {
+            return Nat::new(self.width, from);
+        }
+        // Written the same way for the same distance, however it was reached.
+        let sum = &from + int(&more.clone().into());
+        let wrapped = &from - int(&(size - &more).into());
+        let value = sum.lt(power(self.width)).ite(&sum, &wrapped);
+        Nat { from: Some((from, more)), ..Nat::new(self.width, value) }
     }
 
     pub fn signed(&self) -> Int {
@@ -103,6 +139,7 @@ impl Nat {
             known: None,
             bound: (self.bound + by).min(self.width),
             zeros: (self.zeros + by).min(self.width),
+            from: None,
         }
     }
 
@@ -169,7 +206,7 @@ fn one(op: Op, index: &[u32], a: &Nat) -> Option<Term> {
             Term::Nat(Nat::new(width, is_zero.ite(&zero(), &(power(width) - &a.value))))
         }
         Op::Bvnot => Term::Nat(Nat::new(width, power(width) - 1 - &a.value)),
-        Op::Zext => Term::Nat(Nat { width: index[0], ..a.clone() }),
+        Op::Zext => Term::Nat(Nat { width: index[0], from: None, ..a.clone() }),
         Op::Sext => {
             let filled = &a.value + power(index[0]) - power(width);
             let value = a.negative().ite(&filled, &a.value);
@@ -198,8 +235,16 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
     Some(match op {
         Op::Bvadd => {
             let (sum, bound) = (x + y, a.bound.max(b.bound) + 1);
+            let constant = match (&a.known, &b.known) {
+                (_, Some(more)) => Some(a.plus(more)),
+                (Some(more), _) => Some(b.plus(more)),
+                _ => None,
+            };
             if bound <= width {
-                below(sum, bound)
+                let from = constant.and_then(|c| c.from);
+                Term::Nat(Nat { from, ..Nat::below(width, sum, bound) })
+            } else if let Some(sum) = constant {
+                Term::Nat(sum)
             } else {
                 nat(sum.lt(power(width)).ite(&sum, &(&sum - power(width))))
             }

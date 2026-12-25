@@ -172,8 +172,13 @@ impl Display for Raise {
 impl Display for Variable {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "{}: {}", Name(&self.name), self.ty)?;
-        match &self.source_name {
-            Some(name) => write!(f, " as {}", Quoted(name)),
+        if let Some(name) = &self.source_name {
+            write!(f, " as {}", Quoted(name))?;
+        }
+        match &self.refers {
+            Some(Refers { ty, what: Referred::Object }) => write!(f, " to {ty}"),
+            Some(Refers { ty, what: Referred::Place }) => write!(f, " to place {ty}"),
+            Some(Refers { ty, what: Referred::Result }) => write!(f, " to result {ty}"),
             None => Ok(()),
         }
     }

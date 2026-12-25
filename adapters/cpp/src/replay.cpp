@@ -24,8 +24,8 @@ std::string cannot_call(const clang::FunctionDecl &function) {
   if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&function)) {
     if (method->getParent()->isLambda())
       return "it is a lambda";
-    if (!method->isStatic())
-      return "it is a member function of an object";
+    if (llvm::isa<clang::CXXConstructorDecl, clang::CXXDestructorDecl>(method))
+      return "it makes or destroys an object";
   }
   for (const clang::DeclContext *outer = function.getDeclContext(); outer;
        outer = outer->getParent())
@@ -204,8 +204,24 @@ void replay(const std::filesystem::path &config_file,
       }
       if (reason = cannot_call(*function); !reason.empty())
         return;
-      if (function->getNumParams() != inputs->size())
+      // The compiler adds one for a large result and one for `this`.
+      std::vector<const llvm::json::Value *> given;
+      for (const llvm::Argument &a : f.args())
+        if (a.getArgNo() < inputs->size() && !a.hasStructRetAttr())
+          given.push_back(&(*inputs)[a.getArgNo()]);
+      const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(function);
+      const bool member = method && !method->isStatic();
+      if (function->getNumParams() + member != given.size() ||
+          f.arg_size() != inputs->size())
         throw bad("the number of inputs is wrong");
+      std::string on;
+      if (member) {
+        const auto text = given.front()->getAsString();
+        if (!text)
+          throw bad("an input is not a pointer");
+        on = pointer_literal(*text, method->getThisType(), context, memory);
+        given.erase(given.begin());
+      }
       if (module.getFunction("main")) {
         reason = "its file has a `main` of its own";
         return;
@@ -214,9 +230,9 @@ void replay(const std::filesystem::path &config_file,
       policy.SuppressUnwrittenScope = true;
       policy.AnonymousTagNameStyle = 0;
       std::vector<std::string> arguments;
-      for (unsigned i = 0; i < inputs->size(); ++i) {
+      for (unsigned i = 0; i < given.size(); ++i) {
         const clang::QualType type = function->getParamDecl(i)->getType();
-        const auto text = (*inputs)[i].getAsString();
+        const auto text = given[i]->getAsString();
         if (const auto small = small_class(type, context); small && text) {
           arguments.push_back(
               class_literal(*text, type, *small, context, memory));
@@ -244,7 +260,10 @@ void replay(const std::filesystem::path &config_file,
                                     type, context));
       }
       llvm::raw_string_ostream name(call);
-      function->getNameForDiagnostic(name, policy, true);
+      if (member)
+        name << on << "->" << function->getNameAsString();
+      else
+        function->getNameForDiagnostic(name, policy, true);
       call += "(" + llvm::join(arguments, ", ") + ")";
       return;
     }

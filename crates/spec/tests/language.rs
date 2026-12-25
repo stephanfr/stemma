@@ -2,7 +2,7 @@
 //! in English.
 
 use stemma_core::ast::Package;
-use stemma_spec::resolve::{Definitions, contract, definition, loops};
+use stemma_spec::resolve::{Definitions, contract, definition, loops, type_rules};
 use stemma_spec::syntax::{ExprKind, Item, Outcome};
 use stemma_spec::{Place, chapter, english, parse};
 
@@ -30,6 +30,7 @@ fn error_in(package: &Package, text: &str) -> Option<String> {
                 Item::Define(d) => definition(d, &definitions, package)?,
                 Item::Contract(c) => drop(contract(c, &definitions, package)?),
                 Item::Loop(l) => drop(loops(l, &definitions, package)?),
+                Item::Type(t) => drop(type_rules(t, &definitions, package)?),
             }
         }
         Ok::<_, stemma_spec::Error>(())
@@ -41,7 +42,7 @@ fn error_in(package: &Package, text: &str) -> Option<String> {
 fn errors_say_what_is_wrong() {
     let cases = [
         // Form
-        ("hello", "1:1: expected `define`, `contract` or `loop`, not `hello`"),
+        ("hello", "1:1: expected `define`, `contract`, `loop` or `type`, not `hello`"),
         ("define a = b = 1", "1:14: `=` defines a name; to compare, write `==`"),
         (
             "define a = 1 < 2 > 1",
@@ -55,7 +56,7 @@ fn errors_say_what_is_wrong() {
         ("define a = 0x10", "1:12: `0x10` is not a decimal number"),
         ("define when = 1", "1:8: `when` has a fixed meaning, so it cannot name a definition"),
         ("define uint8 = 1", "1:8: `uint8` is a type, so it cannot name a definition"),
-        ("define a = always", "1:12: `always` cannot be used yet"),
+        ("define a = always", "1:12: expected a value, not `always`"),
         ("contract doubled(n: uint32)", "1:10: this contract does not say what the function does"),
         (
             "contract doubled(n: uint32) otherwise: returns 1",
@@ -366,13 +367,16 @@ fn errors_about_memory_and_loops_say_what_is_wrong() {
         (format!("{f} returns uint32(p)"), "1:67: this has to be a number, but is a pointer"),
         (
             format!("{f} when readable(p, n): unspecified otherwise: unspecified"),
-            "1:57: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+            "1:57: `readable` can only stand after `requires` or `always`, by itself or joined to others with `and`",
         ),
         (
             format!("{f} requires readable(p, n) or n == 0 unspecified"),
-            "1:61: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+            "1:61: `readable` can only stand after `requires` or `always`, by itself or joined to others with `and`",
         ),
-        (format!("{f} returns old n"), "1:60: `old` only has a meaning in what a loop keeps"),
+        (
+            format!("{f} requires old n == n unspecified"),
+            "1:61: `old` only has a meaning in what a loop keeps, and in what a function returns or leaves",
+        ),
         (
             "contract fixed.total(p: int32, n: uint64) unspecified".into(),
             "1:22: `p` is a pointer in the code, not `int32`: `fixed.total(const uint8_t*, size_t)`",
@@ -392,7 +396,7 @@ fn errors_about_memory_and_loops_say_what_is_wrong() {
         (format!("{l} keeps n"), "1:59: this has to be true or false, but is `uint64`"),
         (
             format!("{l} keeps readable(p, n)"),
-            "1:59: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+            "1:59: `readable` can only stand after `requires` or `always`, by itself or joined to others with `and`",
         ),
         (l.replace("loop 1", "loop 2") + " keeps true", "1:11: `fixed.total` has only one loop"),
         ("loop 1 of some(n: uint32) keeps true".into(), "1:11: `some` has no loops"),
@@ -461,5 +465,164 @@ fn memory_and_loops_read_as_english() {
     assert_eq!(
         english::definition(half, &definitions),
         "`half(n)` is `n div 2` if `n mod 2` equals 0, and 0 otherwise."
+    );
+}
+
+fn with_objects() -> Package {
+    stemma_core::read_text(include_str!("../../../tests/core/objects.core")).unwrap()
+}
+
+#[test]
+fn errors_about_objects_say_what_is_wrong() {
+    let package = with_objects();
+    let f = "contract fixed.changes(a: Range&, b: Range&)";
+    let g = "contract fixed.alias(a: Loose&, b: const Loose&)";
+    let p = "contract fixed.plus(p: const uint8_t*, n: uint64)";
+    let cases = [
+        // Types
+        ("type Range".to_string(), "1:6: this does not say what always holds"),
+        ("type Rang\nalways true".into(), "1:6: there is no type `Rang`"),
+        ("type Range\nalways middle == 1".into(), "2:8: nothing here is called `middle`"),
+        (
+            "type Range\nalways low".into(),
+            "2:8: this has to be true or false, but is an integer of 32 bits without a sign (`uint32(…)` and `int32(…)` give it one)",
+        ),
+        (
+            "type Range\nalways old low == low".into(),
+            "2:8: `old` only has a meaning in what a loop keeps, and in what a function returns or leaves",
+        ),
+        ("type Range\nreturns 1".into(), "2:1: expected `always`, not `returns`"),
+        ("type Range\nlet a = 1".into(), "2:1: expected `always`, not `let`"),
+        (
+            "type Range\nalways true\ntype Range\nalways true".into(),
+            "3:6: `Range` has rules in two places",
+        ),
+        // References and `this`
+        (
+            "contract fixed.changes(a: Loose&, b: Range&) unspecified".into(),
+            "1:24: `a` refers to a `Range` in the code, not `Loose&`",
+        ),
+        (
+            "contract fixed.changes(this, b: Range&) unspecified".into(),
+            "1:24: `fixed.changes` has no `this` in the code",
+        ),
+        (
+            "contract fixed.plus(this, n: uint64) unspecified".into(),
+            "1:21: `fixed.plus` has no `this` in the code",
+        ),
+        (
+            "contract fixed.places(n: uint32) unspecified".into(),
+            "1:10: `fixed.places` has 2 parameters, but the contract names 1",
+        ),
+        // What changes
+        (format!("{g} changes c unspecified"), "1:58: nothing here is called `c`"),
+        (
+            format!("{p} changes p unspecified"),
+            "1:59: only an object that the function is given a reference to can be changed",
+        ),
+        (
+            format!("{f} changes a leaves a.low"),
+            "1:63: this has to be true or false, but is an integer of 32 bits without a sign (`uint32(…)` and `int32(…)` give it one)",
+        ),
+        (
+            format!("{f} requires old a == a unspecified"),
+            "1:55: `old` only has a meaning in what a loop keeps, and in what a function returns or leaves",
+        ),
+        (format!("{f} returns a"), "1:54: the function returns nothing, but this is an object"),
+        (format!("{f} changes a leaves a.middle == a.low"), "1:63: `Range` has no field `middle`"),
+        // Pointers
+        (format!("{p} returns p * n"), "1:59: a pointer can only be moved, with `+` and `-`"),
+        (format!("{p} returns n"), "1:59: the function returns a pointer, but this is `uint64`"),
+        (format!("{p} returns some r where r != p"), "1:51: the function returns a pointer"),
+        (
+            format!("{p} when p < p: unspecified"),
+            "1:60: this is neither less nor greater than anything: it is a pointer",
+        ),
+        (
+            format!("{p} when p == n: unspecified"),
+            "1:61: a pointer cannot be compared with `uint64`",
+        ),
+        (
+            format!("{p} requires apart(p, n) unspecified"),
+            "1:60: `apart` takes two pairs of a pointer and a number of bytes",
+        ),
+        (
+            format!("{p} requires apart(n, p, p, n) unspecified"),
+            "1:66: this has to be a pointer, but is `uint64`",
+        ),
+    ];
+    for (text, message) in cases {
+        assert_eq!(error_in(&package, &text).as_deref(), Some(message), "{text}");
+    }
+}
+
+#[test]
+fn texts_about_objects_are_accepted() {
+    let package = with_objects();
+    let f = "contract fixed.changes(a: Range&, b: Range&)";
+    let p = "contract fixed.plus(p: const uint8_t*, n: uint64)";
+    for text in [
+        "type Range\nalways uint32(low) <= uint32(high)\nalways uint32(high) < 100".into(),
+        "type View\nalways readable(data, length) and uint64(length) > 0".into(),
+        "define small(n: uint32) = n < 9\ntype Range\nalways small(low)".into(),
+        "define wide(r: Range) = uint32(r.high) > 9 contract fixed.valid(r: const Range&) requires wide(r) unspecified".into(),
+        format!("{f} changes a, b unspecified"),
+        format!("{f} changes a leaves uint32(a.low) == 0 and a.high == old b.high"),
+        format!("{f} changes a leaves a == old b"),
+        "contract fixed.places(this, n: uint32) changes this leaves uint32(this.low) == n".into(),
+        "contract fixed.view(v: const View&, i: uint64) requires uint64(v.length) > i unspecified".into(),
+        format!("{p} requires apart(p, n, p + n, n) returns p + n"),
+        format!("{p} when n == 0: returns p otherwise: returns p + 1"),
+        "define next(p: pointer) = p + 1".into(),
+    ] {
+        assert_eq!(error_in(&package, &text), None, "{text}");
+        for item in &parse(&text, START).unwrap() {
+            let canonical = english::canonical(item);
+            assert_eq!(english::canonical(&parse(&canonical, START).unwrap()[0]), canonical);
+        }
+    }
+}
+
+#[test]
+fn objects_read_as_english() {
+    let text = "type Range
+          always uint32(low) <= uint32(high)
+        type View
+          always readable(data, length)
+        contract fixed.places(this, n: uint32)
+          changes this
+          leaves uint32(this.low) + uint32(this.high) == n
+        contract fixed.alias(a: Loose&, b: const Loose&)
+          requires a.low != b.low
+          changes a
+          when uint32(a.low) == 0:  leaves a == old b
+          otherwise:                leaves a.high == old a.high
+        contract fixed.plus(p: const uint8_t*, n: uint64)
+          requires apart(p, n, p + n, 1)
+          returns p + n";
+    let items = parse(text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let said: Vec<_> = items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Type(t) => english::a_type(t, &[], &definitions).contract,
+            Item::Contract(c) => english::contract(c, &[], &definitions).contract,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "For every `Range` that a function is given or returns, `uint32(low)` is at most `uint32(high)`.",
+            "For every `View` that a function is given or returns, the `length` bytes at `data` exist and have been written.",
+            "It may change `this`, and nothing else.",
+            "Always, once it is done, `uint32(this.low) + uint32(this.high)` equals `n`.",
+            "Whoever calls it must make sure that `a.low` differs from `b.low`.",
+            "It may change `a`, and nothing else.",
+            "If `uint32(a.low)` equals 0, once it is done, `a` equals `old b`.",
+            "In all other cases, once it is done, `a.high` equals `old a.high`.",
+            "Whoever calls it must make sure that the `n` bytes at `p` and the 1 bytes at `p + n` have none in common.",
+            "Always, it returns `p + n`.",
+        ]
     );
 }

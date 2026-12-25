@@ -46,6 +46,20 @@ struct Window {
 struct Handle {
   const i32 *at;
 };
+// Too large for registers, so it is copied as bytes.
+struct Row {
+  i32 cells[8];
+};
+union Shifted {
+  struct {
+    i32 before;
+    Row row;
+  } late;
+  struct {
+    Row row;
+    i32 after;
+  } early;
+};
 
 namespace broken {
 
@@ -257,6 +271,25 @@ i32 total_of(Wide w) { return w.a + w.b + w.c; }
 Wide make_wide(i32 a) { return {a, a, a}; }
 i32 through_wide(i16 a) { return total_of(make_wide(a * 65536)); }
 
+// Objects that belong to someone else.
+
+i32 width_of(const Range &r) { return r.end - r.begin; }
+
+void widen(Range &r, i32 by) { r.end += by; }
+
+struct Counter {
+  i32 n;
+  i32 next();
+};
+i32 Counter::next() { return ++n; }
+
+i32 slide(i32 a) {
+  Shifted s = {};
+  s.early.row.cells[1] = a;
+  s.late.row = s.early.row;
+  return s.late.row.cells[1];
+}
+
 // Loops.
 
 i32 count_to(i32 n) {
@@ -435,9 +468,7 @@ end:
   return a;
 }
 
-i32 length(Range r) {
-  return r.begin >= 0 && r.end >= 0 ? r.end - r.begin : 0;
-}
+i32 length(Range r) { return r.begin >= 0 && r.end >= 0 ? r.end - r.begin : 0; }
 
 i32 previous(Serial s) {
   return value_of(s) == -2147483647 - 1 ? 0 : value_of(s) - 1;
@@ -533,6 +564,29 @@ i32 through_handle(i32 a) {
 i32 total_of(Wide w) { return w.a + w.b + w.c; }
 Wide make_wide(i32 a) { return {a, a, a}; }
 i32 through_wide(i16 a) { return total_of(make_wide(a)); }
+
+// Objects that belong to someone else.
+
+i64 width_of(const Range &r) { return static_cast<i64>(r.end) - r.begin; }
+
+void widen(Range &r, i32 by) {
+  if (by > 0 && r.end <= 2147483647 - by)
+    r.end += by;
+}
+
+struct Counter {
+  i32 n;
+  i32 next();
+};
+i32 Counter::next() { return n < 2147483647 ? ++n : n; }
+
+i32 slide(i32 a) {
+  Shifted s = {};
+  s.early.row.cells[1] = a;
+  const Row moved = s.early.row;
+  s.late.row = moved;
+  return s.late.row.cells[1];
+}
 
 // Loops.
 

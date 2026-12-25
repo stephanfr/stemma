@@ -15,11 +15,12 @@ class Programs {
 public:
   /// `source_map` is that of the file.
   void add(TranslatedFunction function,
-           const std::vector<core::v0::SourceEntry> &source_map);
+           const std::vector<core::v1::SourceEntry> &source_map);
 
   /// Adds the programs to a package that already has all symbols, with
   /// what they refer to. Every function symbol without a program gets a gap.
-  void finish(core::v0::Package &package);
+  void finish(core::v1::Package &package);
+  size_t left_out() const { return release_left_out; }
 
 private:
   struct Missing {
@@ -36,8 +37,9 @@ private:
 
   /// In the order they were added.
   std::vector<Entry> entries;
-  std::map<std::string, size_t> by_instance;
-  std::vector<core::v0::SourceEntry> sources;
+  std::map<std::pair<std::string, core::v1::View>, size_t> by_instance;
+  size_t release_left_out = 0;
+  std::vector<core::v1::SourceEntry> sources;
   std::map<std::string, uint32_t> source_indexes;
 };
 

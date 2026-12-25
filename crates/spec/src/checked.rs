@@ -1,10 +1,11 @@
 //! Contracts whose names and types are resolved against a package. Definitions
 //! and `let` are filled in, so nothing refers to anything else.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use num_bigint::BigInt;
-use stemma_core::ast::Type;
+use stemma_core::ast::{Refers, Type};
 
 use crate::Place;
 pub use crate::syntax::Comparison;
@@ -19,8 +20,26 @@ pub struct Contract {
     pub params: Vec<Param>,
     pub returns: Type,
     pub requires: Vec<(Place, Truth)>,
+    /// What the types of its parameters say about them.
+    pub given: Vec<Rule>,
+    /// What the types say about its result, and about what it changes.
+    pub kept: Vec<Rule>,
+    /// Objects that may differ after it, by where they are.
+    pub changes: Vec<(Value, Type)>,
     pub cases: Vec<Case>,
     pub assumed: Option<String>,
+}
+
+/// Something that holds for every object of a type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// The type's name in the source.
+    pub ty: String,
+    /// The number of the rule in what the type says, counted from 0.
+    pub number: usize,
+    /// The object, as in `frame.bytes_`.
+    pub about: String,
+    pub truth: Truth,
 }
 
 impl Contract {
@@ -32,6 +51,11 @@ impl Contract {
         c.requires.iter_mut().for_each(|r| r.0 = nowhere);
         c.cases.iter_mut().for_each(|case| case.at = nowhere);
         c
+    }
+
+    /// The types whose rules it uses.
+    pub fn types(&self) -> BTreeSet<&str> {
+        self.given.iter().chain(&self.kept).map(|r| r.ty.as_str()).collect()
     }
 }
 
@@ -64,6 +88,8 @@ pub struct Param {
     /// As the contract calls it.
     pub name: String,
     pub ty: Type,
+    /// Set for a reference to an object. The contract then uses the object.
+    pub refers: Option<Refers>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,12 +116,16 @@ pub enum Value {
     Param(usize),
     /// In the condition for a result.
     Result,
+    /// What an object in memory holds.
+    Load(Arc<Load>),
+    /// So many bytes further on.
+    Moved(Arc<Value>, Arc<Number>),
     /// In a loop: a variable of the program, as it is now.
     Local(String),
     /// In a loop: the object of this type that a pointer variable points to.
     Held(String, String),
     /// A value of a sequence. Outside of it, 0.
-    Element(Arc<Sequence>, Arc<Number>),
+    Element(Arc<Bytes>, Arc<Number>),
     Field(Arc<Value>, String),
     Truth(Truth),
     /// The lowest bits of a number, as many as given.
@@ -115,15 +145,37 @@ pub enum Truth {
     /// Two values of one type.
     Same(Arc<Value>, Arc<Value>),
     Compare(Comparison, Number, Number),
-    /// These bytes exist and have been written. Only as something required.
-    Readable(Arc<Value>, Arc<Number>),
+    /// These bytes exist and have been written.
+    Readable(Arc<Bytes>),
+    /// They have no byte in common.
+    Apart(Arc<Bytes>, Arc<Bytes>),
 }
 
-/// Bytes in memory, read as numbers without a sign.
+/// A place in memory, and the type of what is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sequence {
+pub struct Load {
+    pub pointer: Value,
+    /// In bytes, from where the pointer points.
+    pub offset: u64,
+    pub ty: Type,
+    pub when: Moment,
+}
+
+/// Memory changes, so what is in it depends on when one looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// When the function is called.
+    Before,
+    /// When it is done. In a loop, now.
+    After,
+}
+
+/// Bytes in memory. As a sequence, they are numbers without a sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bytes {
     pub pointer: Value,
     pub size: Number,
+    pub when: Moment,
 }
 
 /// A mathematical integer.

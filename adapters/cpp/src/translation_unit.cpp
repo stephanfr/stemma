@@ -14,11 +14,14 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 
+#include "apply.h"
+#include "code_hash.h"
+
 namespace stemma {
 
 namespace {
 
-namespace core = core::v0;
+namespace core = core::v1;
 namespace listing = listing::v0;
 
 /// The reader's limit on `mem` types and integer widths.
@@ -38,6 +41,10 @@ bool is_lambda_call(const clang::FunctionDecl &function) {
 /// instantiation, and the enclosing function of a lambda.
 const clang::FunctionDecl *source_function(const clang::FunctionDecl *found) {
   while (true) {
+    // `using base::base` makes constructors that only call the base's own.
+    if (const auto *made = llvm::dyn_cast<clang::CXXConstructorDecl>(found);
+        made && made->getInheritedConstructor())
+      found = made->getInheritedConstructor().getConstructor();
     if (const auto *pattern = found->getTemplateInstantiationPattern())
       found = pattern;
     if (!is_lambda_call(*found))
@@ -190,6 +197,12 @@ public:
     return found && !found->type.empty() ? found : std::nullopt;
   }
 
+  /// The type as memory holds it, or nothing if it is too large.
+  std::optional<core::Type> held(clang::QualType source) {
+    core::Type type;
+    return set_type(type, source) ? std::optional(type) : std::nullopt;
+  }
+
 private:
   static bool is_lambda(const clang::RecordDecl *record) {
     const auto *c = llvm::dyn_cast<clang::CXXRecordDecl>(record);
@@ -321,8 +334,7 @@ private:
     if (const auto found = record_names.find(key); found != record_names.end())
       return found->second;
     std::string &name = record_names[key];
-    if (record.isInvalidDecl() || record.isDependentType() ||
-        record.isUnion() || is_lambda(&record))
+    if (record.isInvalidDecl() || record.isDependentType() || record.isUnion())
       return name;
 
     const clang::ASTRecordLayout &layout = context.getASTRecordLayout(&record);
@@ -355,20 +367,24 @@ private:
           return name;
       }
     }
+    const std::vector<std::string> captured = captures(record);
     for (const clang::FieldDecl *f : record.fields()) {
       if (f->isBitField())
         return name;
       if (f->isZeroSize(context))
         continue;
+      const uint64_t offset = layout.getFieldOffset(f->getFieldIndex()) / 8;
+      if (f->isAnonymousStructOrUnion() && members(*f, offset, type))
+        continue;
       const std::string field_name =
-          f->getName().empty()
+          f->getFieldIndex() < captured.size() ? captured[f->getFieldIndex()]
+          : f->getName().empty()
               ? "(unnamed " + std::to_string(f->getFieldIndex()) + ")"
               : f->getName().str();
-      if (!set_type(
-              *field(field_name, layout.getFieldOffset(f->getFieldIndex()) / 8),
-              f->getType()))
+      if (!set_type(*field(field_name, offset), f->getType()))
         return name;
     }
+    inherit(type);
 
     const clang::QualType canonical(context.getCanonicalTagType(&record));
     std::string mangled;
@@ -385,6 +401,84 @@ private:
                              : "(unnamed)");
     out.types.push_back(std::move(type));
     return record_names[key] = mangled;
+  }
+
+  /// What a lambda captures, one name for each of its fields.
+  static std::vector<std::string> captures(const clang::RecordDecl &record) {
+    std::vector<std::string> names;
+    if (is_lambda(&record))
+      for (const clang::LambdaCapture &capture :
+           llvm::cast<clang::CXXRecordDecl>(record).captures())
+        names.push_back(capture.capturesThis() ? "(this)"
+                        : capture.capturesVariable()
+                            ? capture.getCapturedVar()->getName().str()
+                            : "(size)");
+    return names;
+  }
+
+  static bool has_field(const core::TypeDef &type, const std::string &name) {
+    return llvm::any_of(type.fields(), [&](const core::Field &field) {
+      return field.name() == name;
+    });
+  }
+
+  /// Adds the members of an unnamed struct or union, which C++ names like those
+  /// of the class around it. Those of a union share their bytes.
+  bool members(const clang::FieldDecl &unnamed, uint64_t offset,
+               core::TypeDef &type) {
+    const clang::RecordDecl &inner = *unnamed.getType()->getAsRecordDecl();
+    const clang::ASTRecordLayout &layout = context.getASTRecordLayout(&inner);
+    core::TypeDef added;
+    for (const clang::FieldDecl *f : inner.fields()) {
+      if (f->isBitField())
+        return false;
+      if (f->isZeroSize(context))
+        continue;
+      const uint64_t at =
+          offset + layout.getFieldOffset(f->getFieldIndex()) / 8;
+      if (f->isAnonymousStructOrUnion() && members(*f, at, added))
+        continue;
+      core::Field &field = *added.add_fields();
+      field.set_name(f->getName().str());
+      field.set_offset(at);
+      if (f->getName().empty() ||
+          !set_type(*field.mutable_type(), f->getType()))
+        return false;
+    }
+    type.mutable_fields()->MergeFrom(added.fields());
+    return true;
+  }
+
+  /// Puts the fields of a base class in its place, where C++ finds them by
+  /// their names too. A base stays whole if a name would come twice.
+  void inherit(core::TypeDef &type) {
+    core::TypeDef flat;
+    for (int i = 0; i < type.fields_size(); ++i) {
+      const core::Field &field = type.fields(i);
+      const auto base =
+          field.name().starts_with("(base ") && field.type().has_rec()
+              ? llvm::find_if(out.types,
+                              [&](const core::TypeDef &known) {
+                                return known.name() == field.type().rec();
+                              })
+              : out.types.end();
+      const bool clash =
+          base == out.types.end() ||
+          llvm::any_of(base->fields(), [&](const core::Field &inner) {
+            return has_field(type, inner.name()) ||
+                   has_field(flat, inner.name());
+          });
+      if (clash) {
+        *flat.add_fields() = field;
+        continue;
+      }
+      for (const core::Field &inner : base->fields()) {
+        core::Field &added = *flat.add_fields();
+        added = inner;
+        added.set_offset(field.offset() + inner.offset());
+      }
+    }
+    type.mutable_fields()->Swap(flat.mutable_fields());
   }
 
   bool set_type(core::Type &type, clang::QualType source) {
@@ -625,9 +719,19 @@ FunctionInfo describe(const clang::FunctionDecl *decl,
     info.location = location(range, context.getSourceManager(), files);
   info.returns_class = decl->getReturnType()->isRecordType();
   const Passing passed = passing(*decl, compiled);
-  for (const Passing::Parameter &p : passed.parameters)
-    info.parameters.push_back(
-        {p.name, p.small ? reader.small(*p.small) : std::nullopt, p.in_memory});
+  for (const Passing::Parameter &p : passed.parameters) {
+    FunctionInfo::Parameter one{
+        p.name, p.small ? reader.small(*p.small) : std::nullopt, p.in_memory};
+    if (auto type = p.object ? reader.held(*p.object) : std::nullopt) {
+      using What = Passing::Parameter::What;
+      core::Refers &refers = one.refers.emplace();
+      *refers.mutable_type() = std::move(*type);
+      refers.set_what(p.what == What::Object  ? core::REFERRED_OBJECT
+                      : p.what == What::Place ? core::REFERRED_PLACE
+                                              : core::REFERRED_RESULT);
+    }
+    info.parameters.push_back(std::move(one));
+  }
   info.loops = reader.loops_of(info.symbol);
   if (passed.result)
     info.small_result = reader.small(*passed.result);
@@ -641,6 +745,103 @@ FunctionInfo describe(const clang::FunctionDecl *decl,
   return info;
 }
 
+/// Translates the functions of the project that a file has code for.
+void translate_all(llvm::Module &module, const FunctionInfos &infos,
+                   core::View view, clang::ASTContext &context,
+                   const std::vector<Root> &roots, TranslationUnit &out) {
+  FileNames files(context.getSourceManager(), roots);
+  SourceMap sources(context.getSourceManager(), context.getLangOpts(), files,
+                    out.source_map);
+  std::vector<llvm::Function *> wanted;
+  for (llvm::Function &f : module) {
+    const auto info = infos.find(f.getName().str());
+    // Only functions of the project have a symbol.
+    if (!f.isDeclaration() && info != infos.end() &&
+        !info->second.symbol.empty())
+      wanted.push_back(&f);
+  }
+  CodeHasher hasher(module);
+  for (llvm::Function *f : wanted) {
+    TranslatedFunction made = translate(*f, infos, sources, view);
+    if (view == core::VIEW_CONTRACT)
+      if (const auto hash = hasher.hash(*f))
+        made.program.set_build_hash(std::string(hash->begin(), hash->end()));
+    out.translated.push_back(std::move(made));
+  }
+}
+
+/// Makes the changes that facts allow, and translates what comes out.
+void translate_changed(llvm::Module &module, FunctionInfos infos,
+                       clang::ASTContext &context,
+                       const std::vector<Root> &roots, TranslationUnit &out) {
+  facts::v1::Facts &facts = out.facts;
+  // By the number in the facts file.
+  std::map<uint32_t, const TranslatedFunction *> found;
+  for (int n = 0; n < facts.code_size(); ++n) {
+    facts::v1::Code &code = *facts.mutable_code(n);
+    for (const auto &[mangled, info] : infos)
+      if (info.instance == code.instance())
+        code.set_name(mangled);
+    for (const TranslatedFunction &f : out.translated)
+      if (f.program.view() == core::VIEW_CONTRACT &&
+          f.info.instance == code.instance() &&
+          f.program.build_hash() == code.build_hash())
+        found[static_cast<uint32_t>(n) + 1] = &f;
+  }
+  const auto fill_calls = [&](const TranslatedFunction *f, auto &calls) {
+    for (facts::v1::Call &call : calls)
+      if (const auto at =
+              f ? f->call_numbers.find({call.block(), call.statement()})
+                : decltype(f->call_numbers.end()){};
+          f && at != f->call_numbers.end()) {
+        call.set_block_number(at->second.first);
+        call.set_instruction_number(at->second.second);
+      }
+  };
+  const auto of = [&](uint32_t code) {
+    const auto f = found.find(code);
+    return f == found.end() ? nullptr : f->second;
+  };
+  for (facts::v1::Copy &copy : *facts.mutable_copies()) {
+    const TranslatedFunction *f = of(copy.code());
+    fill_calls(f, *copy.mutable_calls());
+    for (facts::v1::Never &never : *copy.mutable_never())
+      if (f && f->block_numbers.contains(never.block()))
+        never.set_block_number(f->block_numbers.at(never.block()));
+  }
+  for (facts::v1::Caller &caller : *facts.mutable_callers())
+    fill_calls(of(caller.code()), *caller.mutable_calls());
+
+  const Applied applied = apply(module, facts, Mode::Fill);
+  FileNames files(context.getSourceManager(), roots);
+  SourceMap sources(context.getSourceManager(), context.getLangOpts(), files,
+                    out.source_map);
+  // All names first, since the copies call each other.
+  for (const int n : applied.copies) {
+    const facts::v1::Copy &copy = facts.copies(n);
+    FunctionInfo info =
+        infos.at(facts.code(static_cast<int>(copy.code()) - 1).name());
+    info.instance = copy.name();
+    infos[copy.name()] = std::move(info);
+  }
+  const auto add = [&](const std::string &name, const std::string &hash) {
+    out.translated.push_back(translate(*module.getFunction(name), infos,
+                                       sources, core::VIEW_CONTRACT));
+    out.translated.back().program.set_build_hash(hash);
+    out.translated.back().changed = true;
+  };
+  for (const int n : applied.copies)
+    add(facts.copies(n).name(), facts.copies(n).build_hash());
+  for (const int n : applied.callers) {
+    const facts::v1::Caller &caller = facts.callers(n);
+    const facts::v1::Code &code =
+        facts.code(static_cast<int>(caller.code()) - 1);
+    infos.at(code.name()).instance = code.instance() + ".stemma";
+    add(code.name(), caller.changed_hash());
+    infos.at(code.name()).instance = code.instance();
+  }
+}
+
 } // namespace
 
 std::string instance_id(const llvm::Function &function,
@@ -651,8 +852,10 @@ std::string instance_id(const llvm::Function &function,
 
 TranslationUnit read_translation_unit(const CompileCommand &command,
                                       const std::vector<Root> &roots,
-                                      bool translated) {
+                                      bool translated, bool release,
+                                      const facts::v1::Facts &facts) {
   TranslationUnit out;
+  out.facts = facts;
   FunctionInfos infos;
   std::string errors = compile(
       command, {},
@@ -691,23 +894,20 @@ TranslationUnit read_translation_unit(const CompileCommand &command,
         }
         // Last, since it can lay out types the code generator never needed.
         reader.types();
+        if (release)
+          translate_all(module, infos, ::stemma::core::v1::VIEW_CONTRACT,
+                        context, roots, out);
+        if (release && facts.callers_size())
+          translate_changed(module, infos, context, roots, out);
       });
   if (errors.empty() && translated)
-    errors = compile(
-        command, safety_flags,
-        [&](clang::ASTContext &context, clang::CodeGenerator &,
-            llvm::Module &module) {
-          FileNames files(context.getSourceManager(), roots);
-          SourceMap sources(context.getSourceManager(), context.getLangOpts(),
-                            files, out.source_map);
-          for (const llvm::Function &f : module) {
-            const auto info = infos.find(f.getName().str());
-            // Only functions of the project have a symbol.
-            if (!f.isDeclaration() && info != infos.end() &&
-                !info->second.symbol.empty())
-              out.translated.push_back(translate(f, infos, sources));
-          }
-        });
+    errors =
+        compile(command, safety_flags,
+                [&](clang::ASTContext &context, clang::CodeGenerator &,
+                    llvm::Module &module) {
+                  translate_all(module, infos, ::stemma::core::v1::VIEW_SAFETY,
+                                context, roots, out);
+                });
   if (!errors.empty()) {
     out = {};
     out.errors = errors;

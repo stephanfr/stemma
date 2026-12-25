@@ -1,7 +1,7 @@
 // Functions with contracts, which are in contracts.md. Each broken one breaks
 // its contract, or uses another function in a way that function's contract does
 // not cover.
-core 0
+core 1
 adapter "handwritten" "0"
 language "none"
 target "none" little pointer 64

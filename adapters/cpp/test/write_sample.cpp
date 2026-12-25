@@ -13,7 +13,7 @@
 #include "core.pb.h"
 #include "package_writer.h"
 
-using namespace stemma::core::v0;
+using namespace stemma::core::v1;
 
 namespace {
 
@@ -115,6 +115,11 @@ void variable(Variable &v, const char *name, const Type &type,
   v.set_source_name(source_name);
 }
 
+void refers(Variable &v, const Type &type, Referred what) {
+  *v.mutable_refers()->mutable_type() = type;
+  v.mutable_refers()->set_what(what);
+}
+
 void raises(Raise &r, const char *kind, const Type &payload) {
   r.set_kind(kind);
   *r.mutable_payload() = payload;
@@ -122,7 +127,7 @@ void raises(Raise &r, const char *kind, const Type &payload) {
 
 void add_tables(Package &package) {
   Header &header = *package.mutable_header();
-  header.set_format_version(0);
+  header.set_format_version(1);
   header.set_adapter_name("sample");
   header.set_adapter_version("0.1");
   header.set_language("c++");
@@ -280,6 +285,7 @@ void add_statements_program(Package &package) {
   p.set_build_hash(std::string(32, '\x07'));
   variable(*p.add_params(), "a", bv_t(32), "a");
   variable(*p.add_params(), "p", ptr_t);
+  refers(*p.mutable_params(1), rec_t("Pair"), REFERRED_OBJECT);
   variable(*p.add_params(), "n", bv_t(64));
   *p.mutable_returns() = bv_t(32);
   raises(*p.add_raises(), "cpp.exception", int_t);
@@ -401,9 +407,12 @@ void add_expressions_program(Package &package) {
       {"a", bv_t(32)},     {"b", bv_t(32)},      {"i", int_t},
       {"s", seq_t(int_t)}, {"t", bool_t},        {"p", ptr_t},
       {"m", mem_t(8)},     {"q", rec_t("Pair")}, {"x", rec_t("demo::Box<int>")},
+      {"u", ptr_t},
   };
   for (const auto &[name, type] : params)
     variable(*program.add_params(), name, type);
+  refers(*program.mutable_params(5), bv_t(32), REFERRED_PLACE);
+  refers(*program.mutable_params(9), mem_t(16), REFERRED_RESULT);
   *program.mutable_returns() = unit_t;
   const std::pair<const char *, Type> locals[] = {
       {"v", bv_t(32)}, {"w", bv_t(64)},      {"y", bool_t},

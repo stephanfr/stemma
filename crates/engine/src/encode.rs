@@ -43,6 +43,11 @@ pub fn all(all: &[Bool]) -> Bool {
 impl Term {
     /// An unknown value of a type.
     pub fn fresh(name: &str, ty: &Type, symbols: &Symbols) -> Encoded<Term> {
+        Term::fresh_or_own(name, ty, &[], symbols)
+    }
+
+    /// The same, but pointers may also lead to this memory of the program.
+    pub fn fresh_or_own(name: &str, ty: &Type, owns: &[usize], symbols: &Symbols) -> Encoded<Term> {
         Ok(match ty {
             Type::Unit => Term::Unit,
             Type::Bool => Term::Bool(Bool::fresh_const(name)),
@@ -53,13 +58,14 @@ impl Term {
                 let def =
                     symbols.package.types.iter().find(|t| t.name == *record).expect("validated");
                 let fields = def.fields.iter().map(|f| {
-                    let term = Term::fresh(&format!("{name}.{}", f.name), &f.ty, symbols)?;
+                    let name = format!("{name}.{}", f.name);
+                    let term = Term::fresh_or_own(&name, &f.ty, owns, symbols)?;
                     Ok((f.name.clone(), term))
                 });
                 Term::Rec(record.clone(), fields.collect::<Encoded<_>>()?)
             }
             Type::Seq(_) => return Err("a value of a sequence type".into()),
-            Type::Ptr if symbols.whole => Term::Ptr(Pointer::fresh(name, symbols)),
+            Type::Ptr if symbols.whole => Term::Ptr(Pointer::fresh_or_own(name, owns, symbols)),
             Type::Ptr | Type::Mem(_) => return Err("a value of a pointer or memory type".into()),
             Type::Ref => return Err("a reference to an object".into()),
         })

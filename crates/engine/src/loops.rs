@@ -17,7 +17,7 @@ use crate::encode::{self, Encoded, Term};
 use crate::execute::{
     Execution, Leaving, Loops, Loose, Obligation, Run, Shape, State, Unsupported, What, merge,
 };
-use crate::memory::Cell;
+use crate::memory::{Cell, Content, same_log};
 
 /// What was found out about a loop when it was looked at before. Using it again
 /// only saves time: what is true of the loop is proved each time.
@@ -175,11 +175,12 @@ impl<'a> Execution<'a> {
                     let offset = f.offset.ok_or("a type without a layout")?;
                     let by = crate::whole::Nat::constant(64, &offset.into());
                     let place = pointer.pointer().add(&by, self.symbols);
-                    let load = |ty| state.memory.load(&place, ty, self.symbols);
+                    let load = |ty| Ok(state.memory.load(&place, ty, self.symbols)?.value);
                     let value = match f.ty {
                         Type::Bool => {
                             let zero = self.symbols.bits(8, &BigUint::ZERO);
-                            Term::Bool(load(&Type::Bv(8))?.equals(&zero).not())
+                            let value: Encoded<Term> = load(&Type::Bv(8));
+                            Term::Bool(value?.equals(&zero).not())
                         }
                         _ => load(&f.ty)?,
                     };
@@ -189,7 +190,7 @@ impl<'a> Execution<'a> {
             }
             _ => unreachable!("only these belong to loops"),
         };
-        let mut scope = Scope::new(self.symbols, &args);
+        let mut scope = Scope::new(self.symbols, &args).in_memory(&state.memory, &state.memory);
         scope.inside = Some(&inside);
         scope.truth(t)
     }
@@ -250,7 +251,7 @@ impl<'a> Execution<'a> {
                 false => Bool::fresh_const("written"),
             };
             let value = Term::fresh("memory", ty, self.symbols)?;
-            own.cells.insert(*at, Cell { ty: ty.clone(), bytes: *bytes, value, written });
+            own.cells.insert(*at, Cell { written, ..Cell::value(ty, *bytes, value) });
         }
         Ok(state)
     }
@@ -324,6 +325,9 @@ fn again(name: &str, term: &Term, symbols: &crate::symbols::Symbols) -> Option<T
 /// there are new ones.
 fn changes(before: &State, after: &State, learned: &mut Learned) -> Encoded<bool> {
     let mut found = false;
+    if !same_log(&before.memory.log, &after.memory.log) {
+        return Err("a loop that writes to memory that the function was given".into());
+    }
     for (n, old) in &before.memory.own {
         let new = after.memory.own.get(n).ok_or("memory that a loop loses")?;
         if new.live != old.live {
@@ -335,10 +339,17 @@ fn changes(before: &State, after: &State, learned: &mut Learned) -> Encoded<bool
             if x == y {
                 continue;
             }
-            let Some(cell) = y.filter(|y| x.is_none_or(|x| x.ty == y.ty)) else {
+            let ty = |c: &Cell| match &c.content {
+                Content::Value(ty, _) => Some(ty.clone()),
+                _ => None,
+            };
+            let (Some(cell), Some(new)) = (y, y.and_then(ty)) else {
                 return Err("memory that a loop uses for different things".into());
             };
-            let new = learned.written.insert((*n, *at), (cell.ty.clone(), cell.bytes));
+            if x.is_some_and(|x| ty(x).as_ref() != Some(&new)) {
+                return Err("memory that a loop uses for different things".into());
+            }
+            let new = learned.written.insert((*n, *at), (new, cell.bytes));
             found |= new.is_none();
         }
     }

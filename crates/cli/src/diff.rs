@@ -71,7 +71,7 @@ impl Diff {
                 Some(Difference::Differs { inputs: found, old: a }) => {
                     differ += 1;
                     println!("{:<12} {name}", "differs");
-                    println!("    for {}", inputs(&found));
+                    println!("    for {}", inputs(&new, &found));
                     println!("    the old one {}", ending(&old, &a));
                     println!("    the new one {}", ending(&new, &found.end));
                 }
@@ -142,6 +142,16 @@ pub fn ending(package: &Package, end: &End) -> String {
         End::Broken { claim, source, .. } => format!(
             "does not keep claim {} about the loop at {}",
             claim + 1,
+            place(package, *source)
+        ),
+        End::NoObject { callee, param, source } => format!(
+            "gives {callee} no valid object for parameter {} at {}",
+            param + 1,
+            place(package, *source)
+        ),
+        End::Ruleless { callee, rule, source } => format!(
+            "breaks rule {} of what {callee} is given at {}",
+            rule + 1,
             place(package, *source)
         ),
         End::Impossible => "cannot run".into(),

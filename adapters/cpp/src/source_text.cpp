@@ -45,10 +45,10 @@ clang::CharSourceRange written_range(clang::SourceRange range,
   return clang::CharSourceRange::getCharRange(outer.getBegin(), end);
 }
 
-core::v0::Location location(clang::CharSourceRange range,
+core::v1::Location location(clang::CharSourceRange range,
                             const clang::SourceManager &sources,
                             FileNames &files) {
-  core::v0::Location result;
+  core::v1::Location result;
   const auto [file, begin] = sources.getDecomposedLoc(range.getBegin());
   const unsigned end = sources.getFileOffset(range.getEnd());
   result.set_file(files.name(file));

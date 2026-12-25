@@ -1,6 +1,6 @@
 # Core
 
-**Format version 0.** The format is frozen as version 1 after milestone M5.
+**Format version 1**, frozen after milestone M5. Later changes only add to it, or come with a new version and a way to convert old packages.
 
 Core is the language that every adapter writes and the engine reads. This document defines the language, the package that carries it, and the commands an adapter must offer. The design decisions behind it are at the end.
 
@@ -48,6 +48,7 @@ program "_Z3addii" symbol "c:@F@add#I#I#" {
 
 - The first block is the entry. No block may jump to it.
 - Variables are mutable, typed and declared once. Parameters cannot be assigned. The validator rejects any read of a local that is not assigned on every path. An adapter that needs an arbitrary value uses `havoc`.
+- A pointer parameter can say what it refers to, as in `this: ptr to rec Range`. See *References* below.
 - Every statement and block ending carries `@n`, an index into the source map.
 - Every block can be reached from the entry. An adapter leaves out blocks that cannot.
 - Expressions have no side effects and never read memory. A load is a statement.
@@ -148,9 +149,10 @@ A program states which views it uses. One program may use both.
 - `addr(p)` gives the `bv64` machine address. Live regions do not overlap, and their addresses respect their alignment. Turning an integer back into a pointer is a gap.
 - Each byte is a `bv8` with a flag that says whether it was initialized. `load` and `store` use the byte order in the package header.
 - A pointer in memory keeps its region. Interpreting only some of its bytes, or interpreting it as an integer, is a gap.
+- Bytes that are all zero can be read as a pointer. It is then null.
 - Moving bytes without interpreting them is always allowed, through `mem` values.
 
-The last rule matters for C++. Clang passes and returns small classes as raw integers: on AArch64 a class holding a pointer and a length travels as `[2 x i64]`. If all such a class holds is integers and pointers, the adapter translates it to a record, so that a contract can name its fields and a pointer keeps its region. The padding is not in the record, and code that uses the padding is a gap. Any other small class is a gap so far. Once it is not, it will be a `mem16`, whose padding may stay uninitialized.
+The last rule matters for C++. Clang passes and returns small classes as raw integers: on AArch64 a class holding a pointer and a length travels as `[2 x i64]`. If all such a class holds is integers and pointers, the adapter translates it to a record, so that a contract can name its fields and a pointer keeps its region. The padding is not in the record, and code that uses the padding is a gap. Any other small class is a gap so far.
 
 `load` and `store` check nothing themselves. The adapter first asserts what its language requires, using these predicates:
 
@@ -163,9 +165,21 @@ The last rule matters for C++. Clang passes and returns small classes as raw int
 
 A load outside a live region gives an arbitrary value, and such a store changes nothing.
 
-Pointer parameters may alias unless a contract says otherwise. M4 implements loads from regions that the function was given and does not change, and loads and stores in regions that it made itself, at constant offsets. M5 implements the rest.
+Pointer parameters may alias unless a contract says otherwise. If two of them lead to the same bytes, what is written through one is read through the other.
 
-So two pointers that a function is given may point into the same region, and no proof assumes that they do not. That they would then see the same bytes is not used either, which can leave a true contract unproved.
+The engine does not support everything that the format can say. A function is *unsupported* if a loop in it writes to memory that it was given, if it copies a number of bytes that is not constant, or if it copies from one of several places.
+
+### References
+
+A pointer parameter of a program or declaration can carry a note on what it refers to when the program starts:
+
+| Note | The pointer leads to |
+| --- | --- |
+| `p: ptr to T` | A complete object of type `T` |
+| `p: ptr to place T` | Memory for a `T` that is not made yet, such as `this` in a constructor |
+| `p: ptr to result T` | The same, for the function's result. It shares no memory with anything else the function can reach |
+
+The note says that the memory exists, is large enough and is aligned, and for an object that its fields have values. The engine proves this at every call and assumes it in the program itself, so *proved* always means for such arguments. An adapter writes one only where its language asks for this. Fields that overlap others, and arrays, are not covered by the statement about values.
 
 ### Objects
 
@@ -205,8 +219,9 @@ A C++ function can have more than one program, because UB checks and contract pr
 | --- | --- | --- |
 | `safety` | IR with checks inserted, before any optimization pass | Built-in checks |
 | `contract` | IR after SROA | Contracts |
+| `contract`, with a `build_hash` | IR of the release build, before any optimization pass | [Facts for release builds](FACTS.md) |
 
-The C++ adapter writes only the `safety` view so far. Where a function has no `contract` view, its contract is proved from the `safety` view, which has lost nothing. The second view is needed once contracts are about memory.
+The C++ adapter writes the `contract` view only for release builds, when its configuration says `"release": true`. It then starts from the plain IR, since that is what the optimizer gets. Where a function has no `contract` view, its contract is proved from the `safety` view, which has lost nothing. So far no contract has needed the second one, including those about memory.
 
 A contract is shown as *proved* only when every check in the `safety` view is proved too. A language that needs one view uses it for both.
 
@@ -216,7 +231,7 @@ All hashes are SHA-256.
 
 - `core_hash` is not stored. The Rust side computes it, so that all adapters share one implementation. It covers a program in canonical form: blocks in reverse postorder, variables and blocks renumbered, and source locations, display names and gap explanations removed. Callees appear by symbol and instance ID.
 - `source_hash` covers the symbol's tokens, without comments and white space. For a type it covers the head and the fields, not the member functions, which have symbols of their own.
-- `build_hash` covers the starting IR, without debug information. Only the optimizer uses it.
+- `build_hash` covers the starting IR, without debug information. Only the optimizer uses it, and only programs of a release build have one.
 
 Files in locations are named relative to the repository. `@name/path` is a file of another repository that the project includes, and `@compiler/name` a header of the compiler.
 
@@ -257,7 +272,9 @@ The text form shown above holds everything the binary form does, and tests are w
 - A variable whose address is not used becomes a local. A variable of a class that holds only integers and pointers becomes one local for each field, if its address is only used to reach the fields. Copying or passing such a class while a field may have no value is a gap.
 - Any other variable becomes a region, which `alloc` makes where the variable's life begins and `free` ends where that ends.
 - Each read and write through a pointer asserts that the pointer is not null, that the region is live, that the bytes are inside, that the address is aligned, and for a read that they were written. Moving a pointer asserts that it stays inside the region or right behind it.
-- A function that is given a reference, or `this`, asserts at its start that it refers to something. C++ asks for this where the reference is made.
+- A function that is given a reference, or `this`, asserts at its start that it refers to something, and the parameter carries a note on what that is. C++ asks for this where the reference is made. A result that is written to memory the caller provides is a parameter with the note `result`.
+- Copying an object asserts that the source and the target are the same or have no bytes in common.
+- The captures of a lambda are the fields of its class, named after what they capture.
 - A loop made with `goto` is a gap. Every other loop gets the ID of its statement.
 - A function that two files compile differently, that is weak, or that is marked `no_sanitize` is a gap.
 - Every function without a program has at least one gap that says why.
@@ -281,7 +298,7 @@ An adapter is a program named `stemma-adapter-<language>`.
 - `run` and `replay` take the configuration given to `ingest`, since a package does not hold the source.
 - `describe`, `run` and `replay` write JSON to standard output, `run` one object per line. Messages for people go to standard error.
 - `describe` lists each check with `traps`, which says whether the compiled code stops when the check fails, and each reason for a gap.
-- `run` reads whole numbers as unsigned decimals, and a record as its fields in order: `{1,2}`. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. A pointer is the bytes it points to, `[1,2,?]`, or `null`; `tests/conformance/README.md` describes the rest. A crash without a trap is reported as `"a crash"`. It also runs the optimized code, and adds `"optimized"` if that returned something else.
+- `run` reads whole numbers as unsigned decimals, and a record as its fields in order: `{1,2}`. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. A pointer is the bytes it points to, `[1,2,?]`, or `null`; `tests/conformance/README.md` describes the rest. A crash without a trap is reported as `"a crash"`. It also runs the optimized code, and adds `"optimized"` if that returned something else. `"memory"` and `"optimized_memory"` list what each buffer that the function was given holds after the two runs, which both start from the same memory.
 - Exit code 0 means the command finished, even if the package has gaps. Exit code 1 means bad input, and 2 means the adapter itself failed.
 - A listing is the compiler's code as text, each instruction with its source line or the reason it has none. It is defined in `schema/listing.proto` and is for people only: nothing that decides whether a contract is proved may read it.
 - Output files are written under a temporary name and renamed when complete, so a crash never leaves half a package.
@@ -314,6 +331,6 @@ With no contract that allows `rust.panic`, the engine reports `b = 0` as a count
 Accepted by the project owner on 2026-12-24.
 
 1. **How should poison be represented?** *Accepted:* the adapter keeps a separate `bool` beside each value that may be poison, and asserts that it is false at branches, at memory accesses, and at calls and returns as decision 2 says. `undef` is treated as poison, which is stricter than LLVM and never accepts wrong code. Core stays free of poison, at the cost of larger programs. The alternative, a poison type in Core, would break the first principle.
-2. **Should returning or passing poison be an error?** *Accepted:* only where Clang marks the value `noundef`, which it does for ordinary scalars. Small classes passed as raw integers are not marked, since they may contain padding. They become `mem` values and carry their flags with them.
+2. **Should returning or passing poison be an error?** *Accepted:* only where Clang marks the value `noundef`, which it does for ordinary scalars. Small classes passed as raw integers are not marked, since they may contain padding. Those that hold only integers and pointers become records without the padding; the others are gaps so far.
 3. **Should turning an integer into a pointer be a gap?** *Accepted:* yes, for now, except where Clang only does it to pass or return a class, which `mem` values cover. A survey of both libraries’ source files found six conversions inside functions, and all six are of that kind. Code that lives only in minimalstdlib’s headers was not covered.
 4. **Should Core leave out floating point?** *Accepted:* yes. The same survey found no floating-point code, and adding a type later does not break existing packages.

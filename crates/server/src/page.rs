@@ -92,6 +92,11 @@ fn block(
             let text = english::a_loop(l, &used, definitions);
             (block.english, block.definitions) = (text.contract, text.definitions);
         }
+        Item::Type(t) => {
+            let used = definitions.reached(&formal.item);
+            let text = english::a_type(t, &used, definitions);
+            (block.english, block.definitions) = (text.contract, text.definitions);
+        }
     }
     if let Some(known) = report.contracts.get(&id) {
         block.code = known.code.clone();
@@ -149,7 +154,8 @@ fn samples(known: &ItemReport) -> Option<Table> {
     let mut head: Vec<String> = known.params.iter().map(|p| format!("`{p}`")).collect();
     head.push("result".into());
     let row = |sample: &Json| {
-        let inputs = sample["inputs"].as_array()?.iter();
+        // The place for a result has no column.
+        let inputs = sample["inputs"].as_array()?.iter().filter(|v| !v.is_null());
         let mut cells: Vec<Option<String>> = inputs.map(|v| v.as_str().map(String::from)).collect();
         let value = sample["value"].as_str().unwrap_or("?");
         cells.push(match sample["outcome"].as_str()? {

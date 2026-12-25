@@ -9,6 +9,7 @@ pub enum Item {
     Define(Define),
     Contract(Contract),
     Loop(Loop),
+    Type(Type),
 }
 
 impl Item {
@@ -18,6 +19,7 @@ impl Item {
             Item::Define(d) => &d.name,
             Item::Contract(c) => &c.function,
             Item::Loop(l) => &l.function,
+            Item::Type(t) => &t.name,
         }
     }
 
@@ -26,6 +28,7 @@ impl Item {
             Item::Define(d) => d.at,
             Item::Contract(c) => c.at,
             Item::Loop(l) => l.at,
+            Item::Type(t) => t.at,
         }
     }
 }
@@ -34,7 +37,8 @@ impl Item {
 pub struct Param {
     pub at: Place,
     pub name: String,
-    /// As written, since its spelling belongs to the source language.
+    /// As written, since its spelling belongs to the source language. Empty for
+    /// `this`.
     pub ty: String,
 }
 
@@ -54,6 +58,8 @@ pub struct Contract {
     pub params: Vec<Param>,
     pub lets: Vec<Let>,
     pub requires: Vec<Expr>,
+    /// The objects that it may change.
+    pub changes: Vec<Expr>,
     pub cases: Vec<Case>,
     /// Why the contract is taken on trust, if it is.
     pub assumed: Option<String>,
@@ -69,6 +75,15 @@ pub struct Loop {
     pub params: Vec<Param>,
     pub lets: Vec<Let>,
     pub keeps: Vec<Expr>,
+}
+
+/// What holds for every object of a type. Whoever gives one to a function, or
+/// returns one, makes sure of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Type {
+    pub at: Place,
+    pub name: String,
+    pub always: Vec<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +113,8 @@ pub enum Outcome {
     Returns(Expr),
     /// Any result, under this name, that meets the condition.
     Such(String, Expr),
+    /// It returns nothing, but this is true afterwards.
+    Leaves(Expr),
     Raises(String),
     /// The function returns, but the contract does not say what.
     Unspecified,
@@ -206,12 +223,14 @@ impl Item {
             Item::Define(d) => return d.uses(),
             Item::Contract(c) => {
                 c.lets.iter().for_each(|l| l.value.uses(&mut names));
-                c.requires.iter().for_each(|e| e.uses(&mut names));
+                c.requires.iter().chain(&c.changes).for_each(|e| e.uses(&mut names));
                 for case in &c.cases {
                     if let When::If(e) = &case.when {
                         e.uses(&mut names);
                     }
-                    if let Outcome::Returns(e) | Outcome::Such(_, e) = &case.outcome {
+                    if let Outcome::Returns(e) | Outcome::Such(_, e) | Outcome::Leaves(e) =
+                        &case.outcome
+                    {
                         e.uses(&mut names);
                     }
                 }
@@ -220,6 +239,7 @@ impl Item {
                 l.lets.iter().for_each(|l| l.value.uses(&mut names));
                 l.keeps.iter().for_each(|e| e.uses(&mut names));
             }
+            Item::Type(t) => t.always.iter().for_each(|e| e.uses(&mut names)),
         }
         names
     }

@@ -15,6 +15,7 @@ use stemma_spec::checked::Contract;
 use crate::check::Options;
 use crate::contract::Contracts;
 use crate::execute::programs_by_view;
+use crate::facts::Fact;
 
 /// The identity of this engine: a hash of its source code.
 pub const ENGINE: &str = env!("STEMMA_ENGINE");
@@ -29,6 +30,8 @@ pub fn engine() -> String {
 pub struct Needed {
     /// The functions whose contracts count.
     pub contracts: BTreeSet<String>,
+    /// The types whose rules count, by their name in the source.
+    pub types: BTreeSet<String>,
     /// The loops about which something is claimed: program and ID.
     pub loops: BTreeSet<(String, String)>,
 }
@@ -64,6 +67,7 @@ pub fn program(
         if let Some(contract) = contracts.get(name) {
             promise(&mut text, contract);
             needed.contracts.insert(name.to_string());
+            needed.types.extend(contract.types().into_iter().map(String::from));
             // Its signature and exceptions still matter.
             for p in package.programs.iter().filter(|p| p.instance == name) {
                 let params: Vec<_> = p.params.iter().map(|v| &v.ty).collect();
@@ -71,6 +75,16 @@ pub fn program(
             }
             if !own {
                 continue;
+            }
+        }
+        if own && !contracts.contains_key(name) {
+            if let Some(valid) = contracts.valid.get(name) {
+                writeln!(text, "for valid arguments").unwrap();
+                promise(&mut text, valid);
+                needed.types.extend(valid.types().into_iter().map(String::from));
+            }
+            if let Some(reason) = contracts.unclear.get(name) {
+                writeln!(text, "unclear {reason:?}").unwrap();
             }
         }
         let found = if own { Some(program) } else { programs.get(&(name, safety)).copied() };
@@ -98,6 +112,31 @@ pub fn program(
         }
     }
     (finish(text, package), needed)
+}
+
+/// The question that [`crate::facts::facts`] answers about one branch.
+pub fn fact(package: &Package, function: &Program, fact: &Fact, options: &Options) -> Hash {
+    let mut text = head("fact", package, options);
+    let programs = programs_by_view(package);
+    let safety = function.view != View::Contract;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut waiting: Vec<&str> = vec![&function.instance];
+    while let Some(name) = waiting.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        writeln!(text, "function {name:?}").unwrap();
+        let Some(p) = programs.get(&(name, safety)).copied() else { continue };
+        text += &canonical(package, p);
+        writeln!(text, "build {:?}", p.build_hash).unwrap();
+        for s in p.blocks.iter().flat_map(|b| &b.statements) {
+            if let StatementKind::Call { callee: Callee::Direct(callee), .. } = &s.kind {
+                waiting.push(callee);
+            }
+        }
+    }
+    writeln!(text, "{:?} {:?} {:?}", fact.path, fact.block, fact.never).unwrap();
+    finish(text, package)
 }
 
 /// The question that [`crate::contract::examine`] answers about a contract.

@@ -17,7 +17,7 @@ namespace {
 constexpr const char *usage =
     "usage: stemma-adapter-cpp describe\n"
     "       stemma-adapter-cpp ingest --config FILE --out FILE "
-    "[--listing FILE]\n"
+    "[--listing FILE] [--facts FILE --facts-out FILE]\n"
     "       stemma-adapter-cpp run --config FILE --program ID < ARGUMENTS\n"
     "       stemma-adapter-cpp replay --config FILE --counterexample FILE "
     "--out FILE\n";
@@ -58,19 +58,24 @@ int run(int count, char **arguments) {
   for (int i = 2; understood && i < count; i += 2)
     understood = options.emplace(arguments[i], arguments[i + 1]).second;
   const auto given = [&](const std::set<std::string> &needed,
-                         const std::string &optional = "") {
+                         const std::set<std::string> &optional = {}) {
     std::set<std::string> found;
     for (const auto &[option, value] : options)
-      if (option != optional)
+      if (!optional.contains(option))
         found.insert(option);
     return understood && found == needed;
   };
 
-  if (command == "ingest" && given({"--config", "--out"}, "--listing")) {
+  if (command == "ingest" &&
+      given({"--config", "--out"}, {"--listing", "--facts", "--facts-out"}) &&
+      options.contains("--facts") == options.contains("--facts-out")) {
     std::optional<std::filesystem::path> listing;
     if (const auto found = options.find("--listing"); found != options.end())
       listing = found->second;
-    stemma::ingest(options["--config"], options["--out"], listing);
+    std::optional<stemma::FactsFiles> facts;
+    if (options.contains("--facts"))
+      facts = {options["--facts"], options["--facts-out"]};
+    stemma::ingest(options["--config"], options["--out"], listing, facts);
   } else if (command == "run" && given({"--config", "--program"})) {
     stemma::run_program(options["--config"], options["--program"]);
   } else if (command == "replay" &&

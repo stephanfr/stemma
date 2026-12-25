@@ -58,6 +58,7 @@ A commit names one revision for each repository. `prove` asks only for what is n
 `stemma approve` shows the contract with every definition it uses, and asks. An approval covers exactly that text:
 
 - It lapses when the contract changes, or a definition it uses, directly or through others.
+- What always holds for a type (`type … always …`) is approved in the same way, by itself. The approval of a contract does not cover the rules of the types it mentions, and does not lapse with them. Its report names them.
 - It survives changes to comments and layout.
 - It survives changes to the prose beside it, but a note then says that the prose was reworded.
 - Someone may approve what they wrote themself. Reports say so.

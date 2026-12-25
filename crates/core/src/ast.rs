@@ -83,6 +83,49 @@ pub enum Type {
     Ref,
 }
 
+impl Type {
+    /// The bytes it takes in memory, if it can be there.
+    pub fn size(&self, package: &Package) -> Option<u64> {
+        match self {
+            Type::Bool => Some(1),
+            Type::Bv(width) if width % 8 == 0 => Some(u64::from(width / 8)),
+            Type::Ptr => Some(u64::from(package.header.pointer_width / 8)),
+            Type::Mem(size) => Some(u64::from(*size)),
+            Type::Rec(name) => {
+                package.types.iter().find(|t| t.name == *name)?.layout.map(|l| l.size)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type is or has a pointer.
+    pub fn holds_pointers(&self, package: &Package) -> bool {
+        match self {
+            Type::Ptr => true,
+            Type::Rec(name) => {
+                let def = package.types.iter().find(|t| t.name == *name);
+                def.is_some_and(|t| t.fields.iter().any(|f| f.ty.holds_pointers(package)))
+            }
+            Type::Seq(element) => element.holds_pointers(package),
+            _ => false,
+        }
+    }
+}
+
+impl TypeDef {
+    /// The fields that are for sure there: not those that share their bytes
+    /// with others, of which only one is.
+    pub fn sole_fields(&self, package: &Package) -> Vec<&Field> {
+        let span = |f: &Field| Some((f.offset?, f.offset? + f.ty.size(package)?));
+        let apart = |f: &&Field| {
+            let others = self.fields.iter().filter(|o| o.name != f.name);
+            let Some((start, end)) = span(f) else { return true };
+            others.filter_map(span).all(|(a, b)| b <= start || end <= a)
+        };
+        self.fields.iter().filter(apart).collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
     pub id: String,
@@ -168,6 +211,27 @@ pub struct Variable {
     pub name: String,
     pub ty: Type,
     pub source_name: Option<String>,
+    /// Only for pointers that a program is given.
+    pub refers: Option<Refers>,
+}
+
+/// What a pointer is known to refer to when the program starts. Callers have to
+/// prove it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refers {
+    pub ty: Type,
+    pub what: Referred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Referred {
+    /// A complete object of this type.
+    Object,
+    /// Memory for one that is not made yet.
+    Place,
+    /// The same, for the function's result. It shares no memory with anything
+    /// else that the function can reach.
+    Result,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

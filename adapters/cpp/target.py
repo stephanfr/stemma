@@ -5,6 +5,8 @@
     target.py compile-commands NAME --root DIR  write compile_commands.json
     target.py ir NAME --root DIR                the same, then compile each entry to IR
     target.py config NAME --root DIR            the same, and a configuration for `stemma ingest`
+    target.py release-config NAME --root DIR    the same for the flags of a release, for
+                                                `stemma facts export`; into build/release/NAME
     target.py history-config NAME --root DIR    a configuration for one commit of the
                                                 project, for `stemma anchors`
     target.py fetch-history NAME --root DIR     clone the projects with their history into DIR
@@ -92,7 +94,7 @@ def clang():
     return f"/usr/lib/llvm-{major}/bin/clang++"
 
 
-def compile_commands(target, root, out):
+def compile_commands(target, root, out, flags="checked"):
     project = (root / target["repository"]).resolve()
     sources = sorted(project.glob(target["sources"]))
     if not sources:
@@ -111,7 +113,7 @@ def compile_commands(target, root, out):
     for source in sources + headers:
         output = str(out / "obj" / source.relative_to(project)) + ".o"
         language = ["-x", "c++"] if source in headers else []
-        arguments = [clang(), *target["flags"], *include, *language, "-c", str(source), "-o", output]
+        arguments = [clang(), *target["flags"], *target[flags], *include, *language, "-c", str(source), "-o", output]
         commands.append(
             {"directory": str(project), "file": str(source), "output": output, "arguments": arguments}
         )
@@ -119,13 +121,15 @@ def compile_commands(target, root, out):
     (out / "compile_commands.json").write_text(json.dumps(commands, indent=2) + "\n")
 
 
-def config(target, root, out, may_fail=False):
+def config(target, root, out, may_fail=False, release=False):
     names = sorted(target["commits"], key=lambda name: name != target["repository"])
     roots = [
         {"name": name, "path": str(root / name), "revision": git(root / name, "rev-parse", "HEAD")}
         for name in names
     ]
     content = {"roots": roots, "compile_commands": str(out / "compile_commands.json")}
+    if release:
+        content["release"] = True
     if may_fail:
         # Old commits hold code that GCC accepted and Clang does not. An anchor in
         # a file that stops compiling counts as orphaned.
@@ -163,7 +167,8 @@ def compile_to_ir(out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["fetch", "compile-commands", "ir", "config", "history-config", "fetch-history"])
+    parser.add_argument("action", choices=["fetch", "compile-commands", "ir", "config", "release-config", "history-config",
+                                           "fetch-history"])
     parser.add_argument("name")
     parser.add_argument("--root", type=Path, required=True)
     options = parser.parse_args()
@@ -178,6 +183,10 @@ def main():
     if options.action == "fetch":
         fetch(target, root)
     check_commits(target, root)
+    if options.action == "release-config":
+        out = STEMMA / "build/release" / options.name
+        compile_commands(target, root, out, "release")
+        return config(target, root, out, release=True)
     if options.action != "fetch":
         compile_commands(target, root, out)
     if options.action == "ir":

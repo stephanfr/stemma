@@ -2,11 +2,13 @@
 
 #include <set>
 
+#include <llvm/ADT/STLExtras.h>
+
 #include "checks.h"
 
 namespace stemma {
 
-namespace ir = core::v0;
+namespace ir = core::v1;
 
 namespace {
 
@@ -48,8 +50,8 @@ void Programs::add(TranslatedFunction function,
     source = known->second;
   });
   std::string all = contents(function);
-  const auto [known, added] =
-      by_instance.try_emplace(function.info.instance, entries.size());
+  const auto [known, added] = by_instance.try_emplace(
+      {function.info.instance, function.program.view()}, entries.size());
   if (added) {
     entries.push_back({std::move(function), std::move(all)});
     return;
@@ -91,7 +93,8 @@ void Programs::finish(ir::Package &package) {
         for (const ir::Statement &s : block.statements())
           if (s.has_call() && s.call().direct() == instance && !source)
             source = s.source();
-      const auto found = by_instance.find(instance);
+      const auto found =
+          by_instance.find({instance, entry.function.program.view()});
       if (found == by_instance.end()) {
         if (!symbols.contains(wanted.symbol()))
           drop(entry, "cpp.undefined-callee",
@@ -120,6 +123,28 @@ void Programs::finish(ir::Package &package) {
              source);
     }
   }
+
+  // A gap is about a function, whatever the view. The program with checks says
+  // more about it, so one without never stands alone.
+  std::set<std::string> with_checks, released;
+  for (const Entry &entry : entries)
+    if (!entry.function.program.blocks().empty())
+      (entry.function.program.view() == ir::VIEW_SAFETY ? with_checks
+                                                        : released)
+          .insert(entry.function.info.instance);
+  const bool any_release = llvm::any_of(entries, [](const Entry &entry) {
+    return entry.function.program.view() == ir::VIEW_CONTRACT;
+  });
+  if (any_release)
+    release_left_out = llvm::count_if(with_checks, [&](const auto &instance) {
+      return !released.contains(instance);
+    });
+  std::erase_if(entries, [&](const Entry &entry) {
+    const TranslatedFunction &f = entry.function;
+    return !f.changed && f.program.view() == ir::VIEW_CONTRACT &&
+           (f.program.blocks().empty() ||
+            !with_checks.contains(f.info.instance));
+  });
 
   std::set<std::string> covered, declared;
   for (Entry &entry : entries)

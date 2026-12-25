@@ -39,7 +39,7 @@ pub fn decode(bytes: &[u8]) -> Result<Package> {
     // The decoder skips fields it does not know. Nothing may be dropped
     // silently, so compare lengths to find out whether it skipped any.
     if message.encoded_len() != bytes.len() {
-        return bad("it contains fields that format version 0 does not define");
+        return bad("it contains fields that format version 1 does not define");
     }
     package(message)
 }
@@ -183,7 +183,21 @@ fn raise(r: p::Raise) -> Result<Raise> {
 }
 
 fn variable(v: p::Variable) -> Result<Variable> {
-    Ok(Variable { name: v.name, ty: some_ty(v.r#type)?, source_name: optional(v.source_name) })
+    let refers = v.refers.map(|r| {
+        let what = match r.what() {
+            p::Referred::Object => Referred::Object,
+            p::Referred::Place => Referred::Place,
+            p::Referred::Result => Referred::Result,
+            p::Referred::Unspecified => return bad("missing or unknown kind of reference"),
+        };
+        Ok(Refers { ty: some_ty(r.r#type)?, what })
+    });
+    Ok(Variable {
+        name: v.name,
+        ty: some_ty(v.r#type)?,
+        source_name: optional(v.source_name),
+        refers: refers.transpose()?,
+    })
 }
 
 fn program(m: p::Program) -> Result<Program> {
@@ -531,6 +545,15 @@ fn variable_out(v: &Variable) -> p::Variable {
         name: v.name.clone(),
         r#type: Some(ty_out(&v.ty)),
         source_name: v.source_name.clone().unwrap_or_default(),
+        refers: v.refers.as_ref().map(|r| p::Refers {
+            r#type: Some(ty_out(&r.ty)),
+            what: match r.what {
+                Referred::Object => p::Referred::Object,
+                Referred::Place => p::Referred::Place,
+                Referred::Result => p::Referred::Result,
+            }
+            .into(),
+        }),
     }
 }
 

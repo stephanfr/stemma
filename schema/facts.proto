@@ -1,0 +1,70 @@
+// Facts files, format version 1. See docs/FACTS.md.
+//
+// What a release build may rely on: at some calls, branches inside of the
+// callee never go one way. `stemma facts export` writes these files and the
+// adapter's part of the build applies them.
+//
+// Indexes written as "index of" count from 1, so 0 always means "missing" and
+// is rejected. Numbers of blocks and instructions count from 0, in the order
+// the compiler first makes them.
+syntax = "proto3";
+
+package stemma.facts.v1;
+
+message Facts {
+  uint32 format_version = 1;
+  string target = 2;
+  bytes build_config_hash = 3;
+  repeated Code code = 4;
+  repeated Copy copies = 5;  // each after those that it calls
+  repeated Caller callers = 6;
+}
+
+// A function that some proof looked at. It counts only with this very code.
+message Code {
+  string instance = 1;
+  bytes build_hash = 2;
+  string name = 3;  // the linker's; filled in by the adapter
+}
+
+// A function that is copied, for calls from which some branches never go one
+// way. The original stays as it is.
+message Copy {
+  uint32 code = 1;  // index of the original
+  repeated Never never = 2;
+  repeated Call calls = 3;
+  // Filled in by the adapter:
+  string name = 4;
+  bytes build_hash = 5;  // of the copy; a build that makes another one drops it
+}
+
+// The condition at the end of a block never has a value.
+message Never {
+  string block = 1;
+  bool value = 2;
+  string source = 3;        // file, line and column
+  uint32 block_number = 4;  // filled in by the adapter
+}
+
+// A call that goes to a copy instead.
+message Call {
+  string block = 1;
+  uint32 statement = 2;
+  uint32 copy = 3;  // index of
+  string source = 4;
+  uint32 block_number = 5;        // filled in by the adapter
+  uint32 instruction_number = 6;  // filled in by the adapter
+}
+
+// A function in which calls are changed. That needs all code its proofs looked
+// at to be the same, its own too.
+message Caller {
+  uint32 code = 1;                // index of
+  repeated uint32 relies_on = 2;  // indexes of
+  repeated Call calls = 3;
+  // The names of the questions that were answered, for a person: one for each
+  // branch that a call leads to. A copy's own branches come first, then those
+  // of the calls in it.
+  repeated string proofs = 4;
+  bytes changed_hash = 5;  // of the result; filled in by the adapter
+}

@@ -194,9 +194,9 @@ contract seq_lt(a: uint32, b: uint32)
 | `requires expr` | What the caller must guarantee |
 | `when expr: …` / `otherwise: …` | One outcome per case |
 | `returns expr` | Constrains the return value |
-| `x = old x + …` | Relates the state after the call to the state before |
-| `nothing changes` | No caller-visible state is modified |
-| `always expr` | Type invariant: holds on entry to and exit from public functions |
+| `changes object` | What the function may change. Without it, no caller-visible state is modified |
+| `leaves expr` | Relates the state after the call to the state before, `old x` |
+| `always expr` | Type invariant: holds for every object that a function is given, returns or leaves behind |
 | `loop … keeps expr` | Loop invariant, attached to an anchored loop |
 | `assumed because "…"` | Contract taken on trust, with a mandatory reason |
 | `unspecified` | A deliberate gap, listed in every report |
@@ -494,7 +494,7 @@ uint8_t read(const Buf& b, size_t i) {
 
 **How it works**
 
-1. For each call site, the engine tries to prove which `when` case of the callee’s contract applies. Each result is a **fact**, stored as an ordinary proof.
+1. For each call site, the engine tries to prove which branches inside of the callee never go one way. Each result is a **fact**. [FACTS.md](FACTS.md) has the details.
 2. `stemma facts export` writes the usable facts for one code snapshot and build configuration to a file. The build reads that file, never the database.
 3. A Clang pass plugin, loaded with `-fpass-plugin`, runs before any other optimization. It clones the callee and folds the branches that the fact decides.
 4. It redirects only the proven call sites to the clone. The original keeps its check for everyone else, including function pointers and code outside the project.
@@ -505,7 +505,7 @@ uint8_t read(const Buf& b, size_t i) {
 - Apply a fact only if the starting IR of both caller and callee matches the `build_hash` that was proved. Otherwise do nothing.
 - Use only facts marked *proved*. By default, reject any fact whose basis, followed all the way down, includes an assumed contract.
 - Never use a fact about memory that hardware or another thread can change, such as a DMA buffer, unless the value was copied first.
-- Prove each clone equivalent to its original for the allowed inputs, using the machinery behind `stemma diff`.
+- Prove each clone equivalent to its original for the allowed inputs, by following both side by side. This needs no solver, and also covers pointers and loops, which `stemma diff` does not.
 - List every removed check in a build report, with its source line and proof.
 - Deleting the facts file must always give a correct, unoptimized-by-proof build.
 
@@ -598,9 +598,9 @@ Results: [M1-RESULTS.md](M1-RESULTS.md).
 
 ### M5: Memory, with IPv4 header parsing
 
-- [ ] Extend M4’s memory to writes through pointers that a function is given, several regions and aliasing
-- [ ] Type invariants
-- [ ] Contracts for the minimalstdlib code the parser calls
+- [x] Extend M4’s memory to writes through pointers that a function is given, several regions and aliasing
+- [x] Type invariants
+- [x] Contracts for the minimalstdlib code the parser calls
 
 **Accept when** the parser is proved free of the covered UB for every input buffer and length, and each accepted header satisfies its contract.
 
@@ -612,11 +612,11 @@ Once this passes, freeze Core format version 1. Later changes must add to it or 
 
 The first two items can start any time after M0, and the small demo any time after M3.
 
-- [ ] Clang release builds of minimalstdlib and minimaltcpip, covering linker scripts, runtime support library and inline assembly
+- [x] Clang release builds of minimalstdlib and minimaltcpip, covering linker scripts, runtime support library and inline assembly
 - [ ] Clang and GCC builds compared on tests, code size and speed, with GCC kept in CI until Clang matches
-- [ ] Small demo: remove one integer check at a proven call site and keep it at an unproven one
-- [ ] `stemma facts export`, the pass plugin, audit builds and the build report
-- [ ] Full demo on IPv4 parsing: validate the header once, then remove the later field checks that this makes redundant
+- [x] Small demo: remove one integer check at a proven call site and keep it at an unproven one
+- [x] `stemma facts export`, the pass plugin, audit builds and the build report
+- [x] Full demo on IPv4 parsing: validate the header once, then remove the later field checks that this makes redundant
 
 **Accept when** all of these hold:
 

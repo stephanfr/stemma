@@ -68,6 +68,19 @@ pub fn run_adapter(name: &str, config: &Path, out: &Path, listing: Option<&Path>
     if let Some(listing) = listing {
         command.arg("--listing").arg(listing);
     }
+    finish(name, command)
+}
+
+/// The same, but with the changes that facts allow. The adapter writes the
+/// facts again, with what it filled in.
+pub fn changed(name: &str, config: &Path, out: &Path, facts: &Path, made: &Path) -> Result<()> {
+    let mut command = adapter(name)?;
+    command.arg("ingest").arg("--config").arg(config).arg("--out").arg(out);
+    command.arg("--facts").arg(facts).arg("--facts-out").arg(made);
+    finish(name, command)
+}
+
+fn finish(name: &str, mut command: Command) -> Result<()> {
     let status = command.status().map_err(|e| format!("{name}: {e}"))?;
     match status.success() {
         true => Ok(()),

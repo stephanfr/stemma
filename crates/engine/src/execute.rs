@@ -11,14 +11,15 @@ use stemma_solver::z3::ast::{Bool, Int};
 use stemma_spec::checked::{Contract, Outcome};
 
 use crate::check::Options;
-use crate::contract::{Contracts, Scope};
+use crate::contract::{Contracts, Scope, valid_contents, valid_place};
 use crate::encode::{self, Term};
-use crate::interpret::{Site, payload, promise, statement_name};
+use crate::interpret::{Site, changed, payload, promise, statement_name};
 use crate::loops::Learned;
-use crate::memory::{Memory, Own};
-use crate::pointer::{Base, Pointer};
+use crate::memory::{Cell, Memory, Own, certain, never};
+use crate::pointer::{Base, Pointer, Way};
 use crate::symbols::Symbols;
 use crate::whole::Nat;
+use stemma_solver::{Answer, Query};
 
 /// Something the engine cannot handle, which makes the function unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,24 @@ pub enum What {
         /// Counted from 0.
         condition: usize,
     },
+    /// A call is given a valid object for a reference.
+    Object {
+        callee: String,
+        /// Counted from 0.
+        param: usize,
+    },
+    /// What a call is given keeps a rule of its type.
+    Rule {
+        callee: String,
+        /// Counted from 0, among those that the callee relies on.
+        rule: usize,
+    },
+    /// What the function returns or changes keeps a rule of its type. Counted
+    /// from 0, among those of its contract.
+    Kept(usize),
+    /// The function only writes to objects that its contract says it changes,
+    /// and leaves values in all their fields.
+    Changes,
     /// What is claimed about a loop holds each time it starts over.
     Claim {
         /// The loop's ID.
@@ -74,6 +93,8 @@ pub enum Free {
     Result(String),
     /// What the call raises.
     Raised(String),
+    /// An object that the call changes or makes.
+    Changed(String),
 }
 
 /// The ways a program can end, each with the condition for it.
@@ -123,6 +144,19 @@ pub struct Loose {
     pub claimed: bool,
 }
 
+/// A way out of a block that has two, and where the program was then.
+pub(crate) struct Branch {
+    /// The calls that lead there from the outermost program, each by its block
+    /// and statement.
+    pub path: Vec<(String, usize)>,
+    pub instance: String,
+    pub block: String,
+    pub source: u32,
+    /// When it is reached and the condition is false, and when it is true.
+    pub ways: [Bool; 2],
+    pub facts: usize,
+}
+
 pub struct Execution<'a> {
     pub symbols: &'a Symbols<'a>,
     pub(crate) options: &'a Options,
@@ -147,11 +181,19 @@ pub struct Execution<'a> {
     active: Vec<&'a str>,
     statements: usize,
     /// How many regions the program has made.
-    made: usize,
+    pub(crate) made: usize,
+    /// For code that is going to rely on the result: nothing is known but what
+    /// the program itself computes and tests. That an assertion was passed says
+    /// nothing, and memory that the program was given can change at any time.
+    /// The branches are noted.
+    pub(crate) wary: bool,
+    pub(crate) branches: Vec<Branch>,
+    /// All programs that were looked at.
+    pub(crate) inlined: BTreeSet<&'a str>,
 }
 
 /// To go back to an earlier point.
-pub(crate) struct Mark([usize; 6]);
+pub(crate) struct Mark([usize; 7]);
 
 #[derive(Clone)]
 pub(crate) struct State<'a> {
@@ -249,6 +291,9 @@ impl<'a> Execution<'a> {
             active: vec![],
             statements: 0,
             made: 0,
+            wary: false,
+            branches: vec![],
+            inlined: BTreeSet::new(),
         }
     }
 
@@ -260,19 +305,21 @@ impl<'a> Execution<'a> {
             self.assumptions.len(),
             self.loose.len(),
             self.made,
+            self.branches.len(),
         ])
     }
 
     /// Forgets what was found out since then. What the unknowns are is no
     /// matter of paths and stays.
     pub(crate) fn go_back(&mut self, mark: &Mark) {
-        let Mark([facts, obligations, choices, assumptions, loose, made]) = *mark;
+        let Mark([facts, obligations, choices, assumptions, loose, made, branches]) = *mark;
         self.facts.truncate(facts);
         self.obligations.truncate(obligations);
         self.choices.truncate(choices);
         self.assumptions.truncate(assumptions);
         self.loose.truncate(loose);
         self.made = made;
+        self.branches.truncate(branches);
     }
 
     pub fn run(
@@ -283,6 +330,7 @@ impl<'a> Execution<'a> {
         memory: Memory,
     ) -> Run<Exits> {
         self.active.push(&program.instance);
+        self.inlined.insert(&program.instance);
         let names = program.params.iter().map(|p| p.name.as_str());
         let variables = names.zip(args).collect();
         let start = State { when, variables, lost: BTreeSet::new(), raised: vec![], memory };
@@ -371,6 +419,10 @@ impl<'a> Execution<'a> {
                     });
                     state.set(target, value);
                 }
+                StatementKind::Assert { .. } if self.wary => {}
+                StatementKind::Assume { .. } if self.wary => {
+                    return Err(at("an assumption".into()));
+                }
                 StatementKind::Assert { condition, check } => {
                     let condition = eval(&state, condition)?.bool();
                     self.obligations.push(Obligation {
@@ -389,13 +441,20 @@ impl<'a> Execution<'a> {
                 }
                 StatementKind::Load { target, ty, pointer } => {
                     let pointer = eval(&state, pointer)?;
-                    let value = state.memory.load(pointer.pointer(), ty, symbols).map_err(at)?;
+                    let value = match self.wary && pointer.pointer().is_given() {
+                        true => Term::fresh("shared", ty, symbols).map_err(at)?,
+                        false => self.load(&state, pointer.pointer(), ty).map_err(at)?,
+                    };
                     state.set(target, value);
                 }
                 StatementKind::Store { ty, pointer, value } => {
                     let (pointer, value) = (eval(&state, pointer)?, eval(&state, value)?);
                     let pointer = pointer.pointer();
-                    state.memory.store(pointer, ty, &value, symbols).map_err(at)?;
+                    let when = state.when.clone();
+                    let surely = |b: &Bool| self.knows(&when, b);
+                    let stored = state.memory.store(pointer, ty, &value, symbols, &surely);
+                    stored.map_err(at)?;
+                    self.keeps_to_itself(&state.memory).map_err(at)?;
                 }
                 StatementKind::Alloc { target, size, align, .. } => {
                     let size = eval(&state, size)?;
@@ -406,9 +465,7 @@ impl<'a> Execution<'a> {
                     let Some(size) = known else {
                         return Err(at("memory of a size that is not constant".into()));
                     };
-                    let live = Bool::from_bool(true);
-                    let own = Own { size, align: *align, live, cells: Default::default() };
-                    state.memory.own.insert(self.made, own);
+                    state.memory.own.insert(self.made, Own::new(size, *align));
                     let pointer = Pointer::to(Base::Own(self.made));
                     state.set(target, Term::Ptr(pointer));
                     self.made += 1;
@@ -419,8 +476,26 @@ impl<'a> Execution<'a> {
                     let Term::Nat(count) = eval(&state, count)? else {
                         return Err(at("byte memory".into()));
                     };
-                    let copied = state.memory.copy(to.pointer(), from.pointer(), &count);
+                    let when = state.when.clone();
+                    let surely = |b: &Bool| self.knows(&when, b);
+                    // Each copy may find something else there.
+                    let there = match self.wary && from.pointer().is_given() {
+                        true => symbols.anything(&count).map_err(at)?,
+                        false => from.pointer().clone(),
+                    };
+                    let copied = state.memory.copy(to.pointer(), &there, &count, &surely);
                     copied.map_err(at)?;
+                    self.keeps_to_itself(&state.memory).map_err(at)?;
+                }
+                StatementKind::Fill { destination, byte, count } => {
+                    let to = eval(&state, destination)?;
+                    let (byte, count) = (eval(&state, byte)?, eval(&state, count)?);
+                    let (Term::Nat(byte), Term::Nat(count)) = (byte, count) else {
+                        return Err(at("byte memory".into()));
+                    };
+                    let when = state.when.clone();
+                    let surely = |b: &Bool| self.knows(&when, b);
+                    state.memory.fill(to.pointer(), &byte, &count, &surely).map_err(at)?;
                 }
                 StatementKind::Free { pointer } => {
                     let pointer = eval(&state, pointer)?;
@@ -529,6 +604,19 @@ impl<'a> Execution<'a> {
             EndingKind::Goto(next) => go(next, &Bool::from_bool(true)),
             EndingKind::If { condition, then, otherwise } => {
                 let condition = eval(&state, condition)?.bool();
+                if self.wary {
+                    self.branches.push(Branch {
+                        path: self.path.clone(),
+                        instance: program.instance.clone(),
+                        block: block.name.clone(),
+                        source,
+                        ways: [
+                            Bool::and(&[&state.when, &condition.not()]),
+                            Bool::and(&[&state.when, &condition]),
+                        ],
+                        facts: self.facts.len(),
+                    });
+                }
                 go(then, &condition);
                 go(otherwise, &condition.not());
             }
@@ -575,6 +663,71 @@ impl<'a> Execution<'a> {
         Ok(ways)
     }
 
+    /// Local variables that others can get to could change at any time too.
+    fn keeps_to_itself(&self, memory: &Memory) -> encode::Encoded<()> {
+        match self.wary && !memory.reached(vec![]).is_empty() {
+            true => Err("a pointer to a local variable that is stored elsewhere".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether an assertion that was passed on the way here says so.
+    fn knows(&self, when: &Bool, condition: &Bool) -> bool {
+        let known = when.implies(condition);
+        certain(condition) || self.facts.iter().rev().any(|f| *f == known)
+    }
+
+    fn load(&self, state: &State, pointer: &Pointer, ty: &Type) -> encode::Encoded<Term> {
+        let symbols = self.symbols;
+        let found = state.memory.load(pointer, ty, symbols)?;
+        let as_else = "bytes of a value that was stored as something else";
+        if certain(&found.strange) {
+            return Err(as_else.into());
+        }
+        // An arbitrary pointer could lead anywhere, even into this memory.
+        let is_pointer = *ty == Type::Ptr;
+        if is_pointer && !never(&found.strange) && !self.impossible(state, &found.strange) {
+            return Err(as_else.into());
+        }
+        if certain(&found.written) || (found.open && !is_pointer) {
+            return Ok(found.value);
+        }
+        let size = Int::from_u64(crate::memory::size_of(ty, symbols)?);
+        let written = state.memory.initialized(pointer, &size, symbols);
+        let live = state.memory.live(pointer);
+        if self.knows(&state.when, &written) && self.knows(&state.when, &live) {
+            return Ok(found.value);
+        }
+        if is_pointer {
+            return match self.impossible(state, &found.written.not()) {
+                true => Ok(found.value),
+                false => Err("a pointer that may not have a value".into()),
+            };
+        }
+        Ok(found.value.choose(&found.written, &Term::fresh("anything", ty, symbols)?))
+    }
+
+    /// Whether the solver can tell that this does not happen here.
+    fn impossible(&self, state: &State, condition: &Bool) -> bool {
+        let general = self.symbols.facts();
+        let all = general.iter().chain(&self.facts).chain([&state.when, condition]);
+        matches!(Query::new(all).ask(self.options.limits), Answer::Unsatisfiable)
+    }
+
+    fn oblige(&mut self, when: &Bool, holds: &Bool, what: What, (instance, source): (&str, u32)) {
+        if certain(holds) {
+            return;
+        }
+        self.obligations.push(Obligation {
+            fails: Bool::and(&[when, &holds.not()]),
+            facts: self.facts.len(),
+            what,
+            instance: instance.into(),
+            source,
+        });
+        self.facts.push(when.implies(holds));
+    }
+
     /// A call of a function with a contract. The code is not looked at, so a
     /// function may also call itself: if every call it makes keeps the contract,
     /// then so does it, whenever it returns.
@@ -584,28 +737,93 @@ impl<'a> Execution<'a> {
         args: Vec<Term>,
         when: &Bool,
         memory: Memory,
-        (instance, source): (&str, u32),
+        here: (&str, u32),
     ) -> encode::Encoded<Exits> {
-        if args.iter().any(points_to_own) {
-            let callee = &contract.function;
-            return Err(format!("a pointer to a local variable, given to {callee}"));
-        }
-        let mut scope = Scope::new(self.symbols, &args);
+        self.symbols.calling.set(true);
+        let exits = self.promise(contract, args, when, memory, here);
+        self.symbols.calling.set(false);
+        exits
+    }
+
+    fn promise(
+        &mut self,
+        contract: &Contract,
+        args: Vec<Term>,
+        when: &Bool,
+        before: Memory,
+        here: (&str, u32),
+    ) -> encode::Encoded<Exits> {
+        let symbols = self.symbols;
         let callee = &contract.instance;
         self.relies_on.insert(callee.clone());
+        for (param, (p, arg)) in contract.params.iter().zip(&args).enumerate() {
+            let Some(refers) = &p.refers else { continue };
+            let pointer = arg.pointer();
+            let mut there = valid_place(symbols, &before, pointer, &refers.ty)?;
+            if refers.what == Referred::Object {
+                let contents = valid_contents(symbols, &before, pointer, &refers.ty)?;
+                there = encode::all(&[there, contents]);
+            } else {
+                // The callee relies on being the only one who knows this place.
+                let [Way { base: Base::Own(n), .. }] = &pointer.ways[..] else {
+                    return Err(format!(
+                        "an object that {} makes elsewhere than in a local variable",
+                        contract.function
+                    ));
+                };
+                let others = args.iter().enumerate().filter(|(i, _)| *i != param);
+                let others = others.flat_map(|(_, a)| pointers(a)).collect();
+                if before.reached(others).contains(n) {
+                    return Err(format!(
+                        "a place for a new object that {} can also get to in another way",
+                        contract.function
+                    ));
+                }
+            }
+            self.oblige(when, &there, What::Object { callee: callee.clone(), param }, here);
+        }
+        let scope = Scope::new(symbols, &args).in_memory(&before, &before);
+        for (rule, r) in contract.given.iter().enumerate() {
+            let what = What::Rule { callee: callee.clone(), rule };
+            self.oblige(when, &scope.truth(&r.truth)?, what, here);
+        }
         for (condition, (_, t)) in contract.requires.iter().enumerate() {
+            let what = What::Requires { callee: callee.clone(), condition };
             let met = scope.truth(t)?;
             self.obligations.push(Obligation {
                 fails: Bool::and(&[when, &met.not()]),
                 facts: self.facts.len(),
-                what: What::Requires { callee: callee.clone(), condition },
-                instance: instance.into(),
-                source,
+                what,
+                instance: here.0.into(),
+                source: here.1,
             });
             self.facts.push(when.implies(&met));
         }
-        let result = Term::fresh("result", &contract.returns, self.symbols)?;
+
+        // Whatever the callee can change is now unknown.
+        let owns = before.reached(args.iter().flat_map(pointers).collect());
+        let mut after = before.clone();
+        for (n, (place, ty)) in changed(contract).into_iter().enumerate() {
+            let size = ty.size(symbols.package).ok_or("a change of something without a size")?;
+            let contents = symbols.contents("changed", size, owns.clone());
+            let start = contents.start.clone();
+            let mut pointer = Pointer::to(Base::Given(contents.clone()));
+            pointer.ways[0].offset = start.clone();
+            self.choices.push(Choice {
+                site: promise(&self.path, 1 + contract.cases.len() + n),
+                free: Free::Changed(callee.clone()),
+                value: Term::Ptr(pointer),
+                when: when.clone(),
+            });
+            let cell = Cell::kept(size, contents, start, None);
+            let place = scope.value(&place)?;
+            // It is a part of a valid object.
+            after.put(place.pointer(), &[(0, cell)], size, &|_| true)?;
+        }
+        let result = Term::fresh_or_own("result", &contract.returns, &owns, symbols)?;
+        let mut scope = Scope::new(symbols, &args).in_memory(&before, &after);
         scope.result = Some(&result);
+
         let mut raised = vec![];
         // When the contract leaves nothing open.
         let mut settled = vec![];
@@ -615,12 +833,12 @@ impl<'a> Execution<'a> {
                 Outcome::Unspecified => {}
                 Outcome::Such(t) => self.facts.push(applies.implies(&scope.truth(t)?)),
                 Outcome::Returns(v) => {
-                    self.facts.push(applies.implies(result.equals(&scope.value(v)?)));
+                    self.facts.push(applies.implies(&scope.is(v, &result)?));
                     settled.push(applies);
                 }
                 Outcome::Raises(kind) => {
-                    let ty = payload(self.symbols.package, callee, kind);
-                    let payload = Term::fresh("raised", ty, self.symbols)?;
+                    let ty = payload(symbols.package, callee, kind);
+                    let payload = Term::fresh("raised", ty, symbols)?;
                     self.choices.push(Choice {
                         site: promise(&self.path, i + 1),
                         free: Free::Raised(callee.clone()),
@@ -628,13 +846,12 @@ impl<'a> Execution<'a> {
                         when: applies.clone(),
                     });
                     settled.push(applies.clone());
-                    let memory = memory.clone();
                     raised.push(Raised {
                         when: applies,
                         kind: kind.clone(),
                         payload,
-                        memory,
-                        source,
+                        memory: after.clone(),
+                        source: here.1,
                     });
                 }
             }
@@ -650,7 +867,18 @@ impl<'a> Execution<'a> {
             let any: Vec<Bool> = raised.iter().map(|r| r.when.clone()).collect();
             returns = Bool::and(&[when, &Bool::or(&any).not()]);
         }
-        Ok(Exits { returned: Some((returns, result, memory)), raised })
+        for r in &contract.kept {
+            self.facts.push(returns.implies(&scope.truth(&r.truth)?));
+        }
+        for (p, arg) in contract.params.iter().zip(&args) {
+            if let Some(Refers { ty, what: Referred::Object }) = &p.refers {
+                let valid = valid_contents(symbols, &after, arg.pointer(), ty)?;
+                if !certain(&valid) {
+                    self.facts.push(when.implies(&valid));
+                }
+            }
+        }
+        Ok(Exits { returned: Some((returns, result, after)), raised })
     }
 
     /// Why a function has no program: the gap says it better than "missing".
@@ -672,11 +900,12 @@ impl<'a> Execution<'a> {
     }
 }
 
-fn points_to_own(term: &Term) -> bool {
+/// The pointers in a value.
+pub(crate) fn pointers(term: &Term) -> Vec<Pointer> {
     match term {
-        Term::Ptr(p) => p.ways.iter().any(|way| matches!(way.base, Base::Own(_))),
-        Term::Rec(_, fields) => fields.iter().any(|(_, t)| points_to_own(t)),
-        _ => false,
+        Term::Ptr(p) => vec![p.clone()],
+        Term::Rec(_, fields) => fields.iter().flat_map(|(_, t)| pointers(t)).collect(),
+        _ => vec![],
     }
 }
 
@@ -750,9 +979,11 @@ pub(crate) fn eval(state: &State, e: &Expr, symbols: &Symbols) -> encode::Encode
             match (op, &args[..]) {
                 (Op::Live, [Term::Ptr(p)]) => Term::Bool(memory.live(p)),
                 (Op::InBounds, [Term::Ptr(p), Term::Nat(n)]) => Term::Bool(memory.in_bounds(p, n)),
-                (Op::Aligned, [Term::Ptr(p), Term::Nat(n)]) => Term::Bool(memory.aligned(p, n)?),
+                (Op::Aligned, [Term::Ptr(p), Term::Nat(n)]) => {
+                    Term::Bool(memory.aligned(p, n, symbols)?)
+                }
                 (Op::Initialized, [Term::Ptr(p), Term::Nat(n)]) => {
-                    Term::Bool(memory.initialized(p, n, symbols)?)
+                    Term::Bool(memory.initialized(p, &n.value, symbols))
                 }
                 _ => encode::apply(*op, index, &args, symbols)
                     .ok_or_else(|| format!("operation {}", op.text()))?,

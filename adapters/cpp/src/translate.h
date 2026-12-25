@@ -33,17 +33,19 @@ struct FunctionInfo {
     std::string name;
     std::optional<SmallClass> small;
     bool in_memory = false;
+    /// What a pointer that is not one in the source refers to.
+    std::optional<core::v1::Refers> refers = std::nullopt;
   };
   std::vector<Parameter> parameters;
   std::optional<SmallClass> small_result;
   /// The loops written in the function, with their symbols.
   struct Loop {
     std::string id;
-    core::v0::Location location;
+    core::v1::Location location;
   };
   std::vector<Loop> loops;
   /// Where it is written, for code without debug information.
-  core::v0::Location location;
+  core::v1::Location location;
 };
 using FunctionInfos = std::map<std::string, FunctionInfo>;
 
@@ -52,7 +54,7 @@ class SourceMap {
 public:
   SourceMap(const clang::SourceManager &sources,
             const clang::LangOptions &language, FileNames &files,
-            std::vector<core::v0::SourceEntry> &entries)
+            std::vector<core::v1::SourceEntry> &entries)
       : sources(sources), language(language), files(files), entries(entries) {}
 
   /// The token at a place that debug information names.
@@ -61,15 +63,15 @@ public:
   /// The name that a file has in the package.
   std::string name(const llvm::DIFile *file) const;
   /// The nearest place for something the compiler made up.
-  uint32_t add(const core::v0::Location &location);
+  uint32_t add(const core::v1::Location &location);
 
 private:
-  uint32_t add(core::v0::Location location, bool synthesized);
+  uint32_t add(core::v1::Location location, bool synthesized);
 
   const clang::SourceManager &sources;
   const clang::LangOptions &language;
   FileNames &files;
-  std::vector<core::v0::SourceEntry> &entries;
+  std::vector<core::v1::SourceEntry> &entries;
   std::map<std::string, uint32_t> known;
 };
 
@@ -77,7 +79,7 @@ private:
 struct TranslatedFunction {
   FunctionInfo info;
   /// Without blocks if there are gaps.
-  core::v0::Program program;
+  core::v1::Program program;
   /// One for each reason. Their locations are indexes into the source map.
   struct Missing {
     std::string reason;
@@ -86,14 +88,26 @@ struct TranslatedFunction {
   };
   std::vector<Missing> gaps;
   /// The signatures the function's calls rely on, by instance.
-  std::map<std::string, core::v0::Declaration> callees;
+  std::map<std::string, core::v1::Declaration> callees;
+  /// Made by applying facts, so that it only exists in a release build.
+  bool changed = false;
+  /// Where things are in the IR, for `stemma facts`. Blocks by name, and calls
+  /// by block and statement. All numbers count from 0.
+  std::map<std::string, uint32_t> block_numbers;
+  std::map<std::pair<std::string, uint32_t>, std::pair<uint32_t, uint32_t>>
+      call_numbers;
 };
 
 /// Translates one function from IR made with `safety_flags`. C++ leaves cases
 /// undefined that Core defines, so every such case becomes an assertion at the
 /// operation itself. No value is therefore ever poison, and what has to be
 /// tracked is only whether a variable was given a value yet.
+///
+/// The contract view is translated from IR made without those flags, which is
+/// what a release build starts from. It has the same assertions, as far as the
+/// IR still shows what can go wrong.
 TranslatedFunction translate(const llvm::Function &function,
-                             const FunctionInfos &infos, SourceMap &sources);
+                             const FunctionInfos &infos, SourceMap &sources,
+                             core::v1::View view = core::v1::VIEW_SAFETY);
 
 } // namespace stemma

@@ -31,7 +31,7 @@ int main() {
   check(mkdtemp(name.data()) != nullptr, "create a directory");
   const fs::path directory = name;
 
-  stemma::core::v0::Package package;
+  stemma::core::v1::Package package;
   package.mutable_header()->set_language("c++");
   stemma::write_package(package, directory / "a.corepkg");
   stemma::write_package(package, directory / "b.corepkg");

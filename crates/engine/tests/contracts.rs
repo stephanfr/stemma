@@ -18,7 +18,7 @@ fn resolved(items: &[Item], package: &Package) -> Vec<Contract> {
     let definitions = Definitions::new(items).unwrap();
     let contracts = items.iter().filter_map(|item| match item {
         Item::Contract(c) => Some(contract(c, &definitions, package).unwrap()),
-        Item::Define(_) | Item::Loop(_) => None,
+        Item::Define(_) | Item::Loop(_) | Item::Type(_) => None,
     });
     contracts.flatten().collect()
 }

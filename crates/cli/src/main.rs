@@ -2,6 +2,7 @@ mod anchors;
 mod check;
 mod conformance;
 mod diff;
+mod facts;
 mod files;
 mod ingest;
 mod json;
@@ -39,6 +40,9 @@ enum Command {
     Check(check::Check),
     /// Prove that two versions of a function do the same, or show where they differ
     Diff(diff::Diff),
+    /// Tell a release build which checks it can leave out
+    #[command(subcommand)]
+    Facts(facts::FactsCommand),
     /// Test an adapter, which must pass before its proofs count
     Conformance(conformance::Conformance),
     /// Sign in to a server. The password is read from standard input
@@ -100,6 +104,7 @@ fn run(command: Command) -> Result {
         Command::Anchors(command) => command.run(),
         Command::Check(command) => command.run(),
         Command::Diff(command) => command.run(),
+        Command::Facts(command) => command.run(),
         Command::Conformance(command) => command.run(),
         Command::SignIn(command) => command.run(),
         Command::SignOut => remote::sign_out(),

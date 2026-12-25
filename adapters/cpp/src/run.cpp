@@ -194,7 +194,8 @@ void write_object(llvm::Module &module, llvm::Function &function,
 /// Reads records of arguments and writes records of results: a status, a value,
 /// whether the optimized code ended normally, and its value. In front of the
 /// arguments stand the buffers that they point to: how many, and for each its
-/// address, its size and its bytes.
+/// address, its size and its bytes. Behind the results stands what is in them
+/// after the first run, and after the optimized one. Both start with the same.
 constexpr const char *harness_text = R"(#define _GNU_SOURCE
 #include <setjmp.h>
 #include <signal.h>
@@ -246,19 +247,23 @@ int main(int count, char **files) {
   for (int i = 0; i < 5; ++i)
     sigaction(signals[i], &action, 0);
   if (@POINTERS@ &&
-      mmap((void *)@MEMORY@, @POINTERS@ * @PART@, PROT_READ | PROT_WRITE,
+      mmap((void *)@MEMORY@, 3 * @POINTERS@ * @PART@, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) !=
           (void *)@MEMORY@)
     return 4;
   /* No function here has a reason to run for long. */
   alarm(300);
 
+  static struct { char *at; uint64_t size; } given[@POINTERS@ + 1];
+  /* As they were, and after the first run. */
+  char *before = (char *)@MEMORY@ + @POINTERS@ * @PART@;
+  char *after = before + @POINTERS@ * @PART@;
   /* The last one is unused, so that a record is never empty. */
   static slot in[params + 1];
   static volatile slot out[4];
   uint64_t buffers;
   while (fread(&buffers, sizeof buffers, 1, from) == 1) {
-    for (; buffers; --buffers) {
+    for (uint64_t i = 0; i < buffers; ++i) {
       uint64_t about[2];
       if (fread(about, sizeof about, 1, from) != 1)
         return 2;
@@ -266,6 +271,9 @@ int main(int count, char **files) {
       memset(to - around, 0xaa, about[1] + 2 * around);
       if (fread(to, 1, about[1], from) != about[1])
         return 2;
+      given[i].at = to - around;
+      given[i].size = about[1] + 2 * around;
+      memcpy(before + i * @PART@, given[i].at, given[i].size);
     }
     if (fread(in, sizeof in, 1, from) != 1)
       return 2;
@@ -277,6 +285,10 @@ int main(int count, char **files) {
     } else {
       @CHECKED@;
       checking = 0;
+      for (uint64_t i = 0; i < buffers; ++i) {
+        memcpy(after + i * @PART@, given[i].at, given[i].size);
+        memcpy(given[i].at, before + i * @PART@, given[i].size);
+      }
       if (sigsetjmp(again, 0)) {
         out[2] = 1;
       } else {
@@ -285,6 +297,12 @@ int main(int count, char **files) {
     }
     if (fwrite((const void *)out, sizeof out, 1, to) != 1)
       return 2;
+    for (uint64_t i = 0; i < buffers; ++i) {
+      const uint64_t size = given[i].size - 2 * around;
+      if (fwrite(after + i * @PART@ + around, 1, size, to) != size ||
+          fwrite(given[i].at + around, 1, size, to) != size)
+        return 2;
+    }
   }
   return fclose(to) ? 2 : 0;
 }
@@ -396,9 +414,11 @@ bool is_reference(const Buffer &buffer, const Passed &param) {
          (!param.bytes || buffer.offset + param.bytes <= buffer.bytes.size());
 }
 
-/// For each line, whether the call can be made at all.
-std::string read_arguments(const Signature &signature,
-                           std::vector<bool> &possible) {
+/// For each line, how large the buffers are, or nothing if the call cannot be
+/// made at all.
+using Calls = std::vector<std::optional<std::vector<uint64_t>>>;
+
+std::string read_arguments(const Signature &signature, Calls &calls) {
   std::string records;
   std::string line;
   for (size_t number = 1; std::getline(std::cin, line); ++number) {
@@ -412,14 +432,15 @@ std::string read_arguments(const Signature &signature,
                   " arguments");
     std::string buffers, slots;
     bool callable = true;
-    uint64_t count = 0;
+    std::vector<uint64_t> sizes;
     // The buffer goes in front of the arguments, and its address into one.
     const auto pointer = [&](llvm::StringRef text) -> std::optional<uint64_t> {
       const auto buffer = read_buffer(text);
       if (!buffer || buffer->null)
         return buffer ? std::optional<uint64_t>(0) : std::nullopt;
       const uint64_t address =
-          memory + count++ * part + 2 * around + buffer->address;
+          memory + sizes.size() * part + 2 * around + buffer->address;
+      sizes.push_back(buffer->bytes.size());
       buffers += eight(address) + eight(buffer->bytes.size());
       for (const std::optional<uint8_t> &byte : buffer->bytes)
         buffers += static_cast<char>(byte.value_or(0xaa));
@@ -466,10 +487,10 @@ std::string read_arguments(const Signature &signature,
                     std::to_string(width) + " bits");
       slots += slot_bytes(value);
     }
-    possible.push_back(callable);
+    calls.push_back(callable ? std::optional(sizes) : std::nullopt);
     if (!callable)
       continue;
-    records += eight(count) + buffers + slots + std::string(slot, 0);
+    records += eight(sizes.size()) + buffers + slots + std::string(slot, 0);
   }
   return records;
 }
@@ -546,8 +567,8 @@ void run_program(const std::filesystem::path &config_file,
               messages) != 0)
     throw BadInput("cannot be run on its own:\n" + file_text(messages));
 
-  std::vector<bool> callable;
-  std::ofstream(in, std::ios::binary) << read_arguments(*signature, callable);
+  Calls calls;
+  std::ofstream(in, std::ios::binary) << read_arguments(*signature, calls);
 #ifdef __aarch64__
   const int status = execute(program, {in, out}, messages);
 #else
@@ -560,8 +581,8 @@ void run_program(const std::filesystem::path &config_file,
 
   const std::string results = file_text(out);
   size_t at = 0;
-  for (const bool called : callable) {
-    if (!called) {
+  for (const auto &sizes : calls) {
+    if (!sizes) {
       // As in any C++ code that made the call.
       llvm::outs() << llvm::json::Value(llvm::json::Object{
                           {"trapped", llvm::json::Array(checks_of_trap(22))}})
@@ -594,6 +615,22 @@ void run_program(const std::filesystem::path &config_file,
         line["optimized"] = other;
     }
     at += 4 * slot;
+    llvm::json::Array memory, other;
+    for (const uint64_t size : *sizes) {
+      const auto bytes = [&](size_t from) {
+        std::vector<std::string> all;
+        for (const char byte : llvm::StringRef(results).substr(at + from, size))
+          all.push_back(std::to_string(static_cast<uint8_t>(byte)));
+        return "[" + llvm::join(all, ",") + "]";
+      };
+      memory.push_back(bytes(0));
+      other.push_back(bytes(size));
+      at += 2 * size;
+    }
+    if (line.get("returned") && !sizes->empty()) {
+      line["memory"] = std::move(memory);
+      line["optimized_memory"] = std::move(other);
+    }
     llvm::outs() << llvm::json::Value(std::move(line)) << "\n";
   }
 }

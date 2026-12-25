@@ -1,10 +1,12 @@
 # The spec language
 
-Contracts and definitions stand in the chapters of a document, in code blocks marked `stemma`. The text around them is ordinary Markdown. `docs/chapters/sequence-numbers.md` is an example, and `docs/chapters/internet-checksum.md` one with loops and memory.
+Contracts and definitions stand in the chapters of a document, in code blocks marked `stemma`. The text around them is ordinary Markdown. `docs/chapters/sequence-numbers.md` is an example, `docs/chapters/internet-checksum.md` one with loops and memory, and `docs/chapters/ipv4-header.md` one with objects and rules for types.
 
 ```text
-stemma check PACKAGE --spec CHAPTER.md [--spec OTHER.md] [FUNCTION]
+stemma check PACKAGE --spec CHAPTER.md [--spec OTHER.md] [FUNCTION | --contracts]
 ```
+
+Without a function, everything in the package is checked. `--contracts` checks only the functions with contracts, and what they rely on.
 
 ## Definitions
 
@@ -33,6 +35,7 @@ The function's name is written as in its own language, with everything around it
 | --- | --- |
 | `let name = value` | A name for use below |
 | `requires condition` | What the caller must guarantee. The proof of the function may rely on it, and every call has to show it |
+| `changes object` | What the function may change, apart from its own memory. Several are separated by commas. Without this line, it changes nothing |
 | `when condition: outcome` | One case. Exactly one case must apply to each input; the tool proves this |
 | `otherwise: outcome` | All inputs that no `when` covers. Comes last |
 | an outcome on its own | The only case |
@@ -42,6 +45,7 @@ The function's name is written as in its own language, with everything around it
 | --- | --- |
 | `returns value` | It returns exactly this |
 | `returns some r where condition` | It returns something that meets the condition. `r` stands for the result there, and callers know no more than that |
+| `leaves condition` | It returns nothing, but this is true afterwards. `old x` is what `x` was before the call |
 | `raises Name` | It ends with this exception or panic, by the name the adapter gives it |
 | `unspecified` | It returns, but callers may not rely on what. Listed in each report |
 
@@ -56,12 +60,13 @@ An exception in any other case refutes the contract. Nothing is said about wheth
 | `==` `!=` `<` `<=` `>` `>=` | Comparison. `0 < x <= y` compares each with the next |
 | `and` `or` `not` | In the order `not`, `and`, `or`; use parentheses if in doubt |
 | `object.field` | A field of an object |
+| `p + n`, `p - n`, `p == q` | A pointer moved by `n` bytes, and whether two pointers are the same |
 | `a div 2` `a mod 2` | Division by a constant above 0. The remainder is never negative, so `-1 div 2` is −1 |
 | `if c then a else b` | One of two values |
 | `sum of f(k) for 0 <= k < n` | A sum. It is 0 if the range is empty |
 | `#` | Starts a comment |
 
-Types are `bool`, `int` for a number of any size, `uint32`, `int32` and other widths, and the names of types in the code. A definition can also take a `sequence of uint8`.
+Types are `bool`, `int` for a number of any size, `uint32`, `int32` and other widths, `pointer`, and the names of types in the code. A definition can also take a `sequence of uint8`.
 
 Two rules prevent silent mistakes:
 
@@ -84,11 +89,49 @@ contract minimaltcpip::internet_checksum(bytes: byte_view)
 | `memory(p, n)` | The `n` bytes at the pointer `p`, as a `sequence of uint8` |
 | `size(data)` | The number of bytes |
 | `data[i]` | The byte at `i`, counted from 0. **It is 0 if `i` is outside of the sequence** |
-| `readable(p, n)` | There are `n` bytes at `p`, they still exist, and all have been written. If `n` is 0, `p` can be anything. Stands only after `requires`, by itself or joined to others with `and` |
+| `readable(p, n)` | There are `n` bytes at `p`, they still exist, and all have been written. If `n` is 0, `p` can be anything. Stands only after `requires` or `always`, by itself or joined to others with `and` |
+| `apart(p, m, q, n)` | The `m` bytes at `p` and the `n` bytes at `q` have none in common |
 
-A function that is given a pointer needs a contract, since nothing else says what is there. The number of bytes may be a field without a sign, which is read as unsigned.
+Two pointers can lead to the same bytes unless the contract says `apart`.
+
+A function that is given a pointer needs a contract, or a rule for the type that holds the pointer, since nothing else says what is there. The number of bytes may be a field without a sign, which is read as unsigned.
 
 `data[i]` outside of the sequence says nothing about the code: every byte that the code reads has to be there, which is checked separately.
+
+## Objects in memory
+
+```text
+contract Counter::add(this, other: const Counter&)
+  changes this
+  leaves uint32(this.count) == uint32(uint32(old this.count) + uint32(old other.count))
+```
+
+A parameter that is a reference stands for the object it refers to, and `this` for the object that a member function belongs to. `this` is written without a type.
+
+- A contract always requires that a reference refers to an existing object of its type, at a suitable address, whose fields all have values. This is not written down, and every call has to show it. Fields that share their bytes with others, and arrays, are left out: nothing says that they have values.
+- While a constructor runs there is no object yet, only the place for one. So its `this` has no values that the contract could use, except after `leaves`.
+- Two references of suitable types can refer to the same object. In `Counter::add` above, `other` can be `this`, which is why it says `old other.count`.
+- After `leaves`, a parameter without `old` means what is there after the call.
+- `changes` is a promise about everything else. A function that also changes something it does not name is refuted, and callers may rely on the rest staying as it was.
+
+## What always holds for a type
+
+```text
+type minimaltcpip::byte_view
+  always readable(data_, length_)
+```
+
+This holds for each object of the type that a function is given, returns or leaves behind, also when the object is a field of another one. Functions may rely on it, and have to make sure of it. The names are the fields of the type, and `type` takes the rest of the line as its name.
+
+- The rule can be broken for a while inside a function, but not at a call that is given the object, and not at the end.
+- Whoever approves a contract does not approve these rules with it. Each has an approval of its own, and a report on a proof names the rules it relied on.
+- One type has its rules in one place.
+
+## Functions without a contract
+
+A function that takes only numbers, references, and types whose pointers have a rule is checked even without a contract. *Proved* then means that nothing goes wrong **for valid arguments**: references to existing objects with values, for which the rules of their types hold. Each report says so.
+
+If such a function is refuted, that is often no bug: it may count on something that is written nowhere, for example that an index is small enough. A contract or a rule for the type says it.
 
 ## Loops
 
@@ -103,6 +146,8 @@ loop 1 of minimaltcpip::checksum_finish(sum: uint32)
 - A name stands for the variable of the code as it is at that moment. Its type is needed, as in `uint32(i)`, unless it is a parameter. `old x` is what the parameter `x` was when the function was called.
 - `let` works as in a contract, and stands before `keeps`.
 - Simple facts need not be written: that a counter stays within its bounds, or remains even.
+
+A loop that writes to memory which the function was given is *unsupported* so far.
 
 A claim about a loop is a step of a proof, not a promise. Nobody approves it, and callers never see it. A wrong one is refuted, and one that is too weak leaves the function *unknown*. Without any claim, a function that needs one is *unsupported*.
 

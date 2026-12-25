@@ -29,16 +29,25 @@ struct Config {
   std::set<std::string> may_fail;
   /// Leave out the programs, which halves the work.
   bool symbols_only = false;
+  /// Add the code that a release build starts from, for `stemma facts`.
+  bool release = false;
 };
 
 llvm::json::Value read_json(const std::string &path);
 Config read_config(const std::string &path);
+
+/// The changes to make to a release build, and where to write them again with
+/// what only the compiled code tells.
+struct FactsFiles {
+  std::filesystem::path in, out;
+};
 
 /// Compiles the files a configuration names and writes one package, and a
 /// listing if asked. The same input gives the same files, whatever the
 /// directory, the time or the number of threads.
 void ingest(const std::filesystem::path &config,
             const std::filesystem::path &package,
-            const std::optional<std::filesystem::path> &listing);
+            const std::optional<std::filesystem::path> &listing,
+            const std::optional<FactsFiles> &facts = std::nullopt);
 
 } // namespace stemma

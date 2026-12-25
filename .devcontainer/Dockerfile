@@ -15,7 +15,7 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/usr/lib/postgresql/18/bin:$PATH
 
 FROM core AS dev
-RUN /opt/stemma/tools/install-tools.sh cpp
+RUN /opt/stemma/tools/install-tools.sh cpp release
 COPY --from=protobuf /opt/protobuf /opt/protobuf
 ENV PATH=/opt/protobuf/bin:/usr/lib/llvm-23/bin:$PATH \
     CMAKE_PREFIX_PATH=/opt/protobuf:/usr/lib/llvm-23

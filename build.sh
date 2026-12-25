@@ -6,6 +6,7 @@
 #   ./build.sh cpp      the C++ adapter, and its exchange of packages with Rust
 #   ./build.sh targets  compile and ingest the verified projects; downloads them once
 #   ./build.sh history  replay their git history and report how anchors fare
+#   ./build.sh release  release builds of the projects, without checks that are proved needless
 #
 # Tools come from the dev container, or from tools/install-tools.sh.
 set -euo pipefail
@@ -38,14 +39,19 @@ core() {
     cargo test --locked --workspace
 }
 
+adapter() {
+  local llvm="/usr/lib/llvm-$LLVM_MAJOR"
+  cmake -S adapters/cpp -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" -DCMAKE_PREFIX_PATH="/opt/protobuf;$llvm"
+  cmake --build build/cpp
+}
+
 cpp() {
   step "C++: format, build, tests"
   local llvm="/usr/lib/llvm-$LLVM_MAJOR/bin"
   "$llvm/clang-format" --dry-run --Werror \
-    $(find adapters/cpp -name '*.cpp' -o -name '*.h')
-  cmake -S adapters/cpp -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER="$llvm/clang++" -DCMAKE_PREFIX_PATH="/opt/protobuf;/usr/lib/llvm-$LLVM_MAJOR"
-  cmake --build build/cpp
+    $(find adapters/cpp adapters/cpp-opt -name '*.cpp' -o -name '*.h')
+  adapter
   ctest --test-dir build/cpp --output-on-failure
 
   step "C++ writes a package, Rust reads it"
@@ -59,15 +65,33 @@ cpp() {
   step "Conformance suite, check, replay and diff, on the corpus"
   cargo build --locked --quiet --release --bin stemma
   adapters/cpp/test/check_test.py target/release/stemma "$PWD/build/cpp/stemma-adapter-cpp" "$llvm/clang++" 1000000
+
+  step "Facts for release builds, on a small file"
+  adapters/cpp-opt/test/facts_test.py target/release/stemma build/cpp "$llvm/clang++"
 }
 
-# Every contract in a chapter about minimaltcpip is proved: so many of them.
-proved_chapter() {
-  local out=build/targets/minimaltcpip
-  { target/release/stemma check --cross-check --spec "docs/chapters/$1.md" \
+# Every contract in some chapters about minimaltcpip is proved: so many of them.
+proved_chapters() {
+  local out=build/targets/minimaltcpip wanted=$1 specs=()
+  shift
+  for chapter in "$@"; do specs+=(--spec "docs/chapters/$chapter.md"); done
+  { target/release/stemma check --cross-check --contracts "${specs[@]}" \
     "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
-  [ "$(grep -c '^proved ' "$out/contracts.txt")" = "$2" ]
+  [ "$(grep -c '^proved ' "$out/contracts.txt")" = "$wanted" ]
   ! grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"
+}
+
+# A chapter that is wrong on purpose is refuted: the change, the chapter, the
+# function, and other chapters that it needs.
+wrong_chapter() {
+  local out=build/targets/minimaltcpip change=$1 chapter=docs/chapters/$2.md function=$3 specs=()
+  shift 3
+  for other in "$@"; do specs+=(--spec "docs/chapters/$other.md"); done
+  sed "$change" "$chapter" >"$out/wrong.md"
+  if cmp -s "$chapter" "$out/wrong.md"; then return 1; fi
+  { target/release/stemma check --cross-check --contracts --spec "$out/wrong.md" "${specs[@]}" \
+    "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } >"$out/contracts.txt"
+  grep "^refuted .*$function" "$out/contracts.txt"
 }
 
 targets() {
@@ -83,21 +107,21 @@ targets() {
       --config "$out/ingest.json" --out "$out/$name.corepkg" --listing "$out/$name.listing"
     target/release/stemma show --coverage --at-least 95 \
       --package "$out/$name.corepkg" --listing "$out/$name.listing"
-    # Most functions are unsupported until M5, so only the count of the others
-    # says something. None may be refuted or unknown.
-    { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } |
-      tee "$out/check.txt"
-    grep -q ' proved, 0 refuted, 0 unknown, ' "$out/check.txt"
+    # A function that takes objects is checked for all valid ones, and often
+    # needs a contract to say more. No other may be refuted or unknown.
+    { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/check.txt"
+    tail -1 "$out/check.txt"
+    awk '/^(refuted|unknown) / { getline next_line
+           if (next_line !~ /has no contract, so this is about all valid/) { print; bad = 1 } }
+         END { exit bad }' "$out/check.txt"
     if [ "$name" = minimaltcpip ]; then
       # The chapters are about this code, so each of their contracts is proved.
-      proved_chapter sequence-numbers 5
-      proved_chapter internet-checksum 3
-      # Padding with a one instead of a zero is a wrong chapter, and refuted.
-      sed 's/ else 0)$/ else 1)/' docs/chapters/internet-checksum.md >"$out/wrong.md"
-      if cmp -s docs/chapters/internet-checksum.md "$out/wrong.md"; then return 1; fi
-      { target/release/stemma check --cross-check --spec "$out/wrong.md" \
-        "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/contracts.txt"
-      grep '^refuted .*checksum_add' "$out/contracts.txt"
+      proved_chapters 5 sequence-numbers
+      proved_chapters 7 ipv4-header internet-checksum
+      # Padding with a one instead of a zero.
+      wrong_chapter 's/ else 0)$/ else 1)/' internet-checksum checksum_add
+      # The time to live is one byte further on.
+      wrong_chapter 's/ttl_) == data\[8\]/ttl_) == data[7]/' ipv4-header ipv4_header::parse internet-checksum
     fi
   done
 }
@@ -118,9 +142,45 @@ history() {
   done
 }
 
+release() {
+  step "Release builds: facts about the verified projects"
+  adapter >/dev/null
+  cargo build --locked --quiet --release --bin stemma
+  local name out suites=adapters/cpp-opt/test/suites.py
+  for name in minimalstdlib minimaltcpip; do
+    out="build/release/$name" specs=()
+    adapters/cpp/target.py fetch "$name" --root build/checkouts
+    adapters/cpp/target.py release-config "$name" --root build/checkouts
+    if [ "$name" = minimaltcpip ]; then
+      for chapter in sequence-numbers ipv4-header internet-checksum; do
+        specs+=(--spec "docs/chapters/$chapter.md")
+      done
+    fi
+    target/release/stemma facts export --adapter build/cpp/stemma-adapter-cpp \
+      --config "$out/ingest.json" --out "$out/facts" --work "$out/work" "${specs[@]}" >"$out/facts.txt"
+    grep -E '^[0-9]+ (functions|branches) ' "$out/facts.txt"
+  done
+  grep -q '^in _ZN12minimaltcpip11ipv4_header5parseENS_9byte_viewE$' build/release/minimaltcpip/facts.txt
+
+  step "Release builds: the projects' own tests, with Clang and GCC"
+  # Nothing is decided in minimalstdlib, so its audit build is the plain one.
+  for name in minimalstdlib minimaltcpip; do
+    "$suites" "$name" --root build/checkouts --compiler gcc
+    "$suites" "$name" --root build/checkouts --compiler clang --facts "build/release/$name/facts" --audit
+  done
+  "$suites" minimaltcpip --root build/checkouts --compiler clang
+  "$suites" minimaltcpip --root build/checkouts --compiler clang --facts build/release/minimaltcpip/facts
+  target/release/stemma facts report --facts build/release/minimaltcpip/facts \
+    build/release/minimaltcpip/clang-facts/reports >build/release/minimaltcpip/report.txt
+  tail -2 build/release/minimaltcpip/report.txt
+
+  step "Release builds: the IPv4 parser"
+  adapters/cpp-opt/test/ipv4_demo.py --root build/checkouts --facts build/release/minimaltcpip/facts
+}
+
 case "${1:-all}" in
-  all) core; cpp; targets; history ;;
-  core | cpp | targets | history) "$1" ;;
-  *) sed -n '2,10p' "$0"; exit 1 ;;
+  all) core; cpp; targets; history; release ;;
+  core | cpp | targets | history | release) "$1" ;;
+  *) sed -n '2,11p' "$0"; exit 1 ;;
 esac
 step "All checks passed"

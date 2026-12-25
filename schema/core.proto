@@ -1,11 +1,11 @@
-// Core packages, format version 0. See docs/CORE.md.
+// Core packages, format version 1. See docs/CORE.md.
 //
 // Reading rules that Protocol Buffers cannot express are enforced by
 // crates/core. Indexes written as @n or `gap n` count from 1, so 0 always
 // means "missing" and is rejected.
 syntax = "proto3";
 
-package stemma.core.v0;
+package stemma.core.v1;
 
 message Package {
   Header header = 1;
@@ -156,6 +156,22 @@ message Variable {
   string name = 1;
   Type type = 2;
   string source_name = 3;  // empty if the source has no name for it
+  Refers refers = 4;       // only for pointers that a program is given
+}
+
+// What a pointer is known to refer to when the program starts. Callers have to
+// prove it.
+message Refers {
+  Type type = 1;
+  Referred what = 2;
+}
+
+enum Referred {
+  REFERRED_UNSPECIFIED = 0;
+  REFERRED_OBJECT = 1;  // a complete object of this type
+  REFERRED_PLACE = 2;   // memory for one that is not made yet
+  REFERRED_RESULT = 3;  // the same, for the function's result: it shares no
+                        // memory with anything else the function can reach
 }
 
 message Block {

@@ -660,7 +660,7 @@ fn direct_dependencies(state: &State, formals: &[Formal]) -> Vec<(Hash, Uuid)> {
         for (name, arguments) in f.item.uses() {
             let defines = |d: &&Formal| match &d.item {
                 Item::Define(d) => d.name == name && d.params.len() == arguments,
-                Item::Contract(_) | Item::Loop(_) => false,
+                Item::Contract(_) | Item::Loop(_) | Item::Type(_) => false,
             };
             if let Some(d) = formals.iter().find(defines) {
                 all.push((state[&f.id].hash, d.id));

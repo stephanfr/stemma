@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use stemma_core::ast::Package;
 use stemma_engine::contract::{Fault, Problem, examine};
-use stemma_engine::{Contracts, Options};
-use stemma_spec::checked::Loop;
+use stemma_engine::{Contracts, Options, shown};
+use stemma_spec::checked::{Loop, Rule};
 use stemma_spec::set::Set;
 use stemma_spec::syntax::Item;
 use stemma_spec::{Place, chapter};
@@ -39,9 +39,15 @@ impl Specs {
     }
 
     pub fn by_instance(&self) -> Contracts<'_> {
-        let contracts: Contracts =
-            self.0.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
-        contracts.with_loops(self.0.loops.iter().map(|(_, l)| l))
+        Contracts::of(&self.0)
+    }
+
+    /// The place of a rule of a type.
+    pub fn rule(&self, rule: &Rule) -> String {
+        match self.0.place(rule) {
+            Some((file, at)) => format!("{file}:{}:{}", at.line, at.column),
+            None => rule.ty.clone(),
+        }
     }
 
     /// The place of something that is claimed about a loop.
@@ -81,8 +87,12 @@ impl Specs {
                 };
                 println!("{}: {}: {text}", self.place(&c.instance, at), c.function);
                 if let Some(values) = example {
-                    let named = c.params.iter().zip(values);
-                    let named: Vec<_> = named.map(|(p, v)| format!("{} = {v}", p.name)).collect();
+                    let params = c.params.iter().map(|p| (p.name.as_str(), p.refers.as_ref()));
+                    let params: Vec<_> = params.collect();
+                    let shown = shown(package, &params, &values);
+                    let named = params.iter().zip(shown);
+                    let named: Vec<_> =
+                        named.filter_map(|(p, v)| Some(format!("{} = {}", p.0, v?))).collect();
                     println!("    for {}", named.join(", "));
                 }
             }
