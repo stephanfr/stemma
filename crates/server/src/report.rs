@@ -7,7 +7,8 @@ use serde_json::{Value as Json, json};
 use stemma_core::ast::{Package, Program, SymbolKind};
 use stemma_engine::places;
 use stemma_spec::checked::{Contract, Outcome};
-use stemma_store::items::{Body, Formal};
+use stemma_spec::syntax::Item;
+use stemma_store::items::Formal;
 use stemma_store::proofs::{Approvals, Job, Proof, Status};
 use stemma_store::{Hash, hex};
 use uuid::Uuid;
@@ -110,7 +111,7 @@ impl Report {
             entry.lines = vec![message.clone()];
         }
         for f in &project.formals {
-            if matches!(f.item, stemma_spec::syntax::Item::Contract(_)) {
+            if !matches!(f.item, Item::Define(_)) {
                 report.contracts.entry(f.id).or_insert_with(|| ItemReport {
                     verdict: Verdict::Unchecked,
                     lines: vec!["There is no code to check it against.".into()],
@@ -143,7 +144,10 @@ impl Report {
                 "text": text_of(project, f.id),
                 "uses": project.closures[&f.id].definitions.iter().map(Uuid::to_string)
                     .collect::<Vec<_>>(),
-                "name": f.item.name(),
+                "name": match &f.item {
+                    Item::Loop(l) => format!("loop {} of {}", l.number, l.function),
+                    other => other.name().to_string(),
+                },
                 "place": place_of(f),
                 "closure": hex(&project.closures[&f.id].hash),
                 "verdict": known.map(|k| k.verdict.name()),
@@ -164,10 +168,7 @@ impl Report {
 }
 
 fn text_of(project: &Project, item: Uuid) -> &str {
-    match &project.head.state[&item].body {
-        Body::Definition(text) | Body::Contract(text) | Body::Prose(text) => text,
-        Body::Chapter(_) => "",
-    }
+    project.head.state[&item].body.formal().unwrap_or("")
 }
 
 fn empty() -> ItemReport {
@@ -314,6 +315,18 @@ impl View<'_> {
             entry.lines.dedup();
             entry.code.dedup();
         }
+        // A claim about a loop is a part of the proof of its function.
+        for (item, l) in &self.unit.set.loops {
+            let entry = report.contracts.entry(*item).or_insert_with(empty);
+            let functions = report.functions[first..].iter().take(own.len());
+            for f in functions.filter(|f| f.instance == l.instance) {
+                entry.verdict = entry.verdict.min(f.verdict);
+                entry.lines.extend(f.lines.clone());
+                entry.code.push((f.signature.clone(), f.place.clone()));
+            }
+            entry.lines.dedup();
+            entry.code.dedup();
+        }
         for (item, _, function) in &self.unit.set.untranslated {
             let entry = report.contracts.entry(*item).or_insert_with(empty);
             entry.verdict = entry.verdict.min(Verdict::Unsupported);
@@ -440,6 +453,20 @@ impl View<'_> {
                 let n = what["condition"].as_u64().unwrap_or(0) as usize;
                 let there = spec(callee, &|c| Some(c.requires.get(n)?.0.line));
                 format!("the call meets what {} requires", there.as_deref().unwrap_or(callee))
+            } else if let (Some(instance), Some(id)) =
+                (what["loop"][0].as_str(), what["loop"][1].as_str())
+            {
+                let n = what["claim"].as_u64().unwrap_or(0) as usize;
+                let mut loops = self.unit.set.loops.iter();
+                if let Some((item, l)) = loops.find(|(_, l)| l.instance == instance && l.id == id)
+                    && let Some((claim, _)) = l.keeps.get(n)
+                {
+                    let chapter = self.project.formal(*item).map_or("?", |f| &f.chapter);
+                    at = format!("{chapter}:{}", claim.line);
+                }
+                let first = what["first"] == true;
+                let when = if first { "when the loop begins" } else { "each time around" };
+                format!("the claim about the loop holds {when}")
             } else {
                 let n = what["case"].as_u64().unwrap_or(0) as usize;
                 let case = spec(&program.instance, &|c| Some(c.cases.get(n)?.at.line));

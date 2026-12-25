@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use stemma_core::ast::Package;
 use stemma_engine::contract::{Fault, Problem, examine};
 use stemma_engine::{Contracts, Options};
+use stemma_spec::checked::Loop;
 use stemma_spec::set::Set;
 use stemma_spec::syntax::Item;
 use stemma_spec::{Place, chapter};
@@ -38,7 +39,17 @@ impl Specs {
     }
 
     pub fn by_instance(&self) -> Contracts<'_> {
-        self.0.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect()
+        let contracts: Contracts =
+            self.0.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
+        contracts.with_loops(self.0.loops.iter().map(|(_, l)| l))
+    }
+
+    /// The place of something that is claimed about a loop.
+    pub fn claim(&self, instance: &str, id: &str, claim: usize) -> String {
+        let one = |l: &Loop| l.instance == instance && l.id == id;
+        let (file, l) = self.0.loops.iter().find(|(_, l)| one(l)).expect("it was claimed");
+        let at = l.keeps[claim].0;
+        format!("{file}:{}:{}", at.line, at.column)
     }
 
     pub fn place(&self, instance: &str, at: Place) -> String {

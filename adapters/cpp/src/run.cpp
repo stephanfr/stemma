@@ -18,6 +18,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
 
+#include "arguments.h"
 #include "checks.h"
 #include "classes.h"
 #include "ingest.h"
@@ -34,8 +35,13 @@ constexpr unsigned slot = 16;
 struct Passed {
   /// In bits. A result of width 0 is `void`.
   unsigned width = 0;
-  /// Set if the integer carries a class.
-  std::optional<SmallClass> small;
+  /// Set if one or two registers carry a class.
+  std::optional<SmallClass> small = std::nullopt;
+  bool pointer = false;
+  /// What C++ checks where a reference is made: whether it can be null, how it
+  /// is aligned, and how many bytes it needs. A bad one never gets passed.
+  bool never_null = false;
+  uint64_t align = 1, bytes = 0;
 };
 
 struct Signature {
@@ -61,7 +67,19 @@ private:
   llvm::SmallString<128> path;
 };
 
-std::string harness_type(unsigned width) {
+/// Where the memory is that pointers point to. Each has a part of its own.
+constexpr uint64_t memory = uint64_t{1} << 37, part = uint64_t{1} << 20;
+/// Bytes with a known value on both sides of a buffer.
+constexpr uint64_t around = 256;
+constexpr unsigned most_pointers = 32;
+
+/// The harness's name for the signal of a wild pointer.
+constexpr uint64_t crash = 1000;
+
+std::string harness_type(const Passed &passed) {
+  if (passed.small)
+    return passed.small->size > 64 ? "pair" : "uint64_t";
+  const unsigned width = passed.width;
   if (width == 1)
     return "_Bool";
   if (width == 128)
@@ -76,26 +94,40 @@ Signature signature_of(const clang::FunctionDecl *declared,
                        const llvm::Function &function) {
   Signature result;
   const Passing passed = declared ? passing(*declared, function) : Passing();
-  const auto width = [](const llvm::Type &type) {
-    if (!type.isIntegerTy())
-      throw BadInput("cannot be run: a parameter or its result is not an "
-                     "integer");
-    return type.getIntegerBitWidth();
-  };
   // A class fills the low bits of a register, whatever width Clang gives it.
   const auto one = [&](const llvm::Type &type,
                        const std::optional<clang::QualType> &small) -> Passed {
-    if (small)
-      return {64, small_class(*small, declared->getASTContext())};
-    return {width(type), std::nullopt};
+    if (small) {
+      const auto fields = small_class(*small, declared->getASTContext());
+      return {fields->size > 64 ? 128u : 64u, fields};
+    }
+    if (type.isPointerTy())
+      return {64, std::nullopt, true};
+    if (!type.isIntegerTy())
+      throw BadInput("cannot be run: a parameter or its result is neither an "
+                     "integer nor a pointer");
+    return {type.getIntegerBitWidth()};
   };
-  for (const llvm::Argument &a : function.args())
-    result.params.push_back(
-        one(*a.getType(), a.getArgNo() < passed.parameters.size()
-                              ? passed.parameters[a.getArgNo()].small
-                              : std::nullopt));
+  if (function.arg_size() != passed.parameters.size())
+    throw BadInput("cannot be run: its parameters are not those of the source");
+  for (const llvm::Argument &a : function.args()) {
+    if (a.hasStructRetAttr() || passed.parameters[a.getArgNo()].in_memory)
+      throw BadInput("cannot be run: it takes or returns a class in memory");
+    Passed param = one(*a.getType(), passed.parameters[a.getArgNo()].small);
+    if (param.pointer) {
+      param.never_null = a.hasNonNullAttr();
+      param.align = a.getParamAlign().valueOrOne().value();
+      param.bytes = a.getDereferenceableBytes();
+    }
+    result.params.push_back(std::move(param));
+  }
   if (!function.getReturnType()->isVoidTy())
     result.result = one(*function.getReturnType(), passed.result);
+  const auto points = [](const SmallClass::Field &f) { return f.pointer; };
+  if (result.result.pointer ||
+      (result.result.small &&
+       llvm::any_of(result.result.small->fields, points)))
+    throw BadInput("cannot be run: it returns a pointer");
   return result;
 }
 
@@ -160,20 +192,27 @@ void write_object(llvm::Module &module, llvm::Function &function,
 }
 
 /// Reads records of arguments and writes records of results: a status, a value,
-/// whether the optimized code ended normally, and its value.
+/// whether the optimized code ended normally, and its value. In front of the
+/// arguments stand the buffers that they point to: how many, and for each its
+/// address, its size and its bytes.
 constexpr const char *harness_text = R"(#define _GNU_SOURCE
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 typedef unsigned __int128 slot;
-enum { params = @COUNT@ };
+typedef struct { uint64_t words[2]; } pair;
+enum { params = @COUNT@, around = @AROUND@ };
 @RESULT@ stemma_checked(@PARAMS@);
 @RESULT@ stemma_optimized(@PARAMS@);
+
+static pair apart(slot s) { return (pair){{(uint64_t)s, (uint64_t)(s >> 64)}}; }
+static slot joined(pair p) { return p.words[0] | (slot)p.words[1] << 64; }
 
 static sigjmp_buf again;
 static volatile int checking;
@@ -185,9 +224,12 @@ static void trapped(int signal, siginfo_t *info, void *context) {
     uint32_t code = 0;
     if (signal == SIGTRAP)
       code = *(uint32_t *)((ucontext_t *)context)->uc_mcontext.pc;
-    if ((code & 0xffe0001f) != 0xd4200000 || (code >> 13 & 0xff) != 0x55)
+    if (signal == SIGSEGV || signal == SIGBUS)
+      trap = @CRASH@;
+    else if ((code & 0xffe0001f) == 0xd4200000 && (code >> 13 & 0xff) == 0x55)
+      trap = code >> 5 & 0xff;
+    else
       _exit(3);
-    trap = code >> 5 & 0xff;
   }
   siglongjmp(again, 1);
 }
@@ -203,11 +245,30 @@ int main(int count, char **files) {
   int signals[] = {SIGTRAP, SIGILL, SIGSEGV, SIGBUS, SIGFPE};
   for (int i = 0; i < 5; ++i)
     sigaction(signals[i], &action, 0);
+  if (@POINTERS@ &&
+      mmap((void *)@MEMORY@, @POINTERS@ * @PART@, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) !=
+          (void *)@MEMORY@)
+    return 4;
+  /* No function here has a reason to run for long. */
+  alarm(300);
 
   /* The last one is unused, so that a record is never empty. */
   static slot in[params + 1];
   static volatile slot out[4];
-  while (fread(in, sizeof in, 1, from) == 1) {
+  uint64_t buffers;
+  while (fread(&buffers, sizeof buffers, 1, from) == 1) {
+    for (; buffers; --buffers) {
+      uint64_t about[2];
+      if (fread(about, sizeof about, 1, from) != 1)
+        return 2;
+      char *to = (char *)about[0];
+      memset(to - around, 0xaa, about[1] + 2 * around);
+      if (fread(to, 1, about[1], from) != about[1])
+        return 2;
+    }
+    if (fread(in, sizeof in, 1, from) != 1)
+      return 2;
     out[0] = out[1] = out[2] = out[3] = 0;
     checking = 1;
     if (sigsetjmp(again, 0)) {
@@ -229,24 +290,46 @@ int main(int count, char **files) {
 }
 )";
 
+unsigned pointers(const Signature &signature) {
+  unsigned count = 0;
+  for (const Passed &param : signature.params) {
+    count += param.pointer;
+    if (param.small)
+      count += static_cast<unsigned>(llvm::count_if(
+          param.small->fields,
+          [](const SmallClass::Field &field) { return field.pointer; }));
+  }
+  if (count > most_pointers)
+    throw BadInput("cannot be run: it has too many pointers");
+  return count;
+}
+
 std::string harness(const Signature &signature) {
   std::string params, args;
   for (size_t i = 0; i < signature.params.size(); ++i) {
-    const std::string type = harness_type(signature.params[i].width);
+    const std::string type = harness_type(signature.params[i]);
     const std::string comma = i ? ", " : "";
     params += comma + type;
-    args += comma + "(" + type + ")in[" + std::to_string(i) + "]";
+    args += comma + (type == "pair" ? "apart(" : "(" + type + ")(") + "in[" +
+            std::to_string(i) + "])";
   }
+  const std::string result =
+      signature.result.width ? harness_type(signature.result) : "void";
   const auto call = [&](const char *target, const char *name) {
-    return (signature.result.width ? std::string(target) + " = " : "") + name +
-           "(" + args + ")";
+    const std::string made = std::string(name) + "(" + args + ")";
+    return result == "void"   ? made
+           : result == "pair" ? std::string(target) + " = joined(" + made + ")"
+                              : std::string(target) + " = " + made;
   };
   std::string text = harness_text;
   for (const auto &[from, to] : std::map<std::string, std::string>{
            {"@COUNT@", std::to_string(signature.params.size())},
-           {"@RESULT@", signature.result.width
-                            ? harness_type(signature.result.width)
-                            : "void"},
+           {"@RESULT@", result},
+           {"@AROUND@", std::to_string(around)},
+           {"@CRASH@", std::to_string(crash)},
+           {"@MEMORY@", std::to_string(memory) + "u"},
+           {"@PART@", std::to_string(part) + "u"},
+           {"@POINTERS@", std::to_string(pointers(signature))},
            {"@PARAMS@", params.empty() ? "void" : params},
            {"@CHECKED@", call("out[1]", "stemma_checked")},
            {"@OPTIMIZED@", call("out[3]", "stemma_optimized")}})
@@ -264,6 +347,13 @@ int execute(const std::string &program, std::vector<std::string> arguments,
   const std::vector<llvm::StringRef> all(arguments.begin(), arguments.end());
   return llvm::sys::ExecuteAndWait(*path, all, std::nullopt,
                                    {std::nullopt, std::nullopt, errors});
+}
+
+std::string eight(uint64_t value) {
+  std::string bytes;
+  for (unsigned i = 0; i < 8; ++i)
+    bytes += static_cast<char>(value >> (8 * i));
+  return bytes;
 }
 
 std::string slot_bytes(const llvm::APInt &value) {
@@ -299,7 +389,16 @@ std::string shown(const llvm::APInt &value, const Passed &passed) {
   return llvm::toString(value, 10, false);
 }
 
-std::string read_arguments(const Signature &signature) {
+bool is_reference(const Buffer &buffer, const Passed &param) {
+  if (buffer.null)
+    return !param.never_null && !param.bytes;
+  return (buffer.address + buffer.offset) % param.align == 0 &&
+         (!param.bytes || buffer.offset + param.bytes <= buffer.bytes.size());
+}
+
+/// For each line, whether the call can be made at all.
+std::string read_arguments(const Signature &signature,
+                           std::vector<bool> &possible) {
   std::string records;
   std::string line;
   for (size_t number = 1; std::getline(std::cin, line); ++number) {
@@ -311,6 +410,21 @@ std::string read_arguments(const Signature &signature) {
     if (words.size() != signature.params.size())
       throw wrong("needs " + std::to_string(signature.params.size()) +
                   " arguments");
+    std::string buffers, slots;
+    bool callable = true;
+    uint64_t count = 0;
+    // The buffer goes in front of the arguments, and its address into one.
+    const auto pointer = [&](llvm::StringRef text) -> std::optional<uint64_t> {
+      const auto buffer = read_buffer(text);
+      if (!buffer || buffer->null)
+        return buffer ? std::optional<uint64_t>(0) : std::nullopt;
+      const uint64_t address =
+          memory + count++ * part + 2 * around + buffer->address;
+      buffers += eight(address) + eight(buffer->bytes.size());
+      for (const std::optional<uint8_t> &byte : buffer->bytes)
+        buffers += static_cast<char>(byte.value_or(0xaa));
+      return address + buffer->offset;
+    };
     for (size_t i = 0; i < words.size(); ++i) {
       const Passed &param = signature.params[i];
       const unsigned width = param.width;
@@ -323,27 +437,39 @@ std::string read_arguments(const Signature &signature) {
       if (param.small) {
         // Bits outside the fields mean nothing. Ones show if they are used.
         value.setLowBits(width);
-        llvm::StringRef text = words[i];
-        llvm::SmallVector<llvm::StringRef, 8> fields;
-        const bool braces = text.consume_front("{") && text.consume_back("}");
-        text.split(fields, ',');
-        if (!braces || fields.size() != param.small->fields.size())
+        const auto fields = read_fields(words[i]);
+        if (!fields || fields->size() != param.small->fields.size())
           throw wrong("`" + words[i].str() + "` does not fit the class");
-        for (size_t n = 0; n < fields.size(); ++n) {
+        for (size_t n = 0; n < fields->size(); ++n) {
           const SmallClass::Field &field = param.small->fields[n];
-          llvm::APInt part(slot * 8, 0);
-          if (!number(fields[n], field.width, part))
+          llvm::APInt held(slot * 8, 0);
+          if (field.pointer) {
+            const auto address = pointer((*fields)[n]);
+            if (!address)
+              throw wrong("`" + (*fields)[n].str() + "` is not a pointer");
+            held = *address;
+          } else if (!number((*fields)[n], field.width, held)) {
             throw wrong("`" + words[i].str() + "` does not fit the class");
-          value.insertBits(part.zextOrTrunc(field.width), field.offset);
+          }
+          value.insertBits(held.zextOrTrunc(field.width), field.offset);
         }
+      } else if (param.pointer) {
+        const auto address = pointer(words[i]);
+        if (!address)
+          throw wrong("`" + words[i].str() + "` is not a pointer");
+        value = *address;
+        callable &= is_reference(*read_buffer(words[i]), param);
       } else if (width == 1 && (words[i] == "true" || words[i] == "false"))
         value = words[i] == "true";
       else if (width == 1 || !number(words[i], width, value))
         throw wrong("`" + words[i].str() + "` is not a value of " +
                     std::to_string(width) + " bits");
-      records += slot_bytes(value);
+      slots += slot_bytes(value);
     }
-    records += std::string(slot, 0);
+    possible.push_back(callable);
+    if (!callable)
+      continue;
+    records += eight(count) + buffers + slots + std::string(slot, 0);
   }
   return records;
 }
@@ -420,7 +546,8 @@ void run_program(const std::filesystem::path &config_file,
               messages) != 0)
     throw BadInput("cannot be run on its own:\n" + file_text(messages));
 
-  std::ofstream(in, std::ios::binary) << read_arguments(*signature);
+  std::vector<bool> callable;
+  std::ofstream(in, std::ios::binary) << read_arguments(*signature, callable);
 #ifdef __aarch64__
   const int status = execute(program, {in, out}, messages);
 #else
@@ -432,7 +559,17 @@ void run_program(const std::filesystem::path &config_file,
                              file_text(messages));
 
   const std::string results = file_text(out);
-  for (size_t at = 0; at + 4 * slot <= results.size(); at += 4 * slot) {
+  size_t at = 0;
+  for (const bool called : callable) {
+    if (!called) {
+      // As in any C++ code that made the call.
+      llvm::outs() << llvm::json::Value(llvm::json::Object{
+                          {"trapped", llvm::json::Array(checks_of_trap(22))}})
+                   << "\n";
+      continue;
+    }
+    if (at + 4 * slot > results.size())
+      break;
     const auto field = [&](size_t n) {
       return slot_value(results.data() + at + n * slot);
     };
@@ -442,7 +579,9 @@ void run_program(const std::filesystem::path &config_file,
       llvm::json::Array possible;
       for (const std::string &check : checks_of_trap(trap))
         possible.push_back(check);
-      if (possible.empty())
+      if (trap == crash)
+        possible.push_back("a crash");
+      else if (possible.empty())
         possible.push_back("trap " + std::to_string(trap));
       line["trapped"] = std::move(possible);
     } else {
@@ -454,6 +593,7 @@ void run_program(const std::filesystem::path &config_file,
                other != returned)
         line["optimized"] = other;
     }
+    at += 4 * slot;
     llvm::outs() << llvm::json::Value(std::move(line)) << "\n";
   }
 }

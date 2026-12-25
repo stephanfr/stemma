@@ -9,14 +9,16 @@
 
 namespace stemma {
 
-/// A class that holds nothing but integers and fits in one register. Clang
-/// passes and returns such a class as one integer, in the byte order of memory.
-/// Its bits outside the fields have no defined value.
+/// A class that holds nothing but integers and pointers and fits in two
+/// registers. Clang passes and returns such a class as one integer, a pair of
+/// them, or a pointer, in the byte order of memory. Its bits outside the fields
+/// have no defined value.
 struct SmallClass {
   struct Field {
     std::string name;
     /// In bits.
     unsigned offset, width;
+    bool pointer;
   };
   /// The name of its record type in the package.
   std::string type;
@@ -34,6 +36,8 @@ struct Passing {
   struct Parameter {
     std::string name;
     std::optional<clang::QualType> small;
+    /// It is a class, and what is passed is where the caller has put a copy.
+    bool in_memory = false;
   };
   /// One for each parameter of the compiled function, or none if they do not
   /// match those in the source.

@@ -34,6 +34,19 @@ private:
   i32 value;
 };
 
+// Two registers.
+struct Wide {
+  i32 a, b, c;
+};
+// Classes with pointers, as views of memory have them.
+struct Window {
+  const u8 *data;
+  u64 length;
+};
+struct Handle {
+  const i32 *at;
+};
+
 namespace broken {
 
 i32 average(i32 a, i32 b) { return (a + b) / 2; }
@@ -168,6 +181,117 @@ i32 half_set(i32 a) {
   Range r;
   r.begin = a;
   return r.end;
+}
+
+// Variables in memory, and pointers to them.
+
+i32 end_of(Range r) {
+  const Range *p = &r;
+  return p->end + p->begin;
+}
+
+i32 newer(i32 a) {
+  Range r;
+  Range *p = &r;
+  p->begin = a;
+  // The other one was forgotten.
+  return p->end;
+}
+
+i32 or_nothing(i32 a) {
+  const i32 *p = a > 0 ? &a : nullptr;
+  return *p;
+}
+
+i32 after_scope(i32 a) {
+  const i32 *p;
+  {
+    i32 b = a;
+    p = &b;
+  }
+  return *p;
+}
+
+i32 last_of(i32 a, i32 b) {
+  const i32 pair[2] = {a, b};
+  const i32 *p = pair;
+  return p[2];
+}
+
+bool past_end(u8 n) {
+  const i32 pair[2] = {n, n};
+  const i32 *p = pair;
+  return p + (n & 3) != nullptr;
+}
+
+bool place_in(u8 i) {
+  const i32 many[5] = {i, i, i, i, i};
+  return &many[i & 7] != nullptr;
+}
+
+bool halves(u32 a) {
+  const u8 *bytes = reinterpret_cast<const u8 *>(&a);
+  const u16 &half = *reinterpret_cast<const u16 *>(bytes + 1);
+  return &half != nullptr;
+}
+
+void add_one(i32 &a) { a += 1; }
+i32 through_reference(i32 a) {
+  add_one(a);
+  return a;
+}
+
+u8 first(Window w) { return w.data[0]; }
+u8 through_class(u8 a) {
+  const Window w{&a, 1};
+  return first({w.data + 1, w.length});
+}
+
+Handle handle(const i32 *p) { return {p}; }
+i32 through_handle(i32 a) {
+  const Handle h = handle(nullptr);
+  return *h.at;
+}
+
+i32 total_of(Wide w) { return w.a + w.b + w.c; }
+Wide make_wide(i32 a) { return {a, a, a}; }
+i32 through_wide(i16 a) { return total_of(make_wide(a * 65536)); }
+
+// Loops.
+
+i32 count_to(i32 n) {
+  i32 i = 2147483645;
+  while (i <= n)
+    ++i;
+  return i;
+}
+
+u8 share_of(u8 n) {
+  u8 i = 255;
+  do
+    ++i;
+  while (i < n);
+  return 100 / i;
+}
+
+i32 nested(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i)
+    for (u8 j = 0; j < i; ++j)
+      last = 2147483646 + i + j;
+  return last;
+}
+
+// The variable is a new one each time around.
+i32 newest(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i) {
+    i32 found;
+    if (i == 0)
+      found = i;
+    last = found;
+  }
+  return last;
 }
 
 } // namespace broken
@@ -338,12 +462,121 @@ i32 half_set(i32 a) {
   return copy.end;
 }
 
+// Variables in memory, and pointers to them.
+
+i32 end_of(Range r) {
+  const Range *p = &r;
+  return p->end;
+}
+
+i32 newer(i32 a) {
+  Range r;
+  Range *p = &r;
+  p->begin = a;
+  p->end = a;
+  return p->end;
+}
+
+i32 or_nothing(i32 a) {
+  const i32 *p = a > 0 ? &a : nullptr;
+  return p ? *p : 0;
+}
+
+i32 after_scope(i32 a) {
+  const i32 *p;
+  i32 b = a;
+  p = &b;
+  return *p;
+}
+
+i32 last_of(i32 a, i32 b) {
+  const i32 pair[2] = {a, b};
+  const i32 *p = pair;
+  return p[1];
+}
+
+bool past_end(u8 n) {
+  const i32 pair[2] = {n, n};
+  const i32 *p = pair;
+  return p + (n & 1) != nullptr;
+}
+
+bool place_in(u8 i) {
+  const i32 many[5] = {i, i, i, i, i};
+  return &many[i & 3] != nullptr;
+}
+
+bool halves(u32 a) {
+  const u8 *bytes = reinterpret_cast<const u8 *>(&a);
+  const u16 &half = *reinterpret_cast<const u16 *>(bytes + 2);
+  return &half != nullptr;
+}
+
+void add_one(i32 &a) { a ^= 1; }
+i32 through_reference(i32 a) {
+  add_one(a);
+  return a;
+}
+
+u8 first(Window w) { return w.data[0]; }
+u8 through_class(u8 a) {
+  const Window w{&a, 1};
+  return first({w.data + 0, w.length});
+}
+
+Handle handle(const i32 *p) { return {p}; }
+i32 through_handle(i32 a) {
+  const Handle h = handle(&a);
+  return *h.at;
+}
+
+i32 total_of(Wide w) { return w.a + w.b + w.c; }
+Wide make_wide(i32 a) { return {a, a, a}; }
+i32 through_wide(i16 a) { return total_of(make_wide(a)); }
+
+// Loops.
+
+i32 count_to(i32 n) {
+  i32 i = 2147483645;
+  while (i < n)
+    ++i;
+  return i;
+}
+
+u8 share_of(u8 n) {
+  u8 i = 0;
+  do
+    ++i;
+  while (i < n);
+  return 100 / i;
+}
+
+i32 nested(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i)
+    for (u8 j = 0; j < i; ++j)
+      last = 2147483392 + (j < 128 ? j : 0);
+  return last;
+}
+
+// The variable is a new one each time around.
+i32 newest(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i) {
+    i32 found;
+    found = i;
+    last = found;
+  }
+  return last;
+}
+
 } // namespace fixed
 
 // Code that is right but uses what the translation does not cover. It must be
 // reported as such, and never as proved.
 namespace unsupported {
 
+// This is true only because of how small `n` is, and nobody says so.
 i32 loop(u8 n) {
   i32 sum = 0;
   while (n > 0)
@@ -351,6 +584,7 @@ i32 loop(u8 n) {
   return sum;
 }
 
+// Nobody says what is there.
 i32 pointer(const i32 *p) { return p ? *p : 0; }
 
 i32 array(u8 i) {
@@ -370,11 +604,6 @@ Range partly_set(i32 a) {
     r.begin = a;
   r.end = a;
   return r;
-}
-
-i32 reached_by_pointer(Range r) {
-  const Range *p = &r;
-  return p->end;
 }
 
 i32 floating(i32 a) { return static_cast<i32>(a * 0.5); }
@@ -412,8 +641,17 @@ i32 other(u32 a) { return a ? __builtin_clz(a) : 32; }
 
 [[gnu::weak]] i32 replaceable(i32 a) { return a; }
 
+i32 jumps_back(u8 n) {
+again:
+  if (n > 9) {
+    n -= 9;
+    goto again;
+  }
+  return n;
+}
+
 // A caller of something unsupported.
-i32 through(u8 n) { return loop(n); }
+i32 through(u8 n) { return jumps_back(n); }
 
 i32 recursive(u8 n) { return n == 0 ? 0 : recursive(n - 1); }
 

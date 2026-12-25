@@ -8,13 +8,16 @@ use crate::Place;
 pub enum Item {
     Define(Define),
     Contract(Contract),
+    Loop(Loop),
 }
 
 impl Item {
+    /// For a loop, that of its function.
     pub fn name(&self) -> &str {
         match self {
             Item::Define(d) => &d.name,
             Item::Contract(c) => &c.function,
+            Item::Loop(l) => &l.function,
         }
     }
 
@@ -22,6 +25,7 @@ impl Item {
         match self {
             Item::Define(d) => d.at,
             Item::Contract(c) => c.at,
+            Item::Loop(l) => l.at,
         }
     }
 }
@@ -55,6 +59,18 @@ pub struct Contract {
     pub assumed: Option<String>,
 }
 
+/// What stays true each time a loop starts over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loop {
+    pub at: Place,
+    /// Counted from 1, in the order written.
+    pub number: u32,
+    pub function: String,
+    pub params: Vec<Param>,
+    pub lets: Vec<Let>,
+    pub keeps: Vec<Expr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Let {
     pub at: Place,
@@ -80,6 +96,8 @@ pub enum When {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Returns(Expr),
+    /// Any result, under this name, that meets the condition.
+    Such(String, Expr),
     Raises(String),
     /// The function returns, but the contract does not say what.
     Unspecified,
@@ -106,6 +124,24 @@ pub enum ExprKind {
     Compare(Box<Expr>, Vec<(Comparison, Expr)>),
     Negate(Box<Expr>),
     Calculate(Arithmetic, Box<Expr>, Box<Expr>),
+    /// `data[i]`
+    Element(Box<Expr>, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `sum of value for low <= name < high`
+    Sum(Box<Sum>),
+    /// What a parameter was when the function was called.
+    Old(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sum {
+    pub value: Expr,
+    pub low: Expr,
+    /// Whether the name can be `low` itself, and `high` itself.
+    pub from_low: bool,
+    pub to_high: bool,
+    pub name: String,
+    pub high: Expr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +159,9 @@ pub enum Arithmetic {
     Add,
     Subtract,
     Multiply,
+    /// Rounds so that the remainder is never negative.
+    Divide,
+    Remainder,
     /// The exponent is written as a number.
     Power,
 }
@@ -131,10 +170,17 @@ impl Expr {
     /// The expressions directly inside this one.
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::Name(_) => vec![],
+            ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::Name(_) | ExprKind::Old(_) => {
+                vec![]
+            }
             ExprKind::Field(a, _) | ExprKind::Not(a) | ExprKind::Negate(a) => vec![a],
             ExprKind::Call(_, args) => args.iter().collect(),
-            ExprKind::And(a, b) | ExprKind::Or(a, b) | ExprKind::Calculate(_, a, b) => vec![a, b],
+            ExprKind::And(a, b)
+            | ExprKind::Or(a, b)
+            | ExprKind::Calculate(_, a, b)
+            | ExprKind::Element(a, b) => vec![a, b],
+            ExprKind::If(a, b, c) => vec![a, b, c],
+            ExprKind::Sum(sum) => vec![&sum.value, &sum.low, &sum.high],
             ExprKind::Compare(a, rest) => {
                 std::iter::once(&**a).chain(rest.iter().map(|(_, e)| e)).collect()
             }
@@ -165,10 +211,14 @@ impl Item {
                     if let When::If(e) = &case.when {
                         e.uses(&mut names);
                     }
-                    if let Outcome::Returns(e) = &case.outcome {
+                    if let Outcome::Returns(e) | Outcome::Such(_, e) = &case.outcome {
                         e.uses(&mut names);
                     }
                 }
+            }
+            Item::Loop(l) => {
+                l.lets.iter().for_each(|l| l.value.uses(&mut names));
+                l.keeps.iter().for_each(|e| e.uses(&mut names));
             }
         }
         names

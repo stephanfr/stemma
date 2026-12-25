@@ -6,6 +6,7 @@
 
 pub mod ast;
 mod binary;
+pub mod graph;
 mod hash;
 pub mod limits;
 pub mod listing;

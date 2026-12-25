@@ -2,15 +2,15 @@
 //! reading of what Core means: it shares no code with the query generator, so
 //! that each can catch mistakes in the other.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::Op;
 use stemma_core::ast::*;
-use stemma_spec::checked::Outcome;
+use stemma_spec::checked::{self, Outcome};
 
-use crate::contract::{Contracts, compute, holds};
-use crate::value::{Value, signed};
+use crate::contract::{Computed, Contracts, Given};
+use crate::value::{Base, Pointer, Value, signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
@@ -31,7 +31,17 @@ pub enum End {
         condition: usize,
         source: u32,
     },
-    /// An `assume` was false: this run cannot happen.
+    /// Something that is claimed about a loop did not hold when it started
+    /// over.
+    Broken {
+        /// The loop's ID.
+        id: String,
+        /// Counted from 0.
+        claim: usize,
+        source: u32,
+    },
+    /// An `assume` was false, or a function returned what its contract rules
+    /// out: this run cannot happen.
     Impossible,
     /// The program uses something the interpreter does not have.
     Unsupported(String),
@@ -44,15 +54,32 @@ pub type Site = (Vec<(String, usize)>, String, usize);
 pub struct Interpreter<'a> {
     programs: HashMap<(&'a str, bool), &'a Program>,
     package: &'a Package,
-    /// The values that `havoc` gives. Sites that are not listed get zeros.
-    pub choices: HashMap<Site, Value>,
-    /// The sites of the choices that runs needed.
-    pub chosen: HashSet<Site>,
+    /// The values that `havoc` gives, one for each time that it is reached.
+    /// After those come zeros.
+    pub choices: HashMap<Site, VecDeque<Value>>,
+    /// How often each choice was needed.
+    pub chosen: HashMap<Site, usize>,
     /// Calls of these functions do what the contract says, whatever their code
     /// does. What it leaves open is a choice.
     pub contracts: Contracts<'a>,
     /// Statements left before a run is given up.
     pub steps: u64,
+    /// The memory that the program has made, by number.
+    memory: Vec<Own>,
+}
+
+struct Own {
+    align: u64,
+    live: bool,
+    bytes: Vec<Byte>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Byte {
+    Unwritten,
+    Number(u8),
+    /// One byte of a pointer, counted from its first.
+    Part(Pointer, usize),
 }
 
 enum Stop {
@@ -61,6 +88,11 @@ enum Stop {
 }
 
 type Run<T> = Result<T, Stop>;
+
+/// What a contract says, if it says something about this run.
+fn sure<T>(found: Computed<T>) -> Run<T> {
+    found.or_else(unsupported)
+}
 
 fn unsupported<T>(what: impl Into<String>) -> Run<T> {
     Err(Stop::End(End::Unsupported(what.into())))
@@ -86,13 +118,15 @@ impl<'a> Interpreter<'a> {
             programs,
             package,
             choices: HashMap::new(),
-            chosen: HashSet::new(),
+            chosen: HashMap::new(),
             contracts: Contracts::new(),
             steps: u64::MAX,
+            memory: vec![],
         }
     }
 
     pub fn run(&mut self, program: &'a Program, args: Vec<Value>) -> End {
+        self.memory.clear();
         match self.call(program, args, &mut vec![]) {
             Ok(value) => End::Returned(value),
             Err(Stop::Raised(kind, payload)) => End::Raised { kind, payload },
@@ -110,6 +144,9 @@ impl<'a> Interpreter<'a> {
         let mut frame = Frame { variables: names.zip(args).collect(), raised: None };
         let mut block = &program.blocks[0];
         'blocks: loop {
+            if let Some(id) = &block.loop_id {
+                self.claims(program, id, &frame, block.ending.source)?;
+            }
             for (i, statement) in block.statements.iter().enumerate() {
                 self.step()?;
                 match &statement.kind {
@@ -133,6 +170,46 @@ impl<'a> Interpreter<'a> {
                         if !self.truth(&frame, condition)? {
                             return Err(Stop::End(End::Impossible));
                         }
+                    }
+                    StatementKind::Load { target, ty, pointer } => {
+                        let pointer = self.pointer(&frame, pointer)?;
+                        let value = match self.load(&pointer, ty)? {
+                            Some(value) => value,
+                            // Anything could be there.
+                            None => self.zero(ty)?,
+                        };
+                        frame.variables.insert(target, value);
+                    }
+                    StatementKind::Store { ty, pointer, value } => {
+                        let pointer = self.pointer(&frame, pointer)?;
+                        let value = self.eval(&frame, value)?;
+                        let bytes = self.bytes(ty, &value)?;
+                        self.write(&pointer, bytes)?;
+                    }
+                    StatementKind::Alloc { target, size, align, .. } => {
+                        let size = self.number(&frame, size)?;
+                        if size > 1 << 24 {
+                            return unsupported("so much memory");
+                        }
+                        let bytes = vec![Byte::Unwritten; size as usize];
+                        let base = Base::Own(self.memory.len());
+                        self.memory.push(Own { align: *align, live: true, bytes });
+                        frame.variables.insert(target, Value::Ptr(Pointer { base, offset: 0 }));
+                    }
+                    StatementKind::Copy { destination, source, count } => {
+                        let to = self.pointer(&frame, destination)?;
+                        let from = self.pointer(&frame, source)?;
+                        let count = self.number(&frame, count)?;
+                        let Some(bytes) = self.read(&from, count) else {
+                            return unsupported("a copy from outside of memory");
+                        };
+                        self.write(&to, bytes)?;
+                    }
+                    StatementKind::Free { pointer } => {
+                        let Base::Own(n) = self.pointer(&frame, pointer)?.base else {
+                            return unsupported("the end of memory that was given");
+                        };
+                        self.memory[n].live = false;
                     }
                     StatementKind::Call { target, callee, args, raises_to } => {
                         let Callee::Direct(name) = callee else {
@@ -192,11 +269,11 @@ impl<'a> Interpreter<'a> {
     }
 
     fn choose(&mut self, site: Site, ty: &Type) -> Run<Value> {
-        let value = match self.choices.get(&site) {
-            Some(value) => value.clone(),
+        let value = match self.choices.get_mut(&site).and_then(VecDeque::pop_front) {
+            Some(value) => value,
             None => self.zero(ty)?,
         };
-        self.chosen.insert(site);
+        *self.chosen.entry(site).or_default() += 1;
         Ok(value)
     }
 
@@ -209,20 +286,245 @@ impl<'a> Interpreter<'a> {
         source: u32,
     ) -> Run<Value> {
         let contract = self.contracts[callee];
-        if let Some(condition) = contract.requires.iter().position(|(_, t)| !holds(t, args)) {
-            return Err(Stop::End(End::Unmet { callee: callee.into(), condition, source }));
+        let given = Given::new(args);
+        for (condition, (_, t)) in contract.requires.iter().enumerate() {
+            if !sure(given.holds(t))? {
+                return Err(Stop::End(End::Unmet { callee: callee.into(), condition, source }));
+            }
         }
-        let case = contract.cases.iter().position(|case| holds(&case.when, args));
-        match case.map(|i| (i, &contract.cases[i].outcome)) {
-            Some((_, Outcome::Returns(v))) => Ok(compute(v, args)),
+        let mut applies = None;
+        for (i, case) in contract.cases.iter().enumerate() {
+            if applies.is_none() && sure(given.holds(&case.when))? {
+                applies = Some((i, &case.outcome));
+            }
+        }
+        match applies {
+            Some((_, Outcome::Returns(v))) => sure(given.compute(v)),
             Some((i, Outcome::Raises(kind))) => {
                 let payload = payload(self.package, callee, kind);
                 Err(Stop::Raised(kind.clone(), self.choose(promise(path, i + 1), payload)?))
+            }
+            Some((_, Outcome::Such(t))) => {
+                let result = self.choose(promise(path, 0), &contract.returns)?;
+                let mut given = Given::new(args);
+                given.result = Some(&result);
+                if !sure(given.holds(t))? {
+                    return Err(Stop::End(End::Impossible));
+                }
+                Ok(result)
             }
             Some((_, Outcome::Unspecified)) | None => {
                 self.choose(promise(path, 0), &contract.returns)
             }
         }
+    }
+
+    /// Tests what is claimed about a loop that starts over.
+    fn claims(&self, program: &Program, id: &str, frame: &Frame, source: u32) -> Run<()> {
+        let Some(l) = self.contracts.loops.get(&(&*program.instance, id)) else { return Ok(()) };
+        let params = program.params.iter();
+        let args: Vec<Value> = params.map(|p| frame.variables[p.name.as_str()].clone()).collect();
+        let variable = |name: &str| {
+            let value = frame.variables.get(name).cloned();
+            value.ok_or_else(|| "a variable that has no value yet".to_string())
+        };
+        let inside = |v: &checked::Value| match v {
+            checked::Value::Local(name) => variable(name),
+            checked::Value::Held(name, record) => {
+                let Value::Ptr(pointer) = variable(name)? else { unreachable!("resolved") };
+                self.held(&pointer, record)
+            }
+            _ => unreachable!("only these belong to loops"),
+        };
+        let mut given = Given::new(&args);
+        given.inside = Some(&inside);
+        for (claim, (_, t)) in l.keeps.iter().enumerate() {
+            if !sure(given.holds(t))? {
+                return Err(Stop::End(End::Broken { id: id.into(), claim, source }));
+            }
+        }
+        Ok(())
+    }
+
+    /// The object that a pointer points to.
+    fn held(&self, pointer: &Pointer, record: &str) -> Computed<Value> {
+        let def = self.package.types.iter().find(|t| t.name == record).expect("resolved");
+        let mut fields = vec![];
+        for f in &def.fields {
+            let offset = pointer.offset.wrapping_add(f.offset.ok_or("a type without a layout")?);
+            let place = Pointer { base: pointer.base.clone(), offset };
+            let stored = if f.ty == Type::Bool { Type::Bv(8) } else { f.ty.clone() };
+            let value = match self.load(&place, &stored) {
+                Ok(Some(value)) => value,
+                _ => return Err("a field without a value".into()),
+            };
+            let value = match (value, &f.ty) {
+                (Value::Bv(_, n), Type::Bool) => Value::Bool(n.bits() > 0),
+                (value, _) => value,
+            };
+            fields.push((f.name.clone(), value));
+        }
+        Ok(Value::Rec(record.into(), fields))
+    }
+
+    // Memory
+
+    fn pointer(&self, frame: &Frame, e: &Expr) -> Run<Pointer> {
+        match self.eval(frame, e)? {
+            Value::Ptr(p) => Ok(p),
+            _ => unreachable!("validated"),
+        }
+    }
+
+    fn number(&self, frame: &Frame, e: &Expr) -> Run<u64> {
+        match self.eval(frame, e)? {
+            Value::Bv(_, n) => u64::try_from(n).or_else(|_| unsupported("a size this large")),
+            _ => unreachable!("validated"),
+        }
+    }
+
+    /// The size of what a pointer points into, and whether it is still there.
+    fn extent(&self, pointer: &Pointer) -> (u64, bool) {
+        match &pointer.base {
+            Base::Null => (0, false),
+            Base::Given(block) => (block.bytes.len() as u64, block.live),
+            Base::Own(n) => (self.memory[*n].bytes.len() as u64, self.memory[*n].live),
+        }
+    }
+
+    /// `None` if they are not all inside of live memory.
+    fn read(&self, pointer: &Pointer, count: u64) -> Option<Vec<Byte>> {
+        self.extent(pointer).1.then(|| self.contents(pointer, count)).flatten()
+    }
+
+    /// The same, also for memory that is gone.
+    fn contents(&self, pointer: &Pointer, count: u64) -> Option<Vec<Byte>> {
+        let size = self.extent(pointer).0;
+        let end = pointer.offset.checked_add(count).filter(|end| *end <= size)?;
+        let range = pointer.offset as usize..end as usize;
+        Some(match &pointer.base {
+            Base::Null => vec![],
+            Base::Given(block) => {
+                let bytes = block.bytes[range].iter();
+                bytes.map(|b| b.map_or(Byte::Unwritten, Byte::Number)).collect()
+            }
+            Base::Own(n) => self.memory[*n].bytes[range].to_vec(),
+        })
+    }
+
+    fn write(&mut self, pointer: &Pointer, bytes: Vec<Byte>) -> Run<()> {
+        let (size, live) = self.extent(pointer);
+        let end = pointer.offset.checked_add(bytes.len() as u64);
+        match (&pointer.base, end) {
+            (Base::Given(_), _) => return unsupported("a write to memory that was given"),
+            (Base::Own(n), Some(end)) if live && end <= size => {
+                self.memory[*n].bytes[pointer.offset as usize..end as usize]
+                    .clone_from_slice(&bytes);
+            }
+            // Nothing changes.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn size_of(&self, ty: &Type) -> Run<u64> {
+        match ty {
+            Type::Bv(width) => Ok(u64::from(width / 8)),
+            Type::Ptr => Ok(u64::from(self.package.header.pointer_width / 8)),
+            _ => unsupported("such a value in memory"),
+        }
+    }
+
+    /// `None` if there is no value.
+    fn load(&self, pointer: &Pointer, ty: &Type) -> Run<Option<Value>> {
+        let Some(mut bytes) = self.read(pointer, self.size_of(ty)?) else { return Ok(None) };
+        if bytes.contains(&Byte::Unwritten) {
+            return Ok(None);
+        }
+        if let (Type::Ptr, Some(Byte::Part(there, 0))) = (ty, bytes.first()) {
+            let whole = bytes.iter().enumerate().all(|(i, b)| *b == Byte::Part(there.clone(), i));
+            return if whole {
+                Ok(Some(Value::Ptr(there.clone())))
+            } else {
+                unsupported("a torn pointer")
+            };
+        }
+        let Type::Bv(width) = ty else { return unsupported("a number used as a pointer") };
+        if self.package.header.byte_order == ByteOrder::Little {
+            bytes.reverse();
+        }
+        let mut number = BigUint::ZERO;
+        for byte in bytes {
+            let Byte::Number(byte) = byte else {
+                return unsupported("a pointer used as a number");
+            };
+            number = (number << 8u32) + byte;
+        }
+        Ok(Some(Value::Bv(*width, number)))
+    }
+
+    fn bytes(&self, ty: &Type, value: &Value) -> Run<Vec<Byte>> {
+        let size = self.size_of(ty)? as usize;
+        Ok(match value {
+            Value::Bv(_, n) => {
+                let mut bytes = n.to_bytes_le();
+                bytes.resize(size, 0);
+                if self.package.header.byte_order == ByteOrder::Big {
+                    bytes.reverse();
+                }
+                bytes.into_iter().map(Byte::Number).collect()
+            }
+            Value::Ptr(p) => (0..size).map(|i| Byte::Part(p.clone(), i)).collect(),
+            _ => unreachable!("validated"),
+        })
+    }
+
+    /// `None` if the operation has nothing to do with memory.
+    fn predicate(&self, op: Op, args: &[Value]) -> Run<Option<Value>> {
+        let [Value::Ptr(p), rest @ ..] = args else { return Ok(None) };
+        let n = match rest {
+            [Value::Bv(_, n)] => n.clone(),
+            _ => BigUint::ZERO,
+        };
+        let (size, live) = self.extent(p);
+        Ok(Some(match op {
+            Op::Live => Value::Bool(live),
+            Op::InBounds => Value::Bool(n + p.offset <= size.into()),
+            Op::Aligned => {
+                let by = match u64::try_from(n) {
+                    Ok(n) if n > 0 => n,
+                    _ => return unsupported("such an alignment"),
+                };
+                match &p.base {
+                    Base::Null => Value::Bool(p.offset % by == 0),
+                    Base::Given(block) => {
+                        Value::Bool(block.address.wrapping_add(p.offset) % by == 0)
+                    }
+                    Base::Own(n) if self.memory[*n].align.is_multiple_of(by) => {
+                        Value::Bool(p.offset % by == 0)
+                    }
+                    Base::Own(_) => return unsupported("a local variable aligned by chance"),
+                }
+            }
+            Op::Initialized => {
+                let count = u64::try_from(n).ok();
+                let bytes = count.and_then(|n| self.contents(p, n));
+                let written = bytes.is_some_and(|b| !b.contains(&Byte::Unwritten));
+                Value::Bool(count == Some(0) || written)
+            }
+            Op::PtrAdd => {
+                let by = u64::try_from(n).expect("64 bits");
+                let offset = p.offset.wrapping_add(by);
+                Value::Ptr(Pointer { base: p.base.clone(), offset })
+            }
+            Op::Offset => Value::bv(64, p.offset),
+            Op::Region => Value::Int(match &p.base {
+                Base::Null => 0.into(),
+                Base::Given(block) => block.id.into(),
+                Base::Own(n) => BigInt::from(-1) - *n,
+            }),
+            _ => return Ok(None),
+        }))
     }
 
     fn step(&mut self) -> Run<()> {
@@ -245,6 +547,7 @@ impl<'a> Interpreter<'a> {
                 let zeros = fields.map(|f| Ok((f.name.clone(), self.zero(&f.ty)?)));
                 Value::Rec(name.clone(), zeros.collect::<Run<_>>()?)
             }
+            Type::Ptr => Value::Ptr(Pointer::NULL),
             _ => return unsupported("a type the interpreter does not have"),
         })
     }
@@ -293,12 +596,17 @@ impl<'a> Interpreter<'a> {
             // have no effects, and every operation has a result.
             Expr::Op { op, index, args } => {
                 let args = args.iter().map(|a| self.eval(frame, a)).collect::<Run<Vec<_>>>()?;
-                match apply(*op, index, &args) {
+                let found = match self.predicate(*op, &args)? {
+                    None => apply(*op, index, &args),
+                    found => found,
+                };
+                match found {
                     Some(value) => value,
                     None => return unsupported(format!("operation {}", op.text())),
                 }
             }
-            Expr::NullPtr | Expr::NullRef | Expr::Global(_) | Expr::Seq { .. } => {
+            Expr::NullPtr => Value::Ptr(Pointer::NULL),
+            Expr::NullRef | Expr::Global(_) | Expr::Seq { .. } => {
                 return unsupported("a pointer or a sequence");
             }
         })

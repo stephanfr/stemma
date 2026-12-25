@@ -27,6 +27,15 @@ inline constexpr CheckInfo checks[] = {
     {"cpp.assumption",
      "A condition the code tells the compiler to assume holds", true},
     {"cpp.uninitialized-read", "A variable has a value when it is read", false},
+    {"cpp.null-pointer", "A pointer that is used is not null", true},
+    {"cpp.misaligned", "A pointer that is used is aligned for its type", true},
+    {"cpp.array-index", "An index into an array is less than its length", true},
+    {"cpp.out-of-bounds",
+     "What a pointer is used for lies inside of the object", false},
+    {"cpp.lifetime", "What a pointer points to still exists when it is used",
+     false},
+    {"cpp.pointer-range",
+     "A pointer that is moved stays inside of the object or at its end", false},
 };
 
 struct GapInfo {
@@ -36,9 +45,13 @@ struct GapInfo {
 
 inline constexpr GapInfo gap_reasons[] = {
     {"cpp.not-compiled", "No code was made for the function"},
-    {"cpp.loop", "Loops"},
-    {"cpp.memory", "Pointers, references, arrays and classes in memory"},
-    {"cpp.class-value", "Classes passed or returned by value"},
+    {"cpp.loop", "Loops made with `goto`"},
+    {"cpp.memory",
+     "Global variables, volatile memory, and pointers compared or used as "
+     "numbers"},
+    {"cpp.class-value",
+     "Classes passed or returned by value, unless they are small and hold only "
+     "integers and pointers"},
     {"cpp.floating-point", "Floating-point numbers"},
     {"cpp.atomic", "Atomic operations"},
     {"cpp.exception", "Throwing and catching"},
@@ -73,8 +86,14 @@ inline std::vector<std::string> checks_of_trap(uint64_t number) {
     return {"cpp.invalid-value"};
   case 11:
     return {"cpp.missing-return"};
+  case 18:
+    return {"cpp.array-index"};
+  case 19:
+    return {"cpp.pointer-range"};
   case 20:
     return {"cpp.shift-range"};
+  case 22:
+    return {"cpp.null-pointer", "cpp.misaligned", "cpp.out-of-bounds"};
   default:
     return {};
   }

@@ -19,7 +19,9 @@ Each adapter brings a small project, a configuration for `ingest`, and a file wi
 
 A record travels to and from the adapter as its fields in order, such as `{1,2}`. Memory between the fields has no defined value, so an adapter fills it with something other than zeros before it runs a function.
 
-For a check that the compiled code cannot notice, such as a read of an uninitialized variable, `describe` says `"traps": false`. Points 5 and 6 then leave out the inputs that fail it.
+A pointer travels as the bytes that it points to, such as `[1,2,?]`, where `?` is a byte that was never written. `[1,2,3]+1` points to the second of them, `@4` after that gives the address modulo 16, and `null` is a null pointer. Random inputs contain such buffers too. A function that is given a pointer has no contract here, so where the engine cannot say what happens, the input is left out and not counted. If the compiled code crashes, for example because it follows a null pointer, the answer is `a crash` in place of a check.
+
+For a check that the compiled code cannot notice, such as a read of an uninitialized variable, `describe` says `"traps": false`. Points 5 and 6 then leave out the inputs that fail it. Functions that return a pointer are not run.
 
 ## The file with cases
 

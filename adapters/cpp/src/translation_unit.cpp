@@ -167,6 +167,15 @@ public:
     return found == ids.end() ? "" : found->second;
   }
 
+  /// The loops written in a function.
+  std::vector<FunctionInfo::Loop> loops_of(const std::string &function) const {
+    std::vector<FunctionInfo::Loop> all;
+    if (const auto found = loops_in.find(function); found != loops_in.end())
+      for (const size_t i : found->second)
+        all.push_back({out.symbols[i].id(), out.symbols[i].location()});
+    return all;
+  }
+
   std::string internal_suffix() const {
     const std::string &main = files.name(sources.getMainFileID());
     return " in " + main;
@@ -287,6 +296,7 @@ private:
       TokenHash hash(sources, context.getLangOpts());
       hash.add(text);
       symbol.set_source_hash(hash.finish());
+      loops_in[function].push_back(out.symbols.size());
       out.symbols.push_back(std::move(symbol));
     }
     unsigned inner = 0;
@@ -417,6 +427,8 @@ private:
   std::unique_ptr<clang::MangleContext> mangler;
   std::map<std::string, unsigned> seen;
   std::map<const clang::Decl *, std::string> ids;
+  /// By function, as indexes into the symbols.
+  std::map<std::string, std::vector<size_t>> loops_in;
   std::map<const clang::RecordDecl *, std::string> record_names;
 };
 
@@ -615,7 +627,8 @@ FunctionInfo describe(const clang::FunctionDecl *decl,
   const Passing passed = passing(*decl, compiled);
   for (const Passing::Parameter &p : passed.parameters)
     info.parameters.push_back(
-        {p.name, p.small ? reader.small(*p.small) : std::nullopt});
+        {p.name, p.small ? reader.small(*p.small) : std::nullopt, p.in_memory});
+  info.loops = reader.loops_of(info.symbol);
   if (passed.result)
     info.small_result = reader.small(*passed.result);
   info.unchecked = decl->hasAttr<clang::NoSanitizeAttr>() ||

@@ -32,6 +32,9 @@ pub fn contract(c: &Contract, used: &[&Define], definitions: &Definitions) -> Re
         let outcome = match &case.outcome {
             Outcome::Unspecified => "it returns, but the contract does not say what".to_string(),
             Outcome::Raises(kind) => format!("it does not return, but raises `{kind}`"),
+            Outcome::Such(name, e) => {
+                format!("it returns some `{name}`, and the contract only says that {}", truth(e))
+            }
             Outcome::Returns(e) => match &e.kind {
                 ExprKind::Bool(b) => format!("it returns {b}"),
                 _ if is_truth(e, definitions) => {
@@ -45,6 +48,21 @@ pub fn contract(c: &Contract, used: &[&Define], definitions: &Definitions) -> Re
             When::If(e) => format!("If {}, {outcome}.", truth(e)),
             When::Otherwise => format!("In all other cases, {outcome}."),
         });
+    }
+    Restatement {
+        contract: lines,
+        definitions: used.iter().map(|d| definition(d, definitions)).collect(),
+    }
+}
+
+/// Says what a loop keeps.
+pub fn a_loop(l: &Loop, used: &[&Define], definitions: &Definitions) -> Restatement {
+    let mut lines = vec![];
+    for one in &l.lets {
+        lines.push(format!("Here `{}` stands for {}.", one.name, value(&one.value)));
+    }
+    for e in &l.keeps {
+        lines.push(format!("Each time the loop begins or starts over, {}.", truth(e)));
     }
     Restatement {
         contract: lines,
@@ -92,6 +110,7 @@ fn is_truth(e: &Expr, definitions: &Definitions) -> bool {
                 left > 0
                     && definitions.get(name).is_some_and(|d| look(&d.value, definitions, left - 1))
             }
+            ExprKind::If(_, then, _) => look(then, definitions, left),
             _ => false,
         }
     }
@@ -117,6 +136,13 @@ fn truth(e: &Expr) -> String {
         ExprKind::Or(a, b) => format!("{} or {}", part(a), part(b)),
         ExprKind::Not(a) => format!("it is not so that ({})", truth(a)),
         ExprKind::Compare(first, rest) => comparison(first, rest),
+        ExprKind::Call(name, args) if name == "readable" && args.len() == 2 => {
+            format!(
+                "the {} bytes at {} exist and have been written",
+                value(&args[1]),
+                value(&args[0])
+            )
+        }
         ExprKind::Call(..) => format!("`{}` holds", written(e)),
         _ => format!("`{}` is true", written(e)),
     }
@@ -180,7 +206,30 @@ fn value(e: &Expr) -> String {
             );
         }
     }
-    format!("`{}`", written(e))
+    match &e.kind {
+        ExprKind::Sum(s) => {
+            let from = match (s.from_low, constant(&s.low)) {
+                (true, Some(n)) => format!("from {}", grouped(&n)),
+                (false, Some(n)) => format!("from {}", grouped(&(n + 1))),
+                (true, None) => format!("from {}", value(&s.low)),
+                (false, None) => format!("after {}", value(&s.low)),
+            };
+            let to = if s.to_high { "up to and including" } else { "up to but not including" };
+            format!(
+                "the sum of `{}`, for `{}` {from} {to} {}",
+                written(&s.value),
+                s.name,
+                value(&s.high)
+            )
+        }
+        ExprKind::If(condition, a, b) => {
+            format!("{} if {}, and {} otherwise", value(a), truth(condition), value(b))
+        }
+        ExprKind::Call(name, args) if name == "memory" && args.len() == 2 => {
+            format!("the {} bytes at {}", value(&args[1]), value(&args[0]))
+        }
+        _ => format!("`{}`", written(e)),
+    }
 }
 
 fn constant(e: &Expr) -> Option<BigInt> {
@@ -193,6 +242,7 @@ fn constant(e: &Expr) -> Option<BigInt> {
                 Arithmetic::Add => a + b,
                 Arithmetic::Subtract => a - b,
                 Arithmetic::Multiply => a * b,
+                Arithmetic::Divide | Arithmetic::Remainder => return None,
                 Arithmetic::Power => {
                     let exponent = u32::try_from(&b).ok()?;
                     let bits = a.bits().max(1).saturating_mul(u64::from(exponent));
@@ -232,6 +282,9 @@ pub fn canonical(item: &Item) -> String {
                 };
                 text += &match &case.outcome {
                     Outcome::Returns(e) => format!("returns {}\n", written(e)),
+                    Outcome::Such(name, e) => {
+                        format!("returns some {name} where {}\n", written(e))
+                    }
                     Outcome::Raises(kind) => format!("raises {kind}\n"),
                     Outcome::Unspecified => "unspecified\n".into(),
                 };
@@ -239,6 +292,14 @@ pub fn canonical(item: &Item) -> String {
             if let Some(reason) = &c.assumed {
                 text += &format!("assumed because \"{reason}\"\n");
             }
+            text
+        }
+        Item::Loop(l) => {
+            let mut text = format!("loop {} of {}{}\n", l.number, l.function, params(&l.params));
+            for one in &l.lets {
+                text += &format!("let {} = {}\n", one.name, written(&one.value));
+            }
+            l.keeps.iter().for_each(|e| text += &format!("keeps {}\n", written(e)));
             text
         }
     }
@@ -253,7 +314,12 @@ pub fn written(e: &Expr) -> String {
             ExprKind::Not(_) => 3,
             ExprKind::Compare(..) => 4,
             ExprKind::Calculate(Arithmetic::Add | Arithmetic::Subtract, ..) => 5,
-            ExprKind::Calculate(Arithmetic::Multiply, ..) => 6,
+            // They reach as far to the right as they can.
+            ExprKind::If(..) | ExprKind::Sum(_) => 0,
+            ExprKind::Calculate(
+                Arithmetic::Multiply | Arithmetic::Divide | Arithmetic::Remainder,
+                ..,
+            ) => 6,
             ExprKind::Negate(_) => 7,
             ExprKind::Calculate(Arithmetic::Power, ..) => 8,
             _ => 9,
@@ -272,6 +338,20 @@ pub fn written(e: &Expr) -> String {
         ExprKind::Call(name, args) => {
             format!("{name}({})", args.iter().map(written).collect::<Vec<_>>().join(", "))
         }
+        ExprKind::Old(name) => format!("old {name}"),
+        ExprKind::Element(data, index) => format!("{}[{}]", part(data, 9), written(index)),
+        ExprKind::If(condition, a, b) => {
+            format!("if {} then {} else {}", written(condition), written(a), written(b))
+        }
+        ExprKind::Sum(s) => format!(
+            "sum of {} for {} {} {} {} {}",
+            written(&s.value),
+            part(&s.low, 5),
+            if s.from_low { "<=" } else { "<" },
+            s.name,
+            if s.to_high { "<=" } else { "<" },
+            part(&s.high, 5),
+        ),
         ExprKind::Not(a) => format!("not {}", part(a, own)),
         ExprKind::And(a, b) => format!("{} and {}", part(a, own), part(b, own)),
         ExprKind::Or(a, b) => format!("{} or {}", part(a, own), part(b, own)),
@@ -293,6 +373,8 @@ pub fn written(e: &Expr) -> String {
             Arithmetic::Add => format!("{} + {}", part(a, own), part(b, own + 1)),
             Arithmetic::Subtract => format!("{} - {}", part(a, own), part(b, own + 1)),
             Arithmetic::Multiply => format!("{} * {}", part(a, own), part(b, own + 1)),
+            Arithmetic::Divide => format!("{} div {}", part(a, own), part(b, own + 1)),
+            Arithmetic::Remainder => format!("{} mod {}", part(a, own), part(b, own + 1)),
             Arithmetic::Power => format!("{}^{}", part(a, 9), part(b, 9)),
         },
     }

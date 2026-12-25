@@ -308,20 +308,24 @@ program "unsupported.recursive" symbol "f" {
     x := call "unsupported.recursive"(bvsub(a, 1:bv32))  @1
     return x  @1
 }
+// True, but nobody has said why.
 program "unsupported.loop" symbol "f" {
   params  a: bv32
   returns bv32
   raises  none
-  locals  x: bv32
+  locals  x: bv32, y: bv32
   block entry:
     x := a  @1
+    y := 0:bv32  @1
     goto head  @1
   block head loop "l":
     if x == 0:bv32 then done else body  @1
   block body:
     x := bvsub(x, 1:bv32)  @1
+    y := bvadd(y, 1:bv32)  @1
     goto head  @1
   block done:
+    assert y == a  check result  @2
     return x  @1
 }
 program "unsupported.contradiction" symbol "f" {

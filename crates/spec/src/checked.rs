@@ -35,6 +35,30 @@ impl Contract {
     }
 }
 
+/// What stays true each time a loop starts over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loop {
+    /// The program it is in, and its ID there.
+    pub instance: String,
+    pub id: String,
+    /// As written.
+    pub function: String,
+    pub number: u32,
+    pub at: Place,
+    pub keeps: Vec<(Place, Truth)>,
+}
+
+impl Loop {
+    /// The same claims as if they stood somewhere else.
+    pub fn without_places(&self) -> Loop {
+        let nowhere = Place { line: 0, column: 0 };
+        let mut l = self.clone();
+        l.at = nowhere;
+        l.keeps.iter_mut().for_each(|k| k.0 = nowhere);
+        l
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     /// As the contract calls it.
@@ -53,6 +77,8 @@ pub struct Case {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Returns(Value),
+    /// Any result that meets the condition, where it is `Value::Result`.
+    Such(Truth),
     Raises(String),
     Unspecified,
 }
@@ -60,7 +86,16 @@ pub enum Outcome {
 /// A value that Core has too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
+    /// As the function was given it.
     Param(usize),
+    /// In the condition for a result.
+    Result,
+    /// In a loop: a variable of the program, as it is now.
+    Local(String),
+    /// In a loop: the object of this type that a pointer variable points to.
+    Held(String, String),
+    /// A value of a sequence. Outside of it, 0.
+    Element(Arc<Sequence>, Arc<Number>),
     Field(Arc<Value>, String),
     Truth(Truth),
     /// The lowest bits of a number, as many as given.
@@ -80,6 +115,15 @@ pub enum Truth {
     /// Two values of one type.
     Same(Arc<Value>, Arc<Value>),
     Compare(Comparison, Number, Number),
+    /// These bytes exist and have been written. Only as something required.
+    Readable(Arc<Value>, Arc<Number>),
+}
+
+/// Bytes in memory, read as numbers without a sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sequence {
+    pub pointer: Value,
+    pub size: Number,
 }
 
 /// A mathematical integer.
@@ -97,4 +141,17 @@ pub enum Number {
     Add(Arc<Number>, Arc<Number>),
     Subtract(Arc<Number>, Arc<Number>),
     Multiply(Arc<Number>, Arc<Number>),
+    /// Rounds so that the remainder is never negative. The divisor is a
+    /// constant and not 0.
+    Divide(Arc<Number>, BigInt),
+    Remainder(Arc<Number>, BigInt),
+    If(Arc<Truth>, Arc<Number>, Arc<Number>),
+    /// `value` with 0, 1, … up to `count` - 1 in place of `Bound(name)`. Nothing
+    /// if `count` is negative.
+    Sum {
+        name: u32,
+        count: Arc<Number>,
+        value: Arc<Number>,
+    },
+    Bound(u32),
 }

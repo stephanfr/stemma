@@ -36,13 +36,27 @@ check cpp.uninitialized-read broken::half_set fixed::half_set
 check cpp.invalid-value broken::paint fixed::paint
 check cpp.assumption broken::half_of_even fixed::half_of_even
 check cpp.assumption broken::clamp fixed::clamp
+check cpp.uninitialized-read broken::newer fixed::newer
+check cpp.uninitialized-read broken::newest fixed::newest
+check cpp.null-pointer broken::or_nothing fixed::or_nothing
+check cpp.null-pointer broken::through_handle fixed::through_handle
+check cpp.lifetime broken::after_scope fixed::after_scope
+check cpp.out-of-bounds broken::last_of fixed::last_of
+check cpp.pointer-range broken::past_end fixed::past_end
+check cpp.out-of-bounds broken::through_class fixed::through_class
+check cpp.array-index broken::place_in fixed::place_in
+check cpp.misaligned broken::halves fixed::halves
+check cpp.signed-overflow broken::end_of fixed::end_of
+check cpp.signed-overflow broken::through_reference fixed::through_reference
+check cpp.signed-overflow broken::through_wide fixed::through_wide
+check cpp.signed-overflow broken::count_to fixed::count_to
+check cpp.signed-overflow broken::nested fixed::nested
+check cpp.division-by-zero broken::share_of fixed::share_of
 
-gap cpp.loop unsupported::loop
-gap cpp.memory unsupported::pointer
+gap cpp.loop unsupported::jumps_back
 gap cpp.memory unsupported::array
 gap cpp.class-value unsupported::class_value
 gap cpp.class-value unsupported::partly_set
-gap cpp.memory unsupported::reached_by_pointer
 gap cpp.floating-point unsupported::floating
 gap cpp.atomic unsupported::atomic
 gap cpp.exception unsupported::throws
@@ -55,5 +69,7 @@ gap cpp.unsupported unsupported::unchecked
 gap cpp.unsupported unsupported::replaceable
 gap cpp.not-compiled unsupported::never_used
 
+unsupported unsupported::loop
+unsupported unsupported::pointer
 unsupported unsupported::through
 unsupported unsupported::recursive

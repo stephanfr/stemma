@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use stemma_core::ast::Package;
 
-use crate::checked::Contract;
-use crate::resolve::{Definitions, contract, definition, knows};
+use crate::checked::{Contract, Loop};
+use crate::resolve::{Definitions, contract, definition, knows, loops};
 use crate::syntax::Item;
 use crate::{Error, Place};
 
@@ -13,6 +13,7 @@ use crate::{Error, Place};
 #[derive(Debug, Clone)]
 pub struct Set<O> {
     pub contracts: Vec<(O, Contract)>,
+    pub loops: Vec<(O, Loop)>,
     /// Contracts for functions that the package could not translate.
     pub untranslated: Vec<(O, Place, String)>,
     /// Contracts for functions that the package does not have.
@@ -37,7 +38,8 @@ impl<O: Clone> Set<O> {
         }
         let definitions =
             Definitions::new(items.iter().map(|(_, item)| item)).expect("no name comes twice");
-        let mut set = Set { contracts: vec![], untranslated: vec![], unknown: vec![] };
+        let mut set =
+            Set { contracts: vec![], loops: vec![], untranslated: vec![], unknown: vec![] };
         let mut known: HashMap<String, ()> = HashMap::new();
         for (origin, item) in items {
             match item {
@@ -61,6 +63,27 @@ impl<O: Clone> Set<O> {
                             return Err((origin.clone(), Error { at: c.at, message }));
                         }
                         set.contracts.push((origin.clone(), one));
+                    }
+                }
+                Item::Loop(l) => {
+                    let found = match loops(l, &definitions, package) {
+                        Err(e) if !knows(package, &l.function) => {
+                            set.unknown.push((origin.clone(), e));
+                            continue;
+                        }
+                        found => found.map_err(fail(origin))?,
+                    };
+                    if found.is_empty() {
+                        set.untranslated.push((origin.clone(), l.at, l.function.clone()));
+                    }
+                    for one in found {
+                        let same = |l: &Loop| (&l.instance, &l.id) == (&one.instance, &one.id);
+                        if set.loops.iter().any(|(_, l)| same(l)) {
+                            let message =
+                                format!("loop {} of `{}` is here twice", l.number, l.function);
+                            return Err((origin.clone(), Error { at: l.at, message }));
+                        }
+                        set.loops.push((origin.clone(), one));
                     }
                 }
             }

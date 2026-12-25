@@ -1,6 +1,7 @@
 //! Concrete values: inputs, results and counterexamples.
 
 use std::fmt;
+use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint};
 use stemma_core::ast::Type;
@@ -13,6 +14,68 @@ pub enum Value {
     Bv(u32, BigUint),
     Int(BigInt),
     Rec(String, Vec<(String, Value)>),
+    Ptr(Pointer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointer {
+    pub base: Base,
+    /// In bytes, from the start of what it points into.
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    Null,
+    /// Memory that was there before the function was called.
+    Given(Arc<Block>),
+    /// Memory that the running program made, by its number.
+    Own(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// Tells it from others with equal contents.
+    pub id: u64,
+    pub address: u64,
+    pub live: bool,
+    /// `None` for those that were never written.
+    pub bytes: Vec<Option<u8>>,
+}
+
+impl Pointer {
+    pub const NULL: Pointer = Pointer { base: Base::Null, offset: 0 };
+
+    /// To the first of these bytes.
+    pub fn to_bytes(id: u64, bytes: &[u8]) -> Pointer {
+        let bytes = bytes.iter().map(|b| Some(*b)).collect();
+        // Aligned for anything.
+        let block = Block { id, address: 4096 * id, live: true, bytes };
+        Pointer { base: Base::Given(block.into()), offset: 0 }
+    }
+}
+
+/// As the bytes from there to the end of the memory: `[1, 2, ?]`, where `?` was
+/// never written.
+impl fmt::Display for Pointer {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let block = match &self.base {
+            Base::Null if self.offset == 0 => return write!(f, "null"),
+            Base::Null => return write!(f, "null + {}", self.offset),
+            Base::Own(n) => return write!(f, "local memory {n} + {}", self.offset),
+            Base::Given(block) => block,
+        };
+        if !block.live {
+            return write!(f, "dangling");
+        }
+        let Some(rest) = usize::try_from(self.offset).ok().and_then(|n| block.bytes.get(n..))
+        else {
+            let size = block.bytes.len();
+            return write!(f, "outside of its memory, at {} of {size}", self.offset);
+        };
+        let shown = rest.iter().map(|b| b.map_or("?".into(), |b| b.to_string()));
+        write!(f, "[{}]", shown.collect::<Vec<_>>().join(", "))
+    }
 }
 
 impl Value {
@@ -26,6 +89,7 @@ impl Value {
             (Value::Int(_), Type::Int) => true,
             (Value::Bv(width, _), Type::Bv(wanted)) => width == wanted,
             (Value::Rec(name, _), Type::Rec(wanted)) => name == wanted,
+            (Value::Ptr(_), Type::Ptr) => true,
             _ => false,
         }
     }
@@ -39,6 +103,7 @@ impl fmt::Display for Value {
             Value::Unit => write!(f, "{{}}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Int(i) => write!(f, "{i}"),
+            Value::Ptr(p) => write!(f, "{p}"),
             Value::Bv(width, value) => {
                 write!(f, "{value}")?;
                 if *width > 1 && value.bit(u64::from(*width) - 1) {

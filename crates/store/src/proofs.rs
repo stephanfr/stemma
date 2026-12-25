@@ -10,7 +10,7 @@ use stemma_core::core_hash;
 use uuid::Uuid;
 
 use crate::history::{branch, check_revision, head_state, repo_id};
-use crate::items::{self, State};
+use crate::items::{self, Body, State};
 use crate::{Error, Hash, Result, Role, Store, invalid, unhex};
 
 type Db = PgConnection;
@@ -215,6 +215,9 @@ impl Store {
                 let message = format!("there is no definition or contract {item} on {name}");
                 return Err(Error::NotFound(message));
             };
+            if matches!(state[item].body, Body::Loop(_)) {
+                return invalid("what is claimed about a loop is proved and needs no approval");
+            }
             if now.hash != *seen {
                 let name = state[item].body.name();
                 return invalid(format!("{name} has changed since you looked at it"));

@@ -1,213 +1,549 @@
 //! What a contract means: as solver terms, and as values. The two share no
 //! code, like the two readings of Core.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::ast::{Package, Type};
+use stemma_solver::z3::Model;
 use stemma_solver::z3::ast::{BV, Bool, Int};
 use stemma_solver::{Answer, Query};
 use stemma_spec::Place;
-use stemma_spec::checked::{Comparison, Contract, Number, Outcome, Truth, Value as Expr};
+use stemma_spec::checked::{
+    Comparison, Contract, Loop, Number, Outcome, Sequence, Truth, Value as Expr,
+};
 
 use crate::check::Options;
-use crate::encode::{self, Term, bv};
-use crate::value::{Value, signed};
+use crate::encode::{self, Encoded, Term, bv};
+use crate::pointer::{Base, within};
+use crate::symbols::Symbols;
+use crate::value::{self, Pointer, Value, signed};
+use crate::whole::{Nat, int};
 
-/// The contracts that hold, by the instance they are about.
-pub type Contracts<'a> = HashMap<&'a str, &'a Contract>;
+/// The contracts that hold, by the instance they are about, and what is claimed
+/// about loops.
+#[derive(Debug, Clone, Default)]
+pub struct Contracts<'a> {
+    functions: HashMap<&'a str, &'a Contract>,
+    /// By the program and the loop's ID there.
+    pub loops: HashMap<(&'a str, &'a str), &'a Loop>,
+}
+
+impl<'a> Contracts<'a> {
+    pub fn new() -> Self {
+        Contracts::default()
+    }
+
+    pub fn with_loops(mut self, loops: impl IntoIterator<Item = &'a Loop>) -> Self {
+        self.loops = loops.into_iter().map(|l| ((&*l.instance, &*l.id), l)).collect();
+        self
+    }
+}
+
+impl<'a> Deref for Contracts<'a> {
+    type Target = HashMap<&'a str, &'a Contract>;
+    fn deref(&self) -> &Self::Target {
+        &self.functions
+    }
+}
+
+impl DerefMut for Contracts<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.functions
+    }
+}
+
+impl<'a> FromIterator<(&'a str, &'a Contract)> for Contracts<'a> {
+    fn from_iter<I: IntoIterator<Item = (&'a str, &'a Contract)>>(contracts: I) -> Self {
+        Contracts { functions: contracts.into_iter().collect(), loops: HashMap::new() }
+    }
+}
 
 // As solver terms
 
+/// Reads an expression of the program where a loop starts over.
+type Inside<'a, T> = &'a dyn Fn(&Expr) -> T;
+
+/// What the names in a contract or a claim stand for.
+pub(crate) struct Scope<'a> {
+    pub symbols: &'a Symbols<'a>,
+    pub args: &'a [Term],
+    pub result: Option<&'a Term>,
+    /// In a loop: the variables of the program.
+    pub inside: Option<Inside<'a, Encoded<Term>>>,
+    places: RefCell<Vec<(u32, Int)>>,
+}
+
 /// A number as the solver sees it: with a sign and enough bits for every value
-/// it can have, since mixing bit-vectors with integers is very slow.
-enum Encoded {
+/// it can have, since mixing bit-vectors with integers is very slow. A function
+/// that needs integers has no bit-vectors at all.
+enum Numeral {
+    Constant(BigInt),
     Bits(BV),
     Unbounded(Int),
 }
 
-impl Encoded {
+impl Numeral {
     fn unbounded(self) -> Int {
         match self {
-            Encoded::Bits(b) => b.to_int(true),
-            Encoded::Unbounded(i) => i,
+            Numeral::Constant(n) => int(&n),
+            Numeral::Bits(b) => b.to_int(true),
+            Numeral::Unbounded(i) => i,
+        }
+    }
+
+    fn bits(self) -> Result<BV, Int> {
+        match self {
+            Numeral::Constant(n) => {
+                let width = n.bits() as u32 + 1;
+                let size = BigInt::from(1) << width;
+                let positive = if n.sign() == Sign::Minus { n + size } else { n };
+                Ok(bv(width, &positive.to_biguint().expect("not negative")))
+            }
+            Numeral::Bits(b) => Ok(b),
+            Numeral::Unbounded(i) => Err(i),
         }
     }
 }
 
-fn both(
-    a: Encoded,
-    b: Encoded,
-    width: fn(u32, u32) -> u32,
-    bits: impl FnOnce(&BV, &BV) -> BV,
-    unbounded: impl FnOnce(&Int, &Int) -> Int,
-) -> Encoded {
-    match (a, b) {
-        (Encoded::Bits(a), Encoded::Bits(b)) => {
-            let width = width(a.get_size(), b.get_size());
-            Encoded::Bits(bits(&widened(&a, width), &widened(&b, width)))
-        }
-        (a, b) => Encoded::Unbounded(unbounded(&a.unbounded(), &b.unbounded())),
-    }
+/// Both as bit-vectors, or both as integers.
+enum Both {
+    Bits(BV, BV),
+    Unbounded(Int, Int),
 }
 
 fn widened(a: &BV, width: u32) -> BV {
     if a.get_size() == width { a.clone() } else { a.sign_ext(width - a.get_size()) }
 }
 
-fn number(n: &Number, args: &[Term]) -> Encoded {
+/// Whether it is clear from how it is written that a number is not negative.
+fn never_negative(n: &Number) -> bool {
     match n {
-        Number::Constant(n) => {
-            let width = n.bits() as u32 + 1;
-            let size = BigInt::from(1) << width;
-            let positive = if n.sign() == Sign::Minus { n + size } else { n.clone() };
-            Encoded::Bits(bv(width, &positive.to_biguint().expect("not negative")))
+        Number::Constant(n) => n.sign() != Sign::Minus,
+        Number::Of { signed, .. } => !signed,
+        Number::Remainder(..) | Number::Bound(_) => true,
+        Number::Add(a, b) | Number::Multiply(a, b) | Number::If(_, a, b) => {
+            never_negative(a) && never_negative(b)
         }
-        Number::Of { signed, value: v, .. } => match value(v, args) {
-            Term::Bv(b) => Encoded::Bits(if *signed { b } else { b.zero_ext(1) }),
-            _ => unreachable!("resolved"),
-        },
-        Number::Unbounded(v) => match value(v, args) {
-            Term::Int(i) => Encoded::Unbounded(i),
-            _ => unreachable!("resolved"),
-        },
-        Number::Add(a, b) => {
-            let widest = |m: u32, n: u32| m.max(n) + 1;
-            both(number(a, args), number(b, args), widest, |a, b| a.bvadd(b), |a, b| a + b)
-        }
-        Number::Subtract(a, b) => {
-            let widest = |m: u32, n: u32| m.max(n) + 1;
-            both(number(a, args), number(b, args), widest, |a, b| a.bvsub(b), |a, b| a - b)
-        }
-        Number::Multiply(a, b) => {
-            both(number(a, args), number(b, args), |m, n| m + n, |a, b| a.bvmul(b), |a, b| a * b)
-        }
+        Number::Divide(a, by) => never_negative(a) && by.sign() == Sign::Plus,
+        Number::Sum { value, .. } => never_negative(value),
+        Number::Unbounded(_) | Number::Subtract(..) => false,
     }
 }
 
-pub(crate) fn value(v: &Expr, args: &[Term]) -> Term {
-    match v {
-        Expr::Param(i) => args[*i].clone(),
-        Expr::Field(record, field) => match value(record, args) {
-            Term::Rec(_, fields) => {
-                fields.into_iter().find(|(f, _)| f == field).expect("resolved").1
+impl<'a> Scope<'a> {
+    pub fn new(symbols: &'a Symbols<'a>, args: &'a [Term]) -> Self {
+        Scope { symbols, args, result: None, inside: None, places: RefCell::default() }
+    }
+
+    fn both(&self, a: &Number, b: &Number) -> Encoded<Both> {
+        let (a, b) = (self.number(a)?, self.number(b)?);
+        if self.symbols.whole {
+            return Ok(Both::Unbounded(a.unbounded(), b.unbounded()));
+        }
+        Ok(match (a.bits(), b.bits()) {
+            (Ok(a), Ok(b)) => Both::Bits(a, b),
+            (a, b) => {
+                let int = |n: Result<BV, Int>| n.map_or_else(|i| i, |b| b.to_int(true));
+                Both::Unbounded(int(a), int(b))
             }
-            _ => unreachable!("resolved"),
-        },
-        Expr::Truth(t) => Term::Bool(truth(t, args)),
-        Expr::Whole(n) => Term::Int(number(n, args).unbounded()),
-        Expr::Wrap(width, n) => Term::Bv(match number(n, args) {
-            Encoded::Bits(b) if b.get_size() < *width => widened(&b, *width),
-            Encoded::Bits(b) if b.get_size() == *width => b,
-            Encoded::Bits(b) => b.extract(width - 1, 0),
-            Encoded::Unbounded(i) => BV::from_int(&i, *width),
-        }),
+        })
     }
-}
 
-pub(crate) fn truth(t: &Truth, args: &[Term]) -> Bool {
-    match t {
-        Truth::Constant(b) => Bool::from_bool(*b),
-        Truth::Of(v) => value(v, args).bool(),
-        Truth::Not(a) => truth(a, args).not(),
-        Truth::And(a, b) => Bool::and(&[truth(a, args), truth(b, args)]),
-        Truth::Or(a, b) => Bool::or(&[truth(a, args), truth(b, args)]),
-        Truth::Same(a, b) => value(a, args).equals(&value(b, args)),
-        Truth::Compare(how, a, b) => {
-            use Comparison::*;
-            match (number(a, args), number(b, args)) {
-                (Encoded::Bits(a), Encoded::Bits(b)) => {
-                    let width = a.get_size().max(b.get_size());
-                    let (a, b) = (widened(&a, width), widened(&b, width));
-                    match how {
-                        Equal => a.eq(&b),
-                        NotEqual => a.eq(&b).not(),
-                        Less => a.bvslt(&b),
-                        LessEqual => a.bvsle(&b),
-                        Greater => b.bvslt(&a),
-                        GreaterEqual => b.bvsle(&a),
-                    }
+    fn calculated(
+        &self,
+        (a, b): (&Number, &Number),
+        width: fn(u32, u32) -> u32,
+        bits: impl FnOnce(&BV, &BV) -> BV,
+        unbounded: impl FnOnce(&Int, &Int) -> Int,
+    ) -> Encoded<Numeral> {
+        Ok(match self.both(a, b)? {
+            Both::Bits(a, b) => {
+                let width = width(a.get_size(), b.get_size());
+                Numeral::Bits(bits(&widened(&a, width), &widened(&b, width)))
+            }
+            Both::Unbounded(a, b) => Numeral::Unbounded(unbounded(&a, &b)),
+        })
+    }
+
+    fn number(&self, n: &Number) -> Encoded<Numeral> {
+        let widest = |m: u32, n: u32| m.max(n) + 1;
+        Ok(match n {
+            Number::Constant(n) => Numeral::Constant(n.clone()),
+            Number::Of { signed, value: v, .. } => match self.value(v)? {
+                Term::Bv(b) => Numeral::Bits(if *signed { b } else { b.zero_ext(1) }),
+                Term::Nat(n) => Numeral::Unbounded(if *signed { n.signed() } else { n.value }),
+                _ => unreachable!("resolved"),
+            },
+            Number::Unbounded(v) => match self.value(v)? {
+                Term::Int(i) => Numeral::Unbounded(i),
+                _ => unreachable!("resolved"),
+            },
+            Number::Add(a, b) => {
+                self.calculated((a, b), widest, |a, b| a.bvadd(b), |a, b| a + b)?
+            }
+            Number::Subtract(a, b) => {
+                self.calculated((a, b), widest, |a, b| a.bvsub(b), |a, b| a - b)?
+            }
+            Number::Multiply(a, b) => {
+                self.calculated((a, b), |m, n| m + n, |a, b| a.bvmul(b), |a, b| a * b)?
+            }
+            Number::Divide(a, by) => Numeral::Unbounded(self.integer(a)? / int(by)),
+            Number::Remainder(a, by) => Numeral::Unbounded(self.integer(a)?.modulo(int(by))),
+            Number::If(c, a, b) => {
+                let c = self.truth(c)?;
+                self.calculated((a, b), u32::max, |a, b| c.ite(a, b), |a, b| c.ite(a, b))?
+            }
+            Number::Bound(name) => {
+                let places = self.places.borrow();
+                let place = places.iter().rev().find(|(n, _)| n == name).expect("inside its sum");
+                Numeral::Unbounded(place.1.clone())
+            }
+            Number::Sum { name, count, value } => {
+                let count = self.integer(count)?;
+                let term = |place: &Int| {
+                    self.places.borrow_mut().push((*name, place.clone()));
+                    let term = self.integer(value);
+                    self.places.borrow_mut().pop();
+                    term
+                };
+                let depth = self.places.borrow().len();
+                let general = term(&Int::new_const(format!("place!{depth}")))?;
+                let sum = self.symbols.sum(&count, &general, never_negative(value), &term)?;
+                Numeral::Unbounded(sum)
+            }
+        })
+    }
+
+    fn integer(&self, n: &Number) -> Encoded<Int> {
+        Ok(self.number(n)?.unbounded())
+    }
+
+    /// The byte at a place of a sequence, and 0 outside of it.
+    fn element(&self, sequence: &Sequence, place: &Number) -> Encoded<Int> {
+        let pointer = self.value(&sequence.pointer)?;
+        let (size, place) = (self.integer(&sequence.size)?, self.integer(place)?);
+        let zero = Int::from_i64(0);
+        let byte = pointer.pointer().number(|way| match &way.base {
+            Base::Null => Ok(zero.clone()),
+            Base::Given(region) => Ok(self.symbols.byte(region, &(&way.offset.value + &place))),
+            Base::Own(_) => Err("a sequence in a local variable".into()),
+        })?;
+        Ok(Bool::and(&[&place.ge(0), &place.lt(&size)]).ite(&byte, &zero))
+    }
+
+    pub fn value(&self, v: &Expr) -> Encoded<Term> {
+        Ok(match v {
+            Expr::Param(i) => self.args[*i].clone(),
+            Expr::Result => self.result.expect("resolved").clone(),
+            Expr::Local(_) | Expr::Held(..) => self.inside.expect("resolved")(v)?,
+            Expr::Element(sequence, place) => {
+                Term::Nat(Nat::new(8, self.element(sequence, place)?))
+            }
+            Expr::Field(record, field) => match self.value(record)? {
+                Term::Rec(_, fields) => {
+                    fields.into_iter().find(|(f, _)| f == field).expect("resolved").1
                 }
-                (a, b) => {
-                    let (a, b) = (a.unbounded(), b.unbounded());
-                    match how {
+                _ => unreachable!("resolved"),
+            },
+            Expr::Truth(t) => Term::Bool(self.truth(t)?),
+            Expr::Whole(n) => Term::Int(self.integer(n)?),
+            Expr::Wrap(width, n) => {
+                let n = self.number(n)?;
+                if let Numeral::Constant(n) = &n {
+                    let size = BigInt::from(1) << *width;
+                    let rest = ((n % &size) + &size) % size;
+                    return Ok(self.symbols.bits(*width, &rest.to_biguint().expect("positive")));
+                }
+                if self.symbols.whole {
+                    return Ok(Term::Nat(Nat::wrapped(*width, &n.unbounded())));
+                }
+                Term::Bv(match n.bits() {
+                    Ok(b) if b.get_size() <= *width => widened(&b, *width),
+                    Ok(b) => b.extract(width - 1, 0),
+                    Err(i) => BV::from_int(&i, *width),
+                })
+            }
+        })
+    }
+
+    pub fn truth(&self, t: &Truth) -> Encoded<Bool> {
+        Ok(match t {
+            Truth::Constant(b) => Bool::from_bool(*b),
+            Truth::Of(v) => self.value(v)?.bool(),
+            Truth::Not(a) => self.truth(a)?.not(),
+            Truth::And(a, b) => Bool::and(&[self.truth(a)?, self.truth(b)?]),
+            Truth::Or(a, b) => Bool::or(&[self.truth(a)?, self.truth(b)?]),
+            Truth::Same(a, b) => self.value(a)?.equals(&self.value(b)?),
+            Truth::Compare(how, a, b) => {
+                use Comparison::*;
+                match self.both(a, b)? {
+                    Both::Bits(a, b) => {
+                        let width = a.get_size().max(b.get_size());
+                        let (a, b) = (widened(&a, width), widened(&b, width));
+                        match how {
+                            Equal => a.eq(&b),
+                            NotEqual => a.eq(&b).not(),
+                            Less => a.bvslt(&b),
+                            LessEqual => a.bvsle(&b),
+                            Greater => b.bvslt(&a),
+                            GreaterEqual => b.bvsle(&a),
+                        }
+                    }
+                    Both::Unbounded(a, b) => match how {
                         Equal => a.eq(&b),
                         NotEqual => a.eq(&b).not(),
                         Less => a.lt(&b),
                         LessEqual => a.le(&b),
                         Greater => a.gt(&b),
                         GreaterEqual => a.ge(&b),
-                    }
+                    },
                 }
             }
-        }
+            Truth::Readable(pointer, count) => {
+                let (pointer, count) = (self.value(pointer)?, self.integer(count)?);
+                let there = pointer.pointer().truth(|way| match &way.base {
+                    Base::Null => Ok(Bool::from_bool(false)),
+                    Base::Given(region) => {
+                        let written = self.symbols.all_written(region, &way.offset.value, &count);
+                        let inside = within(&way.offset, &count, &region.size.value);
+                        Ok(Bool::and(&[&region.live, &inside, &written]))
+                    }
+                    Base::Own(_) => Err("a pointer to a local variable in a contract".into()),
+                })?;
+                Bool::or(&[&count.le(0), &there])
+            }
+        })
     }
 }
 
 // As values
 
-fn count(n: &Number, args: &[Value]) -> BigInt {
-    match n {
-        Number::Constant(n) => n.clone(),
-        Number::Of { signed: with_sign, value: v, .. } => match compute(v, args) {
-            Value::Bv(width, bits) if *with_sign => signed(width, &bits),
-            Value::Bv(_, bits) => bits.into(),
-            _ => unreachable!("resolved"),
-        },
-        Number::Unbounded(v) => match compute(v, args) {
-            Value::Int(i) => i,
-            _ => unreachable!("resolved"),
-        },
-        Number::Add(a, b) => count(a, args) + count(b, args),
-        Number::Subtract(a, b) => count(a, args) - count(b, args),
-        Number::Multiply(a, b) => count(a, args) * count(b, args),
+/// What the names in a contract or a claim stand for, in one run.
+pub(crate) struct Given<'a> {
+    pub args: &'a [Value],
+    pub result: Option<&'a Value>,
+    pub inside: Option<Inside<'a, Computed<Value>>>,
+    places: RefCell<Vec<(u32, BigInt)>>,
+    /// Terms of sums that may still be added up.
+    left: Cell<u64>,
+}
+
+/// Fails if it takes too long, or if something is not there.
+pub(crate) type Computed<T> = Result<T, String>;
+
+impl<'a> Given<'a> {
+    pub fn new(args: &'a [Value]) -> Self {
+        let left = Cell::new(1 << 20);
+        Given { args, result: None, inside: None, places: RefCell::default(), left }
+    }
+
+    fn count(&self, n: &Number) -> Computed<BigInt> {
+        Ok(match n {
+            Number::Constant(n) => n.clone(),
+            Number::Of { signed: with_sign, value: v, .. } => match self.compute(v)? {
+                Value::Bv(width, bits) if *with_sign => signed(width, &bits),
+                Value::Bv(_, bits) => bits.into(),
+                _ => unreachable!("resolved"),
+            },
+            Number::Unbounded(v) => match self.compute(v)? {
+                Value::Int(i) => i,
+                _ => unreachable!("resolved"),
+            },
+            Number::Add(a, b) => self.count(a)? + self.count(b)?,
+            Number::Subtract(a, b) => self.count(a)? - self.count(b)?,
+            Number::Multiply(a, b) => self.count(a)? * self.count(b)?,
+            Number::Divide(a, by) => {
+                let a = self.count(a)?;
+                let rest = remainder(&a, by);
+                (a - rest) / by
+            }
+            Number::Remainder(a, by) => remainder(&self.count(a)?, by),
+            Number::If(c, a, b) => self.count(if self.holds(c)? { a } else { b })?,
+            Number::Bound(name) => {
+                let places = self.places.borrow();
+                places.iter().rev().find(|(n, _)| n == name).expect("inside its sum").1.clone()
+            }
+            Number::Sum { name, count, value } => {
+                let count = self.count(count)?;
+                let (mut sum, mut place) = (BigInt::ZERO, BigInt::ZERO);
+                while place < count {
+                    let left = self.left.get().checked_sub(1);
+                    self.left.set(left.ok_or("a sum is too long to be added up")?);
+                    self.places.borrow_mut().push((*name, place.clone()));
+                    let term = self.count(value);
+                    self.places.borrow_mut().pop();
+                    sum += term?;
+                    place += 1;
+                }
+                sum
+            }
+        })
+    }
+
+    pub fn compute(&self, v: &Expr) -> Computed<Value> {
+        Ok(match v {
+            Expr::Param(i) => self.args[*i].clone(),
+            Expr::Result => self.result.expect("resolved").clone(),
+            Expr::Local(_) | Expr::Held(..) => self.inside.expect("resolved")(v)?,
+            Expr::Element(sequence, place) => {
+                let (size, place) = (self.count(&sequence.size)?, self.count(place)?);
+                if place.sign() == Sign::Minus || place >= size {
+                    return Ok(Value::bv(8, 0u8));
+                }
+                let Value::Ptr(pointer) = self.compute(&sequence.pointer)? else {
+                    unreachable!("resolved")
+                };
+                let byte = match &pointer.base {
+                    value::Base::Given(block) => {
+                        let at = usize::try_from(place + pointer.offset).ok();
+                        at.and_then(|at| block.bytes.get(at).copied()).flatten()
+                    }
+                    value::Base::Null => Some(0),
+                    value::Base::Own(_) => None,
+                };
+                Value::bv(8, byte.ok_or("it is about a byte that is not there")?)
+            }
+            Expr::Field(record, field) => match self.compute(record)? {
+                Value::Rec(_, fields) => {
+                    fields.into_iter().find(|(f, _)| f == field).expect("resolved").1
+                }
+                _ => unreachable!("resolved"),
+            },
+            Expr::Truth(t) => Value::Bool(self.holds(t)?),
+            Expr::Whole(n) => Value::Int(self.count(n)?),
+            Expr::Wrap(width, n) => {
+                let rest = remainder(&self.count(n)?, &(BigInt::from(1) << *width));
+                Value::Bv(*width, rest.to_biguint().expect("not negative"))
+            }
+        })
+    }
+
+    pub fn holds(&self, t: &Truth) -> Computed<bool> {
+        Ok(match t {
+            Truth::Constant(b) => *b,
+            Truth::Of(v) => self.compute(v)? == Value::Bool(true),
+            Truth::Not(a) => !self.holds(a)?,
+            Truth::And(a, b) => self.holds(a)? && self.holds(b)?,
+            Truth::Or(a, b) => self.holds(a)? || self.holds(b)?,
+            Truth::Same(a, b) => self.compute(a)? == self.compute(b)?,
+            Truth::Compare(how, a, b) => {
+                let order = self.count(a)?.cmp(&self.count(b)?);
+                match how {
+                    Comparison::Equal => order.is_eq(),
+                    Comparison::NotEqual => order.is_ne(),
+                    Comparison::Less => order.is_lt(),
+                    Comparison::LessEqual => order.is_le(),
+                    Comparison::Greater => order.is_gt(),
+                    Comparison::GreaterEqual => order.is_ge(),
+                }
+            }
+            Truth::Readable(pointer, count) => {
+                let count = self.count(count)?;
+                if count.sign() != Sign::Plus {
+                    return Ok(true);
+                }
+                let Value::Ptr(pointer) = self.compute(pointer)? else { unreachable!("resolved") };
+                let block = match &pointer.base {
+                    value::Base::Null => return Ok(false),
+                    value::Base::Given(block) => block,
+                    value::Base::Own(_) => return Err("a pointer to a local variable".into()),
+                };
+                let end = usize::try_from(count + pointer.offset).ok();
+                let start = usize::try_from(pointer.offset).ok();
+                let these = start.zip(end).and_then(|(start, end)| block.bytes.get(start..end));
+                block.live && these.is_some_and(|bytes| bytes.iter().all(Option::is_some))
+            }
+        })
     }
 }
 
-pub(crate) fn compute(v: &Expr, args: &[Value]) -> Value {
-    match v {
-        Expr::Param(i) => args[*i].clone(),
-        Expr::Field(record, field) => match compute(record, args) {
-            Value::Rec(_, fields) => {
-                fields.into_iter().find(|(f, _)| f == field).expect("resolved").1
-            }
-            _ => unreachable!("resolved"),
-        },
-        Expr::Truth(t) => Value::Bool(holds(t, args)),
-        Expr::Whole(n) => Value::Int(count(n, args)),
-        Expr::Wrap(width, n) => {
-            let size = BigInt::from(1) << *width;
-            let rest = ((count(n, args) % &size) + &size) % size;
-            Value::Bv(*width, rest.to_biguint().expect("not negative"))
-        }
-    }
-}
-
-pub(crate) fn holds(t: &Truth, args: &[Value]) -> bool {
-    match t {
-        Truth::Constant(b) => *b,
-        Truth::Of(v) => compute(v, args) == Value::Bool(true),
-        Truth::Not(a) => !holds(a, args),
-        Truth::And(a, b) => holds(a, args) && holds(b, args),
-        Truth::Or(a, b) => holds(a, args) || holds(b, args),
-        Truth::Same(a, b) => compute(a, args) == compute(b, args),
-        Truth::Compare(how, a, b) => {
-            let order = count(a, args).cmp(&count(b, args));
-            match how {
-                Comparison::Equal => order.is_eq(),
-                Comparison::NotEqual => order.is_ne(),
-                Comparison::Less => order.is_lt(),
-                Comparison::LessEqual => order.is_le(),
-                Comparison::Greater => order.is_gt(),
-                Comparison::GreaterEqual => order.is_ge(),
-            }
-        }
-    }
+/// Never negative, for a positive divisor.
+fn remainder(n: &BigInt, by: &BigInt) -> BigInt {
+    ((n % by) + by) % by
 }
 
 /// Whether the caller did its part.
-pub(crate) fn required(c: &Contract, args: &[Value]) -> bool {
-    c.requires.iter().all(|(_, t)| holds(t, args))
+pub(crate) fn required(c: &Contract, args: &[Value]) -> Computed<bool> {
+    let given = Given::new(args);
+    c.requires.iter().try_fold(true, |all, (_, t)| Ok(all && given.holds(t)?))
+}
+
+/// Whether a contract or claim is about bytes, sums or remainders, which are
+/// encoded with whole numbers.
+pub(crate) fn needs_whole<'a>(truths: impl IntoIterator<Item = &'a Truth>) -> bool {
+    let mut found = false;
+    for t in truths {
+        visit(Part::Truth(t), &mut |part| {
+            found |= matches!(
+                part,
+                Part::Truth(Truth::Readable(..))
+                    | Part::Value(Expr::Element(..))
+                    | Part::Number(Number::Divide(..) | Number::Remainder(..) | Number::Sum { .. })
+            );
+        });
+    }
+    found
+}
+
+pub(crate) fn contract_needs_whole(c: &Contract) -> bool {
+    let requires = c.requires.iter().map(|(_, t)| t);
+    let results: Vec<Truth> = c.cases.iter().filter_map(|case| outcome(&case.outcome)).collect();
+    needs_whole(requires.chain(c.cases.iter().map(|case| &case.when)).chain(&results))
+}
+
+/// The condition or value of an outcome, in a form that can be looked through.
+fn outcome(o: &Outcome) -> Option<Truth> {
+    match o {
+        Outcome::Returns(v) => Some(Truth::Of(v.clone().into())),
+        Outcome::Such(t) => Some(t.clone()),
+        Outcome::Raises(_) | Outcome::Unspecified => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Truth(&'a Truth),
+    Value(&'a Expr),
+    Number(&'a Number),
+}
+
+/// Calls `see` with a part of a contract and everything inside it.
+fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
+    see(part);
+    let inside: Vec<Part> = match part {
+        Part::Truth(t) => match t {
+            Truth::Constant(_) => vec![],
+            Truth::Of(v) => vec![Part::Value(v)],
+            Truth::Not(a) => vec![Part::Truth(a)],
+            Truth::And(a, b) | Truth::Or(a, b) => vec![Part::Truth(a), Part::Truth(b)],
+            Truth::Same(a, b) => vec![Part::Value(a), Part::Value(b)],
+            Truth::Compare(_, a, b) => vec![Part::Number(a), Part::Number(b)],
+            Truth::Readable(v, n) => vec![Part::Value(v), Part::Number(n)],
+        },
+        Part::Value(v) => match v {
+            Expr::Param(_) | Expr::Result | Expr::Local(_) | Expr::Held(..) => vec![],
+            Expr::Element(s, n) => {
+                vec![Part::Value(&s.pointer), Part::Number(&s.size), Part::Number(n)]
+            }
+            Expr::Field(v, _) => vec![Part::Value(v)],
+            Expr::Truth(t) => vec![Part::Truth(t)],
+            Expr::Wrap(_, n) | Expr::Whole(n) => vec![Part::Number(n)],
+        },
+        Part::Number(n) => match n {
+            Number::Constant(_) | Number::Bound(_) => vec![],
+            Number::Of { value: v, .. } | Number::Unbounded(v) => vec![Part::Value(v)],
+            Number::Add(a, b) | Number::Subtract(a, b) | Number::Multiply(a, b) => {
+                vec![Part::Number(a), Part::Number(b)]
+            }
+            Number::Divide(a, _) | Number::Remainder(a, _) => vec![Part::Number(a)],
+            Number::If(c, a, b) => vec![Part::Truth(c), Part::Number(a), Part::Number(b)],
+            Number::Sum { count, value, .. } => vec![Part::Number(count), Part::Number(value)],
+        },
+    };
+    inside.into_iter().for_each(|part| visit(part, see));
 }
 
 // The contract itself
@@ -244,41 +580,89 @@ impl Fault {
     }
 }
 
-fn unknowns(package: &Package, c: &Contract) -> Result<Vec<Term>, String> {
-    c.params.iter().map(|p| Term::fresh(&p.name, &p.ty, package)).collect()
+fn unknowns(symbols: &Symbols, c: &Contract) -> Encoded<Vec<Term>> {
+    c.params.iter().map(|p| Term::fresh(&p.name, &p.ty, symbols)).collect()
+}
+
+/// The conditions of a contract as terms: what it requires, and when each case
+/// applies.
+fn conditions(symbols: &Symbols, c: &Contract, args: &[Term]) -> Encoded<(Vec<Bool>, Vec<Bool>)> {
+    let scope = Scope::new(symbols, args);
+    let requires = c.requires.iter().map(|(_, t)| scope.truth(t)).collect::<Encoded<_>>()?;
+    let cases = c.cases.iter().map(|case| scope.truth(&case.when)).collect::<Encoded<_>>()?;
+    Ok((requires, cases))
+}
+
+/// Whether contracts are encoded with whole numbers, given what the functions
+/// around them need.
+fn symbols<'a>(package: &'a Package, c: &Contract) -> Symbols<'a> {
+    let pointers = c.params.iter().any(|p| has_pointer(package, &p.ty));
+    Symbols::new(package, pointers || contract_needs_whole(c))
+}
+
+pub(crate) fn has_pointer(package: &Package, ty: &Type) -> bool {
+    match ty {
+        Type::Ptr => true,
+        Type::Rec(name) => {
+            let def = package.types.iter().find(|t| t.name == *name).expect("validated");
+            def.fields.iter().any(|f| has_pointer(package, &f.ty))
+        }
+        _ => false,
+    }
+}
+
+/// Asks for values that make all of these true. With pointers and sums, small
+/// ones are easier to read, and only they are sure to be right.
+fn example(
+    symbols: &Symbols,
+    these: &[&Bool],
+    args: &[Term],
+    options: &Options,
+) -> Result<Option<Vec<Value>>, String> {
+    let facts = symbols.facts();
+    let query = Query::new(facts.iter().chain(these.iter().copied()));
+    let answer = query.ask(options.limits);
+    if options.cross_check && !matches!(answer, Answer::Unknown(_)) {
+        let found = matches!(answer, Answer::Satisfiable(_));
+        match query.ask_cvc5(options.limits) {
+            Ok(Some(other)) if other == found => {}
+            Ok(Some(_)) => return Err("internal error: Z3 and cvc5 disagree".into()),
+            Ok(None) => return Err("cvc5 gave no answer".into()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let model = match answer {
+        Answer::Unsatisfiable => return Ok(None),
+        Answer::Unknown(reason) => return Err(reason),
+        Answer::Satisfiable(model) => model,
+    };
+    let read = |model: &Model| args.iter().map(|a| a.value(model)).collect::<Option<Vec<_>>>();
+    for small in symbols.small() {
+        let all = facts.iter().chain(these.iter().copied()).chain(&small);
+        if let Answer::Satisfiable(model) = Query::new(all).ask(options.limits)
+            && let Some(values) = read(&model)
+        {
+            return Ok(Some(values));
+        }
+    }
+    read(&model).map(Some).ok_or_else(|| "the solver's answer could not be read".into())
 }
 
 /// Examines a contract without any code.
 pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Problem> {
-    let args = match unknowns(package, c) {
-        Ok(args) => args,
+    let symbols = symbols(package, c);
+    let encoded = unknowns(&symbols, c)
+        .and_then(|args| conditions(&symbols, c, &args).map(|(r, cases)| (args, r, cases)));
+    let (args, requires, cases) = match encoded {
+        Ok(encoded) => encoded,
         Err(reason) => {
             return vec![Problem { at: c.at, what: Fault::Undecided(reason), example: None }];
         }
     };
-    let requires: Vec<Bool> = c.requires.iter().map(|(_, t)| truth(t, &args)).collect();
-    let cases: Vec<Bool> = c.cases.iter().map(|case| truth(&case.when, &args)).collect();
     // `Some` with inputs if they can all be true at once.
-    let possible = |conditions: &[&Bool]| -> Result<Option<Vec<Value>>, String> {
-        let query = Query::new(requires.iter().chain(conditions.iter().copied()));
-        let answer = query.ask(options.limits);
-        if options.cross_check && !matches!(answer, Answer::Unknown(_)) {
-            let found = matches!(answer, Answer::Satisfiable(_));
-            match query.ask_cvc5(options.limits) {
-                Ok(Some(other)) if other == found => {}
-                Ok(Some(_)) => return Err("internal error: Z3 and cvc5 disagree".into()),
-                Ok(None) => return Err("cvc5 gave no answer".into()),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        match answer {
-            Answer::Unsatisfiable => Ok(None),
-            Answer::Unknown(reason) => Err(reason),
-            Answer::Satisfiable(model) => {
-                let values = args.iter().map(|a| a.value(&model)).collect::<Option<Vec<_>>>();
-                values.map(Some).ok_or_else(|| "the solver's answer could not be read".into())
-            }
-        }
+    let possible = |conditions: &[&Bool]| {
+        let all: Vec<&Bool> = requires.iter().chain(conditions.iter().copied()).collect();
+        example(&symbols, &all, &args, options)
     };
 
     let mut problems = vec![];
@@ -294,8 +678,10 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
     }
     // Examples are confirmed by the other reading of the contract.
     let confirmed = |values: &[Value], test: &dyn Fn(&[bool]) -> bool| {
-        let applies: Vec<bool> = c.cases.iter().map(|case| holds(&case.when, values)).collect();
-        required(c, values) && test(&applies)
+        let given = Given::new(values);
+        let applies = c.cases.iter().map(|case| given.holds(&case.when));
+        required(c, values) == Ok(true)
+            && applies.collect::<Computed<Vec<bool>>>().is_ok_and(|applies| test(&applies))
     };
     let mismatch = || Fault::Undecided("internal error: the solver's example is wrong".into());
 
@@ -357,16 +743,27 @@ pub fn samples(package: &Package, c: &Contract, options: &Options) -> Vec<Sample
     let mut leaves = vec![];
     c.params.iter().for_each(|p| find_leaves(package, &p.ty, &mut leaves));
     let constants = constants(c);
-    let pools: Vec<Vec<Value>> = leaves.iter().map(|ty| simple_values(ty, &constants)).collect();
+    let mut pools: Vec<Vec<Value>> =
+        leaves.iter().map(|ty| simple_values(ty, &constants)).collect();
+    if leaves.contains(&Type::Ptr) {
+        // A number may say how many bytes there are.
+        for (pool, ty) in pools.iter_mut().zip(&leaves) {
+            if let Type::Bv(width) = ty {
+                let lengths = [8u8, 3, 1, 0, 2].map(|n| Value::bv(*width, n));
+                pool.retain(|v| !lengths.contains(v));
+                pool.splice(0..0, lengths);
+            }
+        }
+    }
     let total = pools.iter().try_fold(1usize, |n, p| n.checked_mul(p.len())).unwrap_or(usize::MAX);
     let mut found: Vec<Vec<Sample>> = vec![vec![]; c.cases.len()];
     let sample = |case: usize, inputs: Vec<Value>| {
         let result = match &c.cases[case].outcome {
-            Outcome::Returns(v) => Some(Ok(compute(v, &inputs))),
+            Outcome::Returns(v) => Some(Ok(Given::new(&inputs).compute(v)?)),
             Outcome::Raises(kind) => Some(Err(kind.clone())),
-            Outcome::Unspecified => None,
+            Outcome::Such(_) | Outcome::Unspecified => None,
         };
-        Sample { case, inputs, result }
+        Ok::<_, String>(Sample { case, inputs, result })
     };
     if pools.iter().all(|p| !p.is_empty()) {
         for n in 0..total.min(TRIES) {
@@ -378,21 +775,31 @@ pub fn samples(package: &Package, c: &Contract, options: &Options) -> Vec<Sample
             });
             let inputs = c.params.iter().map(|p| assemble(package, &p.ty, &mut chosen));
             let inputs: Vec<Value> = inputs.collect();
-            let case = c.cases.iter().position(|case| holds(&case.when, &inputs));
-            if let Some(case) = case.filter(|i| found[*i].len() < EACH && required(c, &inputs)) {
-                found[case].push(sample(case, inputs));
+            if required(c, &inputs) != Ok(true) {
+                continue;
+            }
+            let given = Given::new(&inputs);
+            let case = c.cases.iter().position(|case| given.holds(&case.when) == Ok(true));
+            if let Some(case) = case.filter(|i| found[*i].len() < EACH)
+                && let Ok(sample) = sample(case, inputs)
+            {
+                found[case].push(sample);
             }
         }
     }
     let missing: Vec<usize> = (0..c.cases.len()).filter(|i| found[*i].is_empty()).collect();
-    if let Ok(args) = unknowns(package, c) {
+    let symbols = symbols(package, c);
+    if let Ok(args) = unknowns(&symbols, c)
+        && let Ok((requires, cases)) = conditions(&symbols, c, &args)
+    {
+        let options = Options { cross_check: false, ..options.clone() };
         for case in missing {
-            let requires = c.requires.iter().map(|(_, t)| truth(t, &args));
-            let all: Vec<Bool> = requires.chain([truth(&c.cases[case].when, &args)]).collect();
-            if let Answer::Satisfiable(model) = Query::new(&all).ask(options.limits)
-                && let Some(values) = args.iter().map(|a| a.value(&model)).collect()
+            let all: Vec<&Bool> = requires.iter().chain([&cases[case]]).collect();
+            if let Ok(Some(values)) = example(&symbols, &all, &args, &options)
+                && Given::new(&values).holds(&c.cases[case].when) == Ok(true)
+                && let Ok(sample) = sample(case, values)
             {
-                found[case].push(sample(case, values));
+                found[case].push(sample);
             }
         }
     }
@@ -424,50 +831,15 @@ fn assemble(package: &Package, ty: &Type, leaves: &mut dyn Iterator<Item = Value
 }
 
 fn constants(c: &Contract) -> Vec<BigInt> {
-    fn numbers(n: &Number, into: &mut Vec<BigInt>) {
-        match n {
-            Number::Constant(n) => into.push(n.clone()),
-            Number::Of { value: v, .. } | Number::Unbounded(v) => values(v, into),
-            Number::Add(a, b) | Number::Subtract(a, b) | Number::Multiply(a, b) => {
-                numbers(a, into);
-                numbers(b, into);
-            }
-        }
-    }
-    fn values(v: &Expr, into: &mut Vec<BigInt>) {
-        match v {
-            Expr::Param(_) => {}
-            Expr::Field(v, _) => values(v, into),
-            Expr::Truth(t) => truths(t, into),
-            Expr::Wrap(_, n) | Expr::Whole(n) => numbers(n, into),
-        }
-    }
-    fn truths(t: &Truth, into: &mut Vec<BigInt>) {
-        match t {
-            Truth::Constant(_) => {}
-            Truth::Of(v) => values(v, into),
-            Truth::Not(a) => truths(a, into),
-            Truth::And(a, b) | Truth::Or(a, b) => {
-                truths(a, into);
-                truths(b, into);
-            }
-            Truth::Same(a, b) => {
-                values(a, into);
-                values(b, into);
-            }
-            Truth::Compare(_, a, b) => {
-                numbers(a, into);
-                numbers(b, into);
-            }
-        }
-    }
     let mut found = vec![];
-    c.requires.iter().for_each(|(_, t)| truths(t, &mut found));
-    for case in &c.cases {
-        truths(&case.when, &mut found);
-        if let Outcome::Returns(v) = &case.outcome {
-            values(v, &mut found);
-        }
+    let results: Vec<Truth> = c.cases.iter().filter_map(|case| outcome(&case.outcome)).collect();
+    let requires = c.requires.iter().map(|(_, t)| t);
+    for t in requires.chain(c.cases.iter().map(|case| &case.when)).chain(&results) {
+        visit(Part::Truth(t), &mut |part| {
+            if let Part::Number(Number::Constant(n)) = part {
+                found.push(n.clone());
+            }
+        });
     }
     let mut seen = std::collections::HashSet::new();
     found.retain(|n| seen.insert(n.clone()));
@@ -486,6 +858,11 @@ fn simple_values(ty: &Type, constants: &[BigInt]) -> Vec<Value> {
     let mut all: Vec<Value> = match ty {
         Type::Bool => vec![Value::Bool(false), Value::Bool(true)],
         Type::Int => numbers().map(Value::Int).collect(),
+        Type::Ptr => {
+            let data: [&[u8]; 3] = [&[0, 1, 242, 3, 244, 245, 246, 247], &[1, 2, 3], &[255]];
+            let blocks = data.iter().zip(1..).map(|(bytes, id)| Pointer::to_bytes(id, bytes));
+            blocks.chain([Pointer::NULL]).map(Value::Ptr).collect()
+        }
         Type::Bv(width) => {
             let size = BigInt::from(1) << *width;
             let largest = &size - 1;
@@ -510,11 +887,75 @@ fn simple_values(ty: &Type, constants: &[BigInt]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, LazyLock};
+
     use proptest::prelude::*;
-    use stemma_solver::z3::ast::Bool as Z3Bool;
-    use stemma_solver::z3::{self};
 
     use super::*;
+
+    /// The checksum as RFC 1071 describes it in words: the 16-bit words are
+    /// added one by one, each overflow is added back in, and what is stored is
+    /// the complement.
+    fn rfc_1071(data: &[u8]) -> u16 {
+        let sum = data.chunks(2).fold(0u16, |sum, word| {
+            let word = u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]);
+            let (sum, overflow) = sum.overflowing_add(word);
+            sum + u16::from(overflow)
+        });
+        !sum
+    }
+
+    /// The proofs are only as good as the definitions in the chapter.
+    #[test]
+    fn the_checksum_chapter_means_what_the_rfc_says() {
+        use stemma_spec::syntax::Item;
+        use stemma_spec::{Place, chapter, parse, set::Set};
+        let package =
+            stemma_core::read_text(include_str!("../../../tests/core/loops.core")).unwrap();
+        let text = include_str!("../../../docs/chapters/internet-checksum.md");
+        let parts = chapter::read(text).unwrap();
+        // The chapter's own words, but about a function that is in this package.
+        let of = "contract minimaltcpip::internet_checksum(bytes: byte_view)";
+        let (_, stated) = text.split_once(of).expect("the chapter has this contract");
+        let stated = stated.split("```").next().unwrap();
+        let stated = stated.replace("bytes.data_", "p").replace("bytes.length_", "n");
+        let contract = format!("contract fixed.total(p: const uint8_t*, n: uint64)\n{stated}")
+            .replace("returns uint16(", "returns uint32(");
+        let mut items: Vec<_> = chapter::items(&parts)
+            .filter(|item| matches!(item, Item::Define(_)))
+            .map(|item| ((), item.clone()))
+            .collect();
+        items.push(((), parse(&contract, Place { line: 1, column: 1 }).unwrap().remove(0)));
+        let set = Set::new(&items, &package).unwrap();
+        let [(_, contract)] = &set.contracts[..] else { panic!("{set:?}") };
+        let Outcome::Returns(result) = &contract.cases[0].outcome else { panic!("{contract:?}") };
+        let stated = |data: &[u8]| {
+            let pointer = Value::Ptr(value::Pointer::to_bytes(1, data));
+            let args = [pointer, Value::bv(64, data.len() as u64)];
+            assert_eq!(required(contract, &args), Ok(true));
+            Given::new(&args).compute(result).unwrap()
+        };
+        let compare = |data: &[u8]| {
+            assert_eq!(stated(data), Value::bv(32, rfc_1071(data)), "{} bytes", data.len());
+        };
+
+        // The example in the RFC.
+        let example = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(rfc_1071(&example), 0x220d);
+        compare(&example);
+        // Nothing, only zeros, and as much as there can be.
+        for length in [0, 1, 2, 3, 65_534, 65_535] {
+            compare(&vec![0; length]);
+            compare(&vec![0xff; length]);
+        }
+        let mut runner = proptest::test_runner::TestRunner::default();
+        let data = proptest::collection::vec(any::<u8>(), 0..200);
+        let tried = runner.run(&data, |data| {
+            compare(&data);
+            Ok(())
+        });
+        tried.unwrap();
+    }
 
     /// Parameters 0 and 1 have the same width, 2 has another one, 3 is
     /// unbounded.
@@ -539,6 +980,11 @@ mod tests {
                     .prop_map(|(a, b)| Number::Subtract(a.into(), b.into())),
                 (inner.clone(), inner.clone())
                     .prop_map(|(a, b)| Number::Multiply(a.into(), b.into())),
+                (inner.clone(), 1i64..100).prop_map(|(a, n)| Number::Divide(a.into(), n.into())),
+                (inner.clone(), 1i64..100).prop_map(|(a, n)| Number::Remainder(a.into(), n.into())),
+                (any::<bool>(), inner.clone(), inner.clone()).prop_map(|(c, a, b)| {
+                    Number::If(Truth::Constant(c).into(), a.into(), b.into())
+                }),
                 (inner, any::<bool>(), 1u32..40).prop_map(|(a, signed, width)| Number::Of {
                     signed,
                     width,
@@ -580,13 +1026,17 @@ mod tests {
         prop_oneof![edge, any::<u128>().prop_map(move |n| Value::bv(width, n))]
     }
 
-    fn term(value: &Value) -> Term {
+    fn term(value: &Value, symbols: &Symbols) -> Term {
         match value {
-            Value::Bv(width, n) => Term::Bv(bv(*width, n)),
-            Value::Int(i) => Term::Int(i.to_string().parse().unwrap()),
+            Value::Bv(width, n) => symbols.bits(*width, n),
+            Value::Int(i) => Term::Int(int(i)),
             _ => unreachable!(),
         }
     }
+
+    static PACKAGE: LazyLock<Package> = LazyLock::new(|| {
+        stemma_core::read_text(include_str!("../../../tests/core/engine.core")).unwrap()
+    });
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(5_000))]
@@ -601,10 +1051,69 @@ mod tests {
             })
         ) {
             let args = [args.0, args.1, args.2, args.3];
-            let terms: Vec<Term> = args.iter().map(term).collect();
-            let encoded: Z3Bool = super::truth(&truth, &terms);
-            let found = z3::Model::new().eval(&encoded, true).unwrap().as_bool();
-            prop_assert_eq!(found, Some(holds(&truth, &args)), "{:?} {:?}", truth, args);
+            let expected = Given::new(&args).holds(&truth);
+            for whole in [false, true] {
+                let symbols = Symbols::new(&PACKAGE, whole);
+                let terms: Vec<Term> = args.iter().map(|a| term(a, &symbols)).collect();
+                let encoded = Scope::new(&symbols, &terms).truth(&truth).unwrap();
+                let found = Model::new().eval(&encoded, true).unwrap().as_bool();
+                prop_assert_eq!(found.ok_or_else(String::new), expected.clone(), "{:?} {:?}", truth, args);
+            }
+        }
+
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// Sums and bytes are described by facts, so here the solver has to find
+        /// the value, and no other one.
+        #[test]
+        fn sums_and_bytes_agree(
+            bytes in proptest::collection::vec(any::<u8>(), 0..6),
+            (count, skip, by, constant) in (-1i64..8, 0u64..3, 1i64..5, -3i64..4),
+            divide in any::<bool>(),
+        ) {
+            // sum of (data[k + skip] div by, or if k mod by == 1 then ...) + constant
+            let skipped = Number::Add(Number::Bound(0).into(), Number::Constant(skip.into()).into());
+            let data = Sequence {
+                pointer: Expr::Param(0),
+                size: Number::Constant(bytes.len().into()),
+            };
+            let element = Expr::Element(data.into(), skipped.into());
+            let byte = Arc::new(Number::Of { signed: false, width: 8, value: element.into() });
+            let rest = Number::Remainder(Number::Bound(0).into(), by.into());
+            let odd = Truth::Compare(Comparison::Equal, rest, Number::Constant(1.into()));
+            let part = match divide {
+                true => Number::Divide(byte, by.into()),
+                false => Number::If(odd.into(), byte, Number::Constant(7.into()).into()),
+            };
+            let value = Number::Add(part.into(), Number::Constant(constant.into()).into());
+            let count = Number::Constant(count.into());
+            let sum = Number::Sum { name: 0, count: count.into(), value: value.into() };
+
+            let args = [Value::Ptr(Pointer::to_bytes(1, &bytes))];
+            let expected = Given::new(&args).count(&sum).unwrap();
+            let mut symbols = Symbols::new(&PACKAGE, true);
+            symbols.unfold = 9;
+            let pointer = crate::pointer::Pointer::fresh("p", &symbols);
+            let region = symbols.regions.borrow()[0].clone();
+            let zero = Int::from_i64(0);
+            let mut known = vec![pointer.region().ne(&zero), region.start.value.eq(&zero)];
+            for (i, b) in bytes.iter().enumerate() {
+                let place = Int::from_u64(i as u64);
+                known.push(symbols.byte(&region, &place).eq(Int::from_u64((*b).into())));
+            }
+            let terms = [Term::Ptr(pointer)];
+            let scope = Scope::new(&symbols, &terms);
+            let equal = Truth::Compare(Comparison::Equal, sum, Number::Constant(expected));
+            let equal = scope.truth(&equal).unwrap();
+            let ask = |last: &Bool| {
+                let facts = symbols.facts();
+                Query::new(facts.iter().chain(&known).chain([last])).ask(Default::default())
+            };
+            prop_assert!(matches!(ask(&equal), Answer::Satisfiable(_)));
+            prop_assert!(matches!(ask(&equal.not()), Answer::Unsatisfiable));
         }
     }
 }

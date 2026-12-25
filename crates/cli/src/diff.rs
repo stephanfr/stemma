@@ -139,6 +139,11 @@ pub fn ending(package: &Package, end: &End) -> String {
             condition + 1,
             place(package, *source)
         ),
+        End::Broken { claim, source, .. } => format!(
+            "does not keep claim {} about the loop at {}",
+            claim + 1,
+            place(package, *source)
+        ),
         End::Impossible => "cannot run".into(),
         End::Unsupported(what) => format!("cannot be run: {what}"),
     }

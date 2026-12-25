@@ -36,17 +36,7 @@ contract minimaltcpip::operator<(first: tcp_sequence, second: tcp_sequence)
   when ahead > 2^31:       returns false
 ```
 
-> **In other words** *(written by Stemma from the contract)*
->
-> `first < second` is true if `second` is between 1 and 2,147,483,647 after `first`. It is false if they are equal, or if `second` is more than 2,147,483,648 after `first`. If it is exactly 2,147,483,648 after, the contract does not say what the result is.
->
-> | `first` | `second` | distance | `first < second` |
-> | --- | --- | --- | --- |
-> | 1000 | 1000 | 0 | false |
-> | 1000 | 2460 | 1460 | true |
-> | 4294967000 | 1164 | 1460 | true |
-> | 2460 | 1000 | 4294965836 | false |
-> | 0 | 2147483648 | 2147483648 | *not specified* |
+So 4,294,967,000 `<` 1,164 is true: counting forward from the first to the second takes only 1,460 steps.
 
 We leave the case of opposite numbers open on purpose. The code happens to answer true both ways, so `a < b` and `b < a` hold at once. Nobody should rely on that. Code that compares numbers straight from the network must be correct whichever answer it gets, and its own proof will demand that.
 

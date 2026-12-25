@@ -259,6 +259,60 @@ async fn from_code_to_a_page(pool: PgPool) {
     assert_eq!(exported, CHAPTER.replace("largest = 100", "largest = 101"));
 }
 
+/// What is claimed about a loop is proved with its function, and is nothing
+/// that a person approves.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn loops_are_proved_and_not_approved(pool: PgPool) {
+    let setup = Setup::new(pool, &[]).await;
+    let chapter = include_str!("../../../tests/core/loops.md");
+    setup.start(include_str!("../../../tests/core/loops.core"), chapter);
+    setup.good("author", &["prove", "-w", "w"]);
+    assert!(setup.worker(&["--once"]).0.wait().unwrap().success());
+    let status = setup.status();
+    let items = status["items"].as_array().unwrap();
+    let claims: Vec<_> =
+        items.iter().filter(|i| i["name"].as_str().unwrap().starts_with("loop 1 of ")).collect();
+    assert_eq!(claims.len(), 8);
+    for item in items.iter().filter(|i| !i["verdict"].is_null()) {
+        let name = item["name"].as_str().unwrap();
+        let wanted = match name.trim_start_matches("loop 1 of ") {
+            name if name.starts_with("broken.") => "refuted",
+            name if name.starts_with("unsupported.") => "unsupported",
+            _ => "proved",
+        };
+        assert_eq!(item["verdict"], wanted, "{item}");
+    }
+    let start = items.iter().find(|i| i["name"] == "loop 1 of broken.start").unwrap();
+    assert!(
+        start.to_string().contains("the claim about the loop holds when the loop begins"),
+        "{start}"
+    );
+
+    let body = json!({ "items": { claims[0]["item"].as_str().unwrap(): claims[0]["closure"] } });
+    let asked = setup.client("approver").post_json("/workspaces/w/branches/main/approve", &body);
+    let Err(Error::Refused(_, message)) = asked else { panic!("{asked:?}") };
+    assert!(message.to_string().contains("needs no approval"), "{message}");
+
+    setup.good("viewer", &["weave", "c", "--out", "c.html", "-w", "w"]);
+    let page = std::fs::read_to_string(setup.directory.join("c.html")).unwrap();
+    assert!(page.contains("Each time the loop begins or starts over"));
+    setup.good("viewer", &["spec", "export", "--out", "all", "-w", "w"]);
+    assert_eq!(std::fs::read_to_string(setup.directory.join("all/c.md")).unwrap(), chapter);
+
+    // Another claim asks for its function again, and for nothing else.
+    let at = chapter.find("loop 1 of fixed.total").unwrap();
+    let (before, after) = chapter.split_at(at);
+    setup.change(&format!("{before}{}", after.replacen("keeps", "keeps 1 == 1\n  keeps", 1)));
+    let status = setup.status();
+    assert_eq!(verdict(&status, "loop 1 of fixed.total"), "unchecked");
+    assert_eq!(verdict(&status, "fixed.total"), "unchecked");
+    // It relies on the contract of `fixed.total`, which is open now.
+    assert_eq!(verdict(&status, "fixed.passes"), "open");
+    assert_eq!(verdict(&status, "loop 1 of fixed.claim"), "proved");
+    let queued = setup.good("author", &["prove", "-w", "w"]);
+    assert!(queued.starts_with("1 new"), "{queued}");
+}
+
 /// A proof that rests on something false is not shown as proved.
 #[sqlx::test(migrator = "MIGRATIONS")]
 async fn nothing_is_proved_on_sand(pool: PgPool) {

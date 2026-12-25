@@ -61,6 +61,15 @@ cpp() {
   adapters/cpp/test/check_test.py target/release/stemma "$PWD/build/cpp/stemma-adapter-cpp" "$llvm/clang++" 1000000
 }
 
+# Every contract in a chapter about minimaltcpip is proved: so many of them.
+proved_chapter() {
+  local out=build/targets/minimaltcpip
+  { target/release/stemma check --cross-check --spec "docs/chapters/$1.md" \
+    "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
+  [ "$(grep -c '^proved ' "$out/contracts.txt")" = "$2" ]
+  ! grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"
+}
+
 targets() {
   step "Verified projects: IR, packages and source lines"
   cargo build --locked --quiet --release --bin stemma
@@ -80,13 +89,15 @@ targets() {
       tee "$out/check.txt"
     grep -q ' proved, 0 refuted, 0 unknown, ' "$out/check.txt"
     if [ "$name" = minimaltcpip ]; then
-      # The chapter is about this code, so each of its contracts is proved.
-      { target/release/stemma check --cross-check --spec docs/chapters/sequence-numbers.md \
-        "$out/$name.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
-      [ "$(grep -c '^proved ' "$out/contracts.txt")" = 5 ]
-      if grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"; then
-        return 1
-      fi
+      # The chapters are about this code, so each of their contracts is proved.
+      proved_chapter sequence-numbers 5
+      proved_chapter internet-checksum 3
+      # Padding with a one instead of a zero is a wrong chapter, and refuted.
+      sed 's/ else 0)$/ else 1)/' docs/chapters/internet-checksum.md >"$out/wrong.md"
+      if cmp -s docs/chapters/internet-checksum.md "$out/wrong.md"; then return 1; fi
+      { target/release/stemma check --cross-check --spec "$out/wrong.md" \
+        "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/contracts.txt"
+      grep '^refuted .*checksum_add' "$out/contracts.txt"
     fi
   done
 }

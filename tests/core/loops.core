@@ -1,0 +1,733 @@
+// Loops and byte memory. In each pair, `broken.*` is wrong in some way and
+// `fixed.*` is its corrected twin. Their contracts are in loops.md, and
+// crates/engine/tests/loops.rs says how each broken one must fail.
+core 0
+adapter "handwritten" "0"
+language "none"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+check bounds "The bytes are inside of what the pointer points into"
+check even "The number is even"
+check live "The memory is still there"
+check order "The numbers are in order"
+check written "The bytes have a value"
+
+symbol "broken.bounds" function "broken.bounds"
+  signature "broken.bounds(const uint8_t*, size_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000001"
+symbol "fixed.bounds" function "fixed.bounds"
+  signature "fixed.bounds(const uint8_t*, size_t)"
+  at "x" 2:1-2:2
+  hash "0000000000000000000000000000000000000000000000000000000000000002"
+symbol "broken.total" function "broken.total"
+  signature "broken.total(const uint8_t*, size_t)"
+  at "x" 3:1-3:2
+  hash "0000000000000000000000000000000000000000000000000000000000000003"
+symbol "fixed.total" function "fixed.total"
+  signature "fixed.total(const uint8_t*, size_t)"
+  at "x" 4:1-4:2
+  hash "0000000000000000000000000000000000000000000000000000000000000004"
+symbol "broken.claim" function "broken.claim"
+  signature "broken.claim(const uint8_t*, size_t)"
+  at "x" 5:1-5:2
+  hash "0000000000000000000000000000000000000000000000000000000000000005"
+symbol "fixed.claim" function "fixed.claim"
+  signature "fixed.claim(const uint8_t*, size_t)"
+  at "x" 6:1-6:2
+  hash "0000000000000000000000000000000000000000000000000000000000000006"
+symbol "broken.start" function "broken.start"
+  signature "broken.start(const uint8_t*, size_t)"
+  at "x" 7:1-7:2
+  hash "0000000000000000000000000000000000000000000000000000000000000007"
+symbol "fixed.start" function "fixed.start"
+  signature "fixed.start(const uint8_t*, size_t)"
+  at "x" 8:1-8:2
+  hash "0000000000000000000000000000000000000000000000000000000000000008"
+symbol "broken.first" function "broken.first"
+  signature "broken.first(const uint8_t*, size_t)"
+  at "x" 9:1-9:2
+  hash "0000000000000000000000000000000000000000000000000000000000000009"
+symbol "fixed.first" function "fixed.first"
+  signature "fixed.first(const uint8_t*, size_t)"
+  at "x" 10:1-10:2
+  hash "000000000000000000000000000000000000000000000000000000000000000a"
+symbol "broken.wide" function "broken.wide"
+  signature "broken.wide(const uint8_t*, size_t)"
+  at "x" 11:1-11:2
+  hash "000000000000000000000000000000000000000000000000000000000000000b"
+symbol "fixed.wide" function "fixed.wide"
+  signature "fixed.wide(const uint8_t*, size_t)"
+  at "x" 12:1-12:2
+  hash "000000000000000000000000000000000000000000000000000000000000000c"
+symbol "broken.unwritten" function "broken.unwritten"
+  signature "broken.unwritten(uint32_t)"
+  at "x" 13:1-13:2
+  hash "000000000000000000000000000000000000000000000000000000000000000d"
+symbol "fixed.unwritten" function "fixed.unwritten"
+  signature "fixed.unwritten(uint32_t)"
+  at "x" 14:1-14:2
+  hash "000000000000000000000000000000000000000000000000000000000000000e"
+symbol "broken.dangling" function "broken.dangling"
+  signature "broken.dangling(uint32_t)"
+  at "x" 15:1-15:2
+  hash "000000000000000000000000000000000000000000000000000000000000000f"
+symbol "fixed.dangling" function "fixed.dangling"
+  signature "fixed.dangling(uint32_t)"
+  at "x" 16:1-16:2
+  hash "0000000000000000000000000000000000000000000000000000000000000010"
+symbol "reads" function "reads"
+  signature "reads(uint32_t*)"
+  at "x" 17:1-17:2
+  hash "0000000000000000000000000000000000000000000000000000000000000011"
+symbol "bump" function "bump"
+  signature "bump(uint32_t*)"
+  at "x" 18:1-18:2
+  hash "0000000000000000000000000000000000000000000000000000000000000012"
+symbol "broken.nested" function "broken.nested"
+  signature "broken.nested(uint32_t)"
+  at "x" 19:1-19:2
+  hash "0000000000000000000000000000000000000000000000000000000000000013"
+symbol "fixed.nested" function "fixed.nested"
+  signature "fixed.nested(uint32_t)"
+  at "x" 20:1-20:2
+  hash "0000000000000000000000000000000000000000000000000000000000000014"
+symbol "broken.fold" function "broken.fold"
+  signature "broken.fold(uint32_t)"
+  at "x" 21:1-21:2
+  hash "0000000000000000000000000000000000000000000000000000000000000015"
+symbol "fixed.fold" function "fixed.fold"
+  signature "fixed.fold(uint32_t)"
+  at "x" 22:1-22:2
+  hash "0000000000000000000000000000000000000000000000000000000000000016"
+symbol "some" function "some"
+  signature "some(uint32_t)"
+  at "x" 23:1-23:2
+  hash "0000000000000000000000000000000000000000000000000000000000000017"
+symbol "broken.uses" function "broken.uses"
+  signature "broken.uses(uint32_t)"
+  at "x" 24:1-24:2
+  hash "0000000000000000000000000000000000000000000000000000000000000018"
+symbol "fixed.uses" function "fixed.uses"
+  signature "fixed.uses(uint32_t)"
+  at "x" 25:1-25:2
+  hash "0000000000000000000000000000000000000000000000000000000000000019"
+symbol "broken.passes" function "broken.passes"
+  signature "broken.passes(const uint8_t*, size_t)"
+  at "x" 26:1-26:2
+  hash "000000000000000000000000000000000000000000000000000000000000001a"
+symbol "fixed.passes" function "fixed.passes"
+  signature "fixed.passes(const uint8_t*, size_t)"
+  at "x" 27:1-27:2
+  hash "000000000000000000000000000000000000000000000000000000000000001b"
+symbol "unsupported.silent" function "unsupported.silent"
+  signature "unsupported.silent(uint32_t)"
+  at "x" 28:1-28:2
+  hash "000000000000000000000000000000000000000000000000000000000000001c"
+symbol "unsupported.pointer" function "unsupported.pointer"
+  signature "unsupported.pointer(const uint8_t*, size_t)"
+  at "x" 29:1-29:2
+  hash "000000000000000000000000000000000000000000000000000000000000001d"
+symbol "unsupported.write" function "unsupported.write"
+  signature "unsupported.write(const uint8_t*, size_t)"
+  at "x" 30:1-30:2
+  hash "000000000000000000000000000000000000000000000000000000000000001e"
+symbol "broken.bounds/0" loop "for" in "broken.bounds"
+  signature "for"
+  at "x" 1:3-1:9
+  hash "0000000000000000000000000000000000000000000000000000000000000065"
+symbol "fixed.bounds/0" loop "for" in "fixed.bounds"
+  signature "for"
+  at "x" 2:3-2:9
+  hash "0000000000000000000000000000000000000000000000000000000000000066"
+symbol "broken.total/0" loop "for" in "broken.total"
+  signature "for"
+  at "x" 3:3-3:9
+  hash "0000000000000000000000000000000000000000000000000000000000000067"
+symbol "fixed.total/0" loop "for" in "fixed.total"
+  signature "for"
+  at "x" 4:3-4:9
+  hash "0000000000000000000000000000000000000000000000000000000000000068"
+symbol "broken.claim/0" loop "for" in "broken.claim"
+  signature "for"
+  at "x" 5:3-5:9
+  hash "0000000000000000000000000000000000000000000000000000000000000069"
+symbol "fixed.claim/0" loop "for" in "fixed.claim"
+  signature "for"
+  at "x" 6:3-6:9
+  hash "000000000000000000000000000000000000000000000000000000000000006a"
+symbol "broken.start/0" loop "for" in "broken.start"
+  signature "for"
+  at "x" 7:3-7:9
+  hash "000000000000000000000000000000000000000000000000000000000000006b"
+symbol "fixed.start/0" loop "for" in "fixed.start"
+  signature "for"
+  at "x" 8:3-8:9
+  hash "000000000000000000000000000000000000000000000000000000000000006c"
+symbol "broken.nested/0" loop "for" in "broken.nested"
+  signature "for"
+  at "x" 19:3-19:9
+  hash "0000000000000000000000000000000000000000000000000000000000000077"
+symbol "broken.nested/0.0" loop "for" in "broken.nested"
+  signature "for"
+  at "x" 19:4-19:9
+  hash "00000000000000000000000000000000000000000000000000000000000000db"
+symbol "fixed.nested/0" loop "for" in "fixed.nested"
+  signature "for"
+  at "x" 20:3-20:9
+  hash "0000000000000000000000000000000000000000000000000000000000000078"
+symbol "fixed.nested/0.0" loop "for" in "fixed.nested"
+  signature "for"
+  at "x" 20:4-20:9
+  hash "00000000000000000000000000000000000000000000000000000000000000dc"
+symbol "broken.fold/0" loop "for" in "broken.fold"
+  signature "for"
+  at "x" 21:3-21:9
+  hash "0000000000000000000000000000000000000000000000000000000000000079"
+symbol "fixed.fold/0" loop "for" in "fixed.fold"
+  signature "for"
+  at "x" 22:3-22:9
+  hash "000000000000000000000000000000000000000000000000000000000000007a"
+symbol "unsupported.silent/0" loop "for" in "unsupported.silent"
+  signature "for"
+  at "x" 28:3-28:9
+  hash "0000000000000000000000000000000000000000000000000000000000000080"
+symbol "unsupported.pointer/0" loop "for" in "unsupported.pointer"
+  signature "for"
+  at "x" 29:3-29:9
+  hash "0000000000000000000000000000000000000000000000000000000000000081"
+
+source 1 "x" 1:1-1:2
+source 2 "x" 2:1-2:2
+source 3 "x" 3:1-3:2
+source 4 "x" 4:1-4:2
+source 5 "x" 5:1-5:2
+
+program "broken.bounds" symbol "broken.bounds" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "broken.bounds/0":
+    if ule(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "fixed.bounds" symbol "fixed.bounds" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.bounds/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "broken.total" symbol "broken.total" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 1:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "broken.total/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "fixed.total" symbol "fixed.total" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.total/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "broken.claim" symbol "broken.claim" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "broken.claim/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "fixed.claim" symbol "fixed.claim" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.claim/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "broken.start" symbol "broken.start" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "broken.start/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "fixed.start" symbol "fixed.start" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.start/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "broken.first" symbol "broken.first" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv8
+  raises  none
+  locals  b: bv8
+  block entry:
+    if n == 0:bv64 then there else there  @1
+  block there:
+    assert live(p)  check live  @1
+    assert in_bounds(p, 1:bv64)  check bounds  @1
+    assert initialized(p, 1:bv64)  check written  @1
+    b := load bv8, p  @1
+    return b  @1
+}
+program "fixed.first" symbol "fixed.first" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv8
+  raises  none
+  locals  b: bv8
+  block entry:
+    if n == 0:bv64 then empty else there  @1
+  block there:
+    assert live(p)  check live  @1
+    assert in_bounds(p, 1:bv64)  check bounds  @1
+    assert initialized(p, 1:bv64)  check written  @1
+    b := load bv8, p  @1
+    return b  @1
+  block empty:
+    return 0:bv8  @1
+}
+program "broken.wide" symbol "broken.wide" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv16
+  raises  none
+  locals  w: bv16
+  block entry:
+    if ult(n, 1:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 2:bv64)  check bounds  @1
+    assert initialized(p, 2:bv64)  check written  @1
+    w := load bv16, p  @1
+    return w  @1
+  block empty:
+    return 0:bv16  @1
+}
+program "fixed.wide" symbol "fixed.wide" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv16
+  raises  none
+  locals  w: bv16
+  block entry:
+    if ult(n, 2:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 2:bv64)  check bounds  @1
+    assert initialized(p, 2:bv64)  check written  @1
+    w := load bv16, p  @1
+    return w  @1
+  block empty:
+    return 0:bv16  @1
+}
+program "broken.unwritten" symbol "broken.unwritten" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  "x.addr": ptr, y: bv32
+  block entry:
+    "x.addr" := alloc 4:bv64, 4, stack  @1
+    if ult(n, 5:bv32) then small else after  @1
+  block small:
+    store bv32, "x.addr", n  @1
+    goto after  @1
+  block after:
+    y := call "reads"("x.addr")  @2
+    free "x.addr"  @3
+    return y  @3
+}
+program "fixed.unwritten" symbol "fixed.unwritten" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  "x.addr": ptr, y: bv32
+  block entry:
+    "x.addr" := alloc 4:bv64, 4, stack  @1
+    if ult(n, 5:bv32) then small else after  @1
+  block small:
+    store bv32, "x.addr", n  @1
+    goto after  @1
+  block after:
+    store bv32, "x.addr", 7:bv32  @1
+    y := call "reads"("x.addr")  @2
+    free "x.addr"  @3
+    return y  @3
+}
+program "broken.dangling" symbol "broken.dangling" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  "x.addr": ptr, y: bv32
+  block entry:
+    "x.addr" := alloc 4:bv64, 4, stack  @1
+    if ult(n, 5:bv32) then small else after  @1
+  block small:
+    store bv32, "x.addr", n  @1
+    goto after  @1
+  block after:
+    store bv32, "x.addr", 7:bv32  @1
+    free "x.addr"  @2
+    y := call "reads"("x.addr")  @2
+    return y  @3
+}
+program "fixed.dangling" symbol "fixed.dangling" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  "x.addr": ptr, y: bv32
+  block entry:
+    "x.addr" := alloc 4:bv64, 4, stack  @1
+    if ult(n, 5:bv32) then small else after  @1
+  block small:
+    store bv32, "x.addr", n  @1
+    goto after  @1
+  block after:
+    store bv32, "x.addr", 7:bv32  @1
+    y := call "reads"("x.addr")  @2
+    free "x.addr"  @3
+    return y  @3
+}
+program "reads" symbol "reads" {
+  params  q: ptr as "q"
+  returns bv32
+  raises  none
+  locals  y: bv32
+  block entry:
+    assert live(q)  check live  @5
+    assert in_bounds(q, 4:bv64) && aligned(q, 4:bv64)  check bounds  @5
+    assert initialized(q, 4:bv64)  check written  @5
+    y := load bv32, q  @5
+    return y  @5
+}
+program "bump" symbol "bump" {
+  params  q: ptr as "q"
+  returns {}
+  raises  none
+  locals  y: bv32
+  block entry:
+    y := load bv32, q  @5
+    store bv32, q, bvadd(y, 2:bv32)  @5
+    return {}  @5
+}
+program "broken.nested" symbol "broken.nested" {
+  params  n: bv32 as "n"
+  returns {}
+  raises  none
+  locals  i: bv32 as "i", j: bv32 as "j"
+  block entry:
+    i := 0:bv32  @1
+    goto outer  @1
+  block outer loop "broken.nested/0":
+    if ult(i, n) then inner_start else done  @2
+  block inner_start:
+    j := i  @2
+    goto inner  @2
+  block inner loop "broken.nested/0.0":
+    if ult(j, n) then body else next  @3
+  block body:
+    assert ult(i, n) && ult(i, j)  check order  @3
+    j := bvadd(j, 1:bv32)  @3
+    goto inner  @3
+  block next:
+    i := bvadd(i, 1:bv32)  @2
+    goto outer  @2
+  block done:
+    return {}  @4
+}
+program "fixed.nested" symbol "fixed.nested" {
+  params  n: bv32 as "n"
+  returns {}
+  raises  none
+  locals  i: bv32 as "i", j: bv32 as "j"
+  block entry:
+    i := 0:bv32  @1
+    goto outer  @1
+  block outer loop "fixed.nested/0":
+    if ult(i, n) then inner_start else done  @2
+  block inner_start:
+    j := i  @2
+    goto inner  @2
+  block inner loop "fixed.nested/0.0":
+    if ult(j, n) then body else next  @3
+  block body:
+    assert ult(i, n) && ule(i, j)  check order  @3
+    j := bvadd(j, 1:bv32)  @3
+    goto inner  @3
+  block next:
+    i := bvadd(i, 1:bv32)  @2
+    goto outer  @2
+  block done:
+    return {}  @4
+}
+program "broken.fold" symbol "broken.fold" {
+  params  s: bv32 as "s"
+  returns bv16
+  raises  none
+  locals  t: bv32 as "t"
+  block entry:
+    t := s  @1
+    goto head  @1
+  block head loop "broken.fold/0":
+    if lshr(t, 16:bv32) == 0:bv32 then done else body  @2
+  block body:
+    t := bvadd(bvand(t, 65534:bv32), lshr(t, 16:bv32))  @3
+    goto head  @3
+  block done:
+    return trunc<16>(bvxor(t, 4294967295:bv32))  @4
+}
+program "fixed.fold" symbol "fixed.fold" {
+  params  s: bv32 as "s"
+  returns bv16
+  raises  none
+  locals  t: bv32 as "t"
+  block entry:
+    t := s  @1
+    goto head  @1
+  block head loop "fixed.fold/0":
+    if lshr(t, 16:bv32) == 0:bv32 then done else body  @2
+  block body:
+    t := bvadd(bvand(t, 65535:bv32), lshr(t, 16:bv32))  @3
+    goto head  @3
+  block done:
+    return trunc<16>(bvxor(t, 4294967295:bv32))  @4
+}
+program "some" symbol "some" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  block entry:
+    return udiv(n, 3:bv32)  @1
+}
+program "broken.uses" symbol "broken.uses" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  r: bv32
+  block entry:
+    r := call "some"(n)  @1
+    assert ule(r, bvsub(n, 1:bv32))  check order  @1
+    return r  @1
+}
+program "fixed.uses" symbol "fixed.uses" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  r: bv32
+  block entry:
+    r := call "some"(n)  @1
+    assert ule(r, bvsub(n, 0:bv32))  check order  @1
+    return r  @1
+}
+program "broken.passes" symbol "broken.passes" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  r: bv32
+  block entry:
+    if n == 0:bv64 then empty else more  @1
+  block empty:
+    return 0:bv32  @1
+  block more:
+    r := call "fixed.total"(ptr_add(p, 1:bv64), n)  @1
+    return r  @1
+}
+program "fixed.passes" symbol "fixed.passes" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  r: bv32
+  block entry:
+    if n == 0:bv64 then empty else more  @1
+  block empty:
+    return 0:bv32  @1
+  block more:
+    r := call "fixed.total"(ptr_add(p, 1:bv64), bvsub(n, 1:bv64))  @1
+    return r  @1
+}
+program "unsupported.silent" symbol "unsupported.silent" {
+  params  n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  "c.addr": ptr as "c", i: bv32 as "i", y: bv32
+  block entry:
+    "c.addr" := alloc 4:bv64, 4, stack  @1
+    store bv32, "c.addr", 0:bv32  @1
+    i := n  @1
+    goto head  @1
+  block head loop "unsupported.silent/0":
+    if i == 0:bv32 then done else body  @2
+  block body:
+    call "bump"("c.addr")  @3
+    i := bvsub(i, 1:bv32)  @3
+    goto head  @3
+  block done:
+    y := load bv32, "c.addr"  @4
+    assert urem(y, 2:bv32) == 0:bv32  check even  @4
+    free "c.addr"  @4
+    return y  @4
+}
+program "unsupported.pointer" symbol "unsupported.pointer" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "unsupported.pointer/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, zext<32>(b))  @3
+    i := bvadd(i, 1:bv64)  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "unsupported.write" symbol "unsupported.write" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns {}
+  raises  none
+  block entry:
+    if n == 0:bv64 then done else more  @1
+  block more:
+    store bv8, p, 0:bv8  @1
+    goto done  @1
+  block done:
+    return {}  @1
+}

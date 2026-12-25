@@ -64,8 +64,32 @@ def replayed(test, project):
         "-Wl,--unresolved-symbols=ignore-all")  # one is missing on purpose, and never called
     status = run(*([] if NATIVE else ["qemu-aarch64"]), binary, ok=False).returncode
     traps = "It then ends with a trap." in text
-    expect(traps == (status == -SIGTRAP), f"{test}: ended with {status}\n{text}")
+    expect(status == -SIGTRAP or (not traps and status == 0), f"{test}: ended with {status}\n{text}")
     return traps
+
+
+def verdicts(result):
+    return dict(reversed(line.split(maxsplit=1)) for line in result.stdout.splitlines()
+                if line.startswith(("proved ", "refuted ", "unknown ", "unsupported ")))
+
+
+def checksum(scratch):
+    """Functions with loops that read a buffer of any length."""
+    directory = CORPUS.parent / "contracts"
+    project, config, package = ingest(scratch / "checksum",
+                                      {"checksum.cpp": (directory / "checksum.cpp").read_text()})
+    tests = scratch / "checksum-tests"
+    result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "checksum.md",
+                 "--adapter", ADAPTER, "--config", config, "--replay", tests, ok=False)
+    names = ["past_odd", "low_odd", "no_carry"]
+    expect(verdicts(result) == {f"{space}::{name}": verdict for name in names
+                                for space, verdict in [("broken", "refuted"), ("fixed", "proved")]}, result.stdout)
+    expect("What a pointer is used for lies inside of the object" in result.stdout, result.stdout)
+    written = sorted(tests.glob("*.cpp"))
+    expect(written, "no test was written")
+    for test in written:
+        replayed(test, project)
+    print(f"checksum: {len(names)} broken functions refuted, their twins proved for every length")
 
 
 def contracts(scratch):
@@ -75,8 +99,7 @@ def contracts(scratch):
     chapter = directory / "sequence.md"
     check = [STEMMA, "check", package, "--all", "--cross-check", "--spec"]
     result = run(*check, chapter, ok=False)
-    found = dict(reversed(line.split(maxsplit=1)) for line in result.stdout.splitlines()
-                 if line.startswith(("proved ", "refuted ", "unknown ", "unsupported ")))
+    found = verdicts(result)
     names = ["before", "order", "slot_of"]
     for name in names:
         expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
@@ -102,6 +125,7 @@ def contracts(scratch):
 
 def main(scratch):
     contracts(scratch)
+    checksum(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 
@@ -119,8 +143,9 @@ def main(scratch):
     written = sorted(tests.glob("*.cpp"))
     with ThreadPoolExecutor() as pool:
         trapped = sum(pool.map(lambda test: replayed(test, project), written))
-    # Compiled code does not notice the reads of variables without a value.
-    unnoticed = (CORPUS / "cases").read_text().count("check cpp.uninitialized-read")
+    # Compiled code notices neither reads of what has no value, nor pointers to the wrong place.
+    unnoticed = len(re.findall(r"^check cpp\.(uninitialized-read|out-of-bounds|lifetime|pointer-range) ",
+                               (CORPUS / "cases").read_text(), re.MULTILINE))
     expect(len(written) > 30 and trapped >= len(written) - unnoticed, f"{trapped} of {len(written)} tests trap")
     print(f"{len(written)} tests written in C++: {trapped} trap, as they should")
 
@@ -166,8 +191,8 @@ def two_versions(scratch):
     for wanted in [r"^equivalent +rewritten$", r"^differs +changed\n    for a = \d+", r"^equivalent +more_defined$",
                    r"^differs +less_defined\n    for a = 0\n    the old one returns 0\n"
                    r"    the new one fails the check cpp.division-by-zero at a.cpp:6:\d+$",
-                   r"^differs +calls$", r"^unsupported +calls_loop$", r"^added +added$", r"^removed +removed$",
-                   r"^1 unchanged, 2 equivalent, 3 differ, 1 not decided, 1 added, 1 removed$"]:
+                   r"^differs +calls$", r"^unsupported +loops$", r"^unsupported +calls_loop$", r"^added +added$", r"^removed +removed$",
+                   r"^1 unchanged, 2 equivalent, 3 differ, 2 not decided, 1 added, 1 removed$"]:
         expect(re.search(wanted, result.stdout, re.MULTILINE), f"no {wanted} in\n{result.stdout}")
     expect(run(STEMMA, "diff", packages[0], packages[0], "--function", "changed").returncode == 0, "diff with itself")
 

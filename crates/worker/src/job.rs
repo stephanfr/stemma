@@ -27,7 +27,7 @@ pub struct Request {
     pub question: Question,
     /// SHA-256 of the package.
     pub package: Hash,
-    /// The definitions and contracts it needs, each as text.
+    /// The definitions, contracts and claims about loops it needs, each as text.
     pub specs: Vec<String>,
     pub cross_check: bool,
 }
@@ -107,6 +107,7 @@ pub fn answer(request: &Request, wanted: Hash, package: &Package) -> Result<Answ
     let set = Set::new(&items, package).map_err(|((), e)| e.to_string())?;
     let contracts: Contracts =
         set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
+    let contracts = contracts.with_loops(set.loops.iter().map(|(_, l)| l));
     let options = options(request.cross_check);
     let mismatch = || Err("the key does not belong to this question".to_string());
     let mut solver = format!("z3 {}", stemma_engine::z3_version());
@@ -205,6 +206,9 @@ fn program_detail(package: &Package, view: View, report: &Report) -> Json {
             What::Requires { callee, condition } => {
                 json!({ "requires": callee, "condition": condition })
             }
+            What::Claim { id, claim, first } => {
+                json!({ "loop": [f.instance, id], "claim": claim, "first": first })
+            }
             What::Case(i) => json!({ "case": i }),
         };
         let mut finding = match &f.outcome {
@@ -250,7 +254,7 @@ fn counterexample(c: &Counterexample) -> Json {
         End::Returned(value) => format!("returns {value}"),
         End::Raised { kind, payload } => format!("raises {kind} with {payload}"),
         // The finding says the rest.
-        End::Failed { .. } | End::Unmet { .. } => "stops there".into(),
+        End::Failed { .. } | End::Unmet { .. } | End::Broken { .. } => "stops there".into(),
         End::Impossible => "cannot run".into(),
         End::Unsupported(what) => format!("cannot be run: {what}"),
     };

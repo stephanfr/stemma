@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use clap::Args;
-use stemma_engine::value::Value;
+use stemma_engine::value::{Base, Pointer, Value};
 
 use crate::json::Json;
 use crate::{Result, ingest};
@@ -58,15 +58,48 @@ pub fn describe(adapter: &str) -> Result<Json> {
     Ok(Json::parse(&String::from_utf8(output.stdout)?)?)
 }
 
-/// The value as adapters read it: a record as its fields in order, `{1,2}`.
+/// The value as adapters read it: a record as its fields in order, `{1,2}`, and
+/// a pointer as the bytes it points to, `[1,2,?]`, where `?` was never written.
+/// `+4` behind that says how far into them it points, and `@3` what remains of
+/// the first one's address when it is divided by 16.
 pub fn plain(value: &Value) -> String {
     match value {
+        Value::Ptr(Pointer { base: Base::Given(block), offset }) => {
+            let bytes = block.bytes.iter().map(|b| b.map_or("?".into(), |b| b.to_string()));
+            let mut text = format!("[{}]", bytes.collect::<Vec<_>>().join(","));
+            if *offset != 0 {
+                text += &format!("+{offset}");
+            }
+            if block.address % 16 != 0 {
+                text += &format!("@{}", block.address % 16);
+            }
+            text
+        }
         Value::Bv(_, number) => number.to_string(),
         Value::Rec(_, fields) => {
             let fields: Vec<_> = fields.iter().map(|(_, value)| plain(value)).collect();
             format!("{{{}}}", fields.join(","))
         }
         other => other.to_string(),
+    }
+}
+
+/// Why no adapter can make such an input, if that is so.
+fn impossible(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Rec(_, fields) => fields.iter().find_map(|(_, value)| impossible(value)),
+        Value::Ptr(Pointer { base: Base::Given(block), .. }) if !block.live => {
+            Some("an input points to memory that no longer exists")
+        }
+        Value::Ptr(Pointer { base: Base::Given(block), offset })
+            if *offset > block.bytes.len() as u64 =>
+        {
+            Some("an input points outside of its memory")
+        }
+        Value::Ptr(Pointer { base: Base::Null, offset }) if *offset != 0 => {
+            Some("an input points to no memory at all")
+        }
+        _ => None,
     }
 }
 
@@ -80,6 +113,9 @@ pub fn replay(
     check: &str,
     inputs: &[Value],
 ) -> Result<std::result::Result<String, String>> {
+    if let Some(reason) = inputs.iter().find_map(impossible) {
+        return Ok(Err(reason.into()));
+    }
     let text = |s: &str| Json::String(s.into());
     let inputs = inputs.iter().map(|v| Json::String(plain(v))).collect();
     let question = Json::Object(vec![

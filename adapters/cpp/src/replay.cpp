@@ -1,6 +1,7 @@
 #include "replay.h"
 
 #include <fstream>
+#include <map>
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/DeclCXX.h>
@@ -8,6 +9,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/JSON.h>
 
+#include "arguments.h"
 #include "checks.h"
 #include "classes.h"
 #include "ingest.h"
@@ -59,25 +61,68 @@ std::string literal(const llvm::APInt &value, clang::QualType type,
   return "static_cast<" + name + ">(" + digits + ")";
 }
 
-/// A constant of a class made of integers, or an empty string if a test cannot
-/// make one. The text is as in `run`: `{1,2}`.
+/// What a pointer or reference is given. Its bytes become an array in `memory`.
+std::string pointer_literal(llvm::StringRef text, clang::QualType type,
+                            const clang::ASTContext &context,
+                            std::vector<std::string> &memory) {
+  const auto buffer = read_buffer(text);
+  if (!buffer)
+    throw BadInput("an input is not a pointer");
+  const std::string name = context.getPointerType(type->getPointeeType())
+                               .getCanonicalType()
+                               .getAsString(context.getPrintingPolicy());
+  std::string made = "static_cast<" + name + ">(nullptr)";
+  if (!buffer->null) {
+    const std::string array = "memory_" + std::to_string(memory.size() + 1);
+    // The bytes in front give it the address that it needs.
+    std::vector<std::string> bytes(buffer->address, "0");
+    for (const std::optional<uint8_t> &byte : buffer->bytes)
+      bytes.push_back(std::to_string(byte.value_or(0xaa)));
+    memory.push_back("alignas(16) static unsigned char " + array + "[" +
+                     std::to_string(std::max<size_t>(bytes.size(), 1)) +
+                     "] = {" + llvm::join(bytes, ", ") + "};");
+    const uint64_t offset = buffer->address + buffer->offset;
+    made = "reinterpret_cast<" + name + ">(" + array +
+           (offset ? " + " + std::to_string(offset) : "") + ")";
+  }
+  if (type->isRValueReferenceType())
+    return "static_cast<" +
+           type.getCanonicalType().getAsString(context.getPrintingPolicy()) +
+           ">(*" + made + ")";
+  return type->isReferenceType() ? "*" + made : made;
+}
+
+/// A constant of a small class, or an empty string if a test cannot make one.
+/// The text is as in `run`: `{1,2}`.
 std::string class_literal(llvm::StringRef text, clang::QualType type,
                           const SmallClass &small,
-                          const clang::ASTContext &context) {
-  llvm::SmallVector<llvm::StringRef, 8> values;
-  if (!text.consume_front("{") || !text.consume_back("}"))
+                          const clang::ASTContext &context,
+                          std::vector<std::string> &memory) {
+  const auto fields = read_fields(text);
+  if (!fields)
     throw BadInput("an input is not a class");
-  text.split(values, ',');
+  const std::vector<llvm::StringRef> &values = *fields;
   if (values.size() != small.fields.size())
     throw BadInput("an input has the wrong number of fields");
   const auto *record = type->getAsCXXRecordDecl()->getDefinition();
   const std::string name =
       type.getCanonicalType().getUnqualifiedType().getAsString(
           context.getPrintingPolicy());
-  llvm::APInt bytes(64, 0);
+  llvm::APInt bytes(128, 0);
   std::vector<std::string> literals;
+  // By the word they are in.
+  std::map<unsigned, std::string> pointers;
   auto field = record->field_begin();
   for (size_t i = 0; i < values.size(); ++i, ++field) {
+    if (small.fields[i].pointer) {
+      literals.push_back(
+          pointer_literal(values[i], field->getType(), context, memory));
+      pointers[small.fields[i].offset / 64] =
+          "reinterpret_cast<unsigned long>(" + literals.back() + ")";
+      if (field->getType()->isReferenceType() && !record->isAggregate())
+        return "";
+      continue;
+    }
     const unsigned width = small.fields[i].width;
     llvm::APInt number(width, 0);
     if (values[i].getAsInteger(10, number) || number.getActiveBits() > width)
@@ -92,10 +137,25 @@ std::string class_literal(llvm::StringRef text, clang::QualType type,
   for (const clang::QualType whole :
        {context.UnsignedCharTy, context.UnsignedShortTy, context.UnsignedIntTy,
         context.UnsignedLongTy})
-    if (context.getTypeSize(whole) == small.size)
+    if (pointers.empty() && context.getTypeSize(whole) == small.size)
       return "__builtin_bit_cast(" + name + ", " +
              literal(bytes.trunc(small.size), whole, context) + ")";
-  return "";
+  const unsigned word = small.size % 64 ? 32 : 64;
+  if (small.size % word)
+    return "";
+  std::vector<std::string> words;
+  for (unsigned n = 0; n < small.size / word; ++n)
+    words.push_back(
+        pointers.contains(n)
+            ? pointers[n]
+            : llvm::toString(bytes.extractBits(word, n * word), 10, false) +
+                  "u");
+  const std::string holder = "words_" + std::to_string(memory.size() + 1);
+  memory.push_back("const struct { unsigned " +
+                   std::string(word == 32 ? "int" : "long") + " all[" +
+                   std::to_string(words.size()) + "]; } " + holder + " = {{" +
+                   llvm::join(words, ", ") + "}};");
+  return "__builtin_bit_cast(" + name + ", " + holder + ")";
 }
 
 std::string joined(const std::vector<std::string> &words) {
@@ -125,6 +185,7 @@ void replay(const std::filesystem::path &config_file,
     throw bad("there is no check " + check->str());
 
   std::string call, reason;
+  std::vector<std::string> memory;
   bool found = false;
   const auto read = [&](clang::ASTContext &context,
                         clang::CodeGenerator &generator, llvm::Module &module) {
@@ -157,15 +218,20 @@ void replay(const std::filesystem::path &config_file,
         const clang::QualType type = function->getParamDecl(i)->getType();
         const auto text = (*inputs)[i].getAsString();
         if (const auto small = small_class(type, context); small && text) {
-          arguments.push_back(class_literal(*text, type, *small, context));
+          arguments.push_back(
+              class_literal(*text, type, *small, context, memory));
           if (arguments.back().empty()) {
             reason = "a test cannot make an object of a parameter's class";
             return;
           }
           continue;
         }
+        if ((type->isPointerType() || type->isReferenceType()) && text) {
+          arguments.push_back(pointer_literal(*text, type, context, memory));
+          continue;
+        }
         if (!type->isIntegralOrEnumerationType()) {
-          reason = "a parameter is not an integer";
+          reason = "a parameter is neither an integer nor a pointer";
           return;
         }
         llvm::APInt number(static_cast<unsigned>(context.getIntWidth(type)), 0);
@@ -212,12 +278,14 @@ void replay(const std::filesystem::path &config_file,
          << known->description << ".\n//\n// Compile it with -I and the "
          << "project's directory, and\n//   " << joined(flags) << "\n//   "
          << joined(safety_flags) << " -fno-access-control\n// "
-         << (known->traps ? "It then ends with a trap."
-                          : "The compiler has no check for this, so it runs to "
-                            "its end.")
+         << (known->traps
+                 ? "It then ends with a trap."
+                 : "The compiler has no check for just this, so it may "
+                   "run to its end.")
          << "\n#include \"" << file.str()
          << "\"\n\n// `main` has no special meaning with "
             "-ffreestanding.\nextern \"C\" int main() {\n  "
+         << llvm::join(memory, "\n  ") << (memory.empty() ? "" : "\n  ")
          << "static_cast<void>(" << call << ");\n  return 0;\n}\n";
     if (!test.flush())
       throw std::runtime_error(out.string() + ": cannot write");

@@ -24,16 +24,24 @@ pub fn engine() -> String {
     format!("{ENGINE} z3 {}", z3_version())
 }
 
-/// The question that [`crate::check`] answers about a program, and the functions
-/// whose contracts belong to it. The others can be left out.
+/// What an answer about a program can depend on. Other specs can be left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Needed {
+    /// The functions whose contracts count.
+    pub contracts: BTreeSet<String>,
+    /// The loops about which something is claimed: program and ID.
+    pub loops: BTreeSet<(String, String)>,
+}
+
+/// The question that [`crate::check`] answers about a program.
 pub fn program(
     package: &Package,
     program: &Program,
     contracts: &Contracts,
     options: &Options,
-) -> (Hash, BTreeSet<String>) {
+) -> (Hash, Needed) {
     let mut text = head("program", package, options);
-    let mut needed = BTreeSet::new();
+    let mut needed = Needed::default();
     let programs = programs_by_view(package);
     let safety = program.view != View::Contract;
     // Whether the contract is proved of this program or of another one.
@@ -55,7 +63,7 @@ pub fn program(
         let own = name == program.instance;
         if let Some(contract) = contracts.get(name) {
             promise(&mut text, contract);
-            needed.insert(name.to_string());
+            needed.contracts.insert(name.to_string());
             // Its signature and exceptions still matter.
             for p in package.programs.iter().filter(|p| p.instance == name) {
                 let params: Vec<_> = p.params.iter().map(|v| &v.ty).collect();
@@ -76,6 +84,13 @@ pub fn program(
         writeln!(text, "gaps {gaps:?}").unwrap();
         let Some(p) = found else { continue };
         text += &canonical(package, p);
+        for block in &p.blocks {
+            let id = block.loop_id.as_deref();
+            if let Some(l) = id.and_then(|id| contracts.loops.get(&(name, id))) {
+                writeln!(text, "loop {:?}", l.without_places()).unwrap();
+                needed.loops.insert((l.instance.clone(), l.id.clone()));
+            }
+        }
         for statement in p.blocks.iter().flat_map(|b| &b.statements) {
             if let StatementKind::Call { callee: Callee::Direct(callee), .. } = &statement.kind {
                 waiting.push(callee);

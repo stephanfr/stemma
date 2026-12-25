@@ -32,9 +32,16 @@ struct FunctionInfo {
   struct Parameter {
     std::string name;
     std::optional<SmallClass> small;
+    bool in_memory = false;
   };
   std::vector<Parameter> parameters;
   std::optional<SmallClass> small_result;
+  /// The loops written in the function, with their symbols.
+  struct Loop {
+    std::string id;
+    core::v0::Location location;
+  };
+  std::vector<Loop> loops;
   /// Where it is written, for code without debug information.
   core::v0::Location location;
 };
@@ -51,6 +58,8 @@ public:
   /// The token at a place that debug information names.
   uint32_t add(const llvm::DIFile *file, unsigned line, unsigned column,
                bool synthesized);
+  /// The name that a file has in the package.
+  std::string name(const llvm::DIFile *file) const;
   /// The nearest place for something the compiler made up.
   uint32_t add(const core::v0::Location &location);
 

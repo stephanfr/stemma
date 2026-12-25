@@ -150,9 +150,7 @@ A program states which views it uses. One program may use both.
 - A pointer in memory keeps its region. Interpreting only some of its bytes, or interpreting it as an integer, is a gap.
 - Moving bytes without interpreting them is always allowed, through `mem` values.
 
-The last rule matters for C++. Clang passes and returns small classes as raw integers: on AArch64 a class holding a pointer and a length travels as `[2 x i64]`. The adapter translates such a value to `mem16`, not to integers, so the pointer keeps its region and padding may stay uninitialized.
-
-A class that holds nothing but integers has no pointer to keep. If it fits in one register, the adapter translates it to a record instead, so that a contract can name its fields. Its padding is not in the record, and code that uses the padding is a gap.
+The last rule matters for C++. Clang passes and returns small classes as raw integers: on AArch64 a class holding a pointer and a length travels as `[2 x i64]`. If all such a class holds is integers and pointers, the adapter translates it to a record, so that a contract can name its fields and a pointer keeps its region. The padding is not in the record, and code that uses the padding is a gap. Any other small class is a gap so far. Once it is not, it will be a `mem16`, whose padding may stay uninitialized.
 
 `load` and `store` check nothing themselves. The adapter first asserts what its language requires, using these predicates:
 
@@ -165,7 +163,9 @@ A class that holds nothing but integers has no pointer to keep. If it fits in on
 
 A load outside a live region gives an arbitrary value, and such a store changes nothing.
 
-Pointer parameters may alias unless a contract says otherwise. M4 implements loads from a single read-only region. M5 implements the rest.
+Pointer parameters may alias unless a contract says otherwise. M4 implements loads from regions that the function was given and does not change, and loads and stores in regions that it made itself, at constant offsets. M5 implements the rest.
+
+So two pointers that a function is given may point into the same region, and no proof assumes that they do not. That they would then see the same bytes is not used either, which can leave a true contract unproved.
 
 ### Objects
 
@@ -254,11 +254,18 @@ The text form shown above holds everything the binary form does, and tests are w
 - It compiles each file a second time with `-fsanitize=undefined -fsanitize-trap=undefined`. A branch to one of Clang's traps becomes an assertion.
 - It also asserts each rule at the operation itself, such as the divisor before `sdiv`. A check that Clang leaves out is then still made.
 - No value is therefore ever poison. What remains of decision 1 is a flag beside each variable that is not clearly written before it is read. Each read asserts it. This is stricter than C++ for copies of an uninitialized `unsigned char`.
-- A variable whose address is not used becomes a local. A variable of a class that holds only integers becomes one local for each field, if its address is only used to reach the fields. Copying such a class while a field may have no value is a gap. Anything else in memory is a gap, as are loops, until M4 and M5.
+- A variable whose address is not used becomes a local. A variable of a class that holds only integers and pointers becomes one local for each field, if its address is only used to reach the fields. Copying or passing such a class while a field may have no value is a gap.
+- Any other variable becomes a region, which `alloc` makes where the variable's life begins and `free` ends where that ends.
+- Each read and write through a pointer asserts that the pointer is not null, that the region is live, that the bytes are inside, that the address is aligned, and for a read that they were written. Moving a pointer asserts that it stays inside the region or right behind it.
+- A function that is given a reference, or `this`, asserts at its start that it refers to something. C++ asks for this where the reference is made.
+- A loop made with `goto` is a gap. Every other loop gets the ID of its statement.
 - A function that two files compile differently, that is weak, or that is marked `no_sanitize` is a gap.
 - Every function without a program has at least one gap that says why.
 
-Clang's sanitizer does not see every kind of undefined behavior. Two changes of one variable without an order between them, for example, are not found.
+Clang's sanitizer does not see every kind of undefined behavior. Two changes of one variable without an order between them, for example, are not found. Neither are these:
+
+- memory used as a type that it does not have (*strict aliasing*)
+- a pointer that leaves one member of an object for the next one, as long as it stays inside the whole object
 
 ## Adapter commands
 
@@ -274,7 +281,7 @@ An adapter is a program named `stemma-adapter-<language>`.
 - `run` and `replay` take the configuration given to `ingest`, since a package does not hold the source.
 - `describe`, `run` and `replay` write JSON to standard output, `run` one object per line. Messages for people go to standard error.
 - `describe` lists each check with `traps`, which says whether the compiled code stops when the check fails, and each reason for a gap.
-- `run` reads whole numbers as unsigned decimals, and a record as its fields in order: `{1,2}`. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. It also runs the optimized code, and adds `"optimized"` if that returned something else.
+- `run` reads whole numbers as unsigned decimals, and a record as its fields in order: `{1,2}`. Its answer is `{"returned": "42"}` or `{"trapped": ["cpp.signed-overflow"]}` with the checks that the trap can stand for. A pointer is the bytes it points to, `[1,2,?]`, or `null`; `tests/conformance/README.md` describes the rest. A crash without a trap is reported as `"a crash"`. It also runs the optimized code, and adds `"optimized"` if that returned something else.
 - Exit code 0 means the command finished, even if the package has gaps. Exit code 1 means bad input, and 2 means the adapter itself failed.
 - A listing is the compiler's code as text, each instruction with its source line or the reason it has none. It is defined in `schema/listing.proto` and is for people only: nothing that decides whether a contract is proved may read it.
 - Output files are written under a temporary name and renamed when complete, so a crash never leaves half a package.

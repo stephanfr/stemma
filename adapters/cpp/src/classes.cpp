@@ -11,17 +11,33 @@ namespace {
 
 constexpr unsigned register_width = 64;
 
-/// Whether Clang passes the class as an integer. Other targets have other
+/// How many bits of a class the compiled type carries, or 0 if it is not one
+/// that Clang passes classes in.
+uint64_t carried(const llvm::Type &compiled) {
+  if (compiled.isPointerTy())
+    return register_width;
+  if (compiled.isIntegerTy() && compiled.getIntegerBitWidth() <= register_width)
+    return compiled.getIntegerBitWidth();
+  const auto *pair = llvm::dyn_cast<llvm::ArrayType>(&compiled);
+  return pair && pair->getNumElements() == 2 &&
+                 pair->getElementType()->isIntegerTy(register_width)
+             ? 2 * register_width
+             : 0;
+}
+
+/// Whether Clang passes the class in registers. Other targets have other
 /// rules, so there every class stays a gap.
-bool as_integer(clang::QualType type, const llvm::Type &compiled,
-                bool must_have_value, const clang::ASTContext &context) {
+bool in_registers(clang::QualType type, const llvm::Type &compiled,
+                  bool must_have_value, const clang::ASTContext &context) {
   if (!context.getTargetInfo().getTriple().isAArch64() ||
-      !context.getTargetInfo().isLittleEndian() || must_have_value ||
-      !compiled.isIntegerTy() || compiled.getIntegerBitWidth() > register_width)
+      !context.getTargetInfo().isLittleEndian() || must_have_value)
     return false;
   const auto small = small_class(type, context);
-  return small && small->fields.back().offset + small->fields.back().width <=
-                      compiled.getIntegerBitWidth();
+  if (!small || small->fields.back().offset + small->fields.back().width >
+                    carried(compiled))
+    return false;
+  return !compiled.isPointerTy() ||
+         (small->fields.size() == 1 && small->fields[0].pointer);
 }
 
 } // namespace
@@ -39,21 +55,24 @@ std::optional<SmallClass> small_class(clang::QualType type,
   const clang::ASTRecordLayout &layout = context.getASTRecordLayout(record);
   SmallClass result;
   const auto size = 8 * layout.getSize().getQuantity();
-  if (size > register_width)
+  if (size > 2 * register_width)
     return std::nullopt;
   result.size = static_cast<unsigned>(size);
   for (const clang::FieldDecl *field : record->fields()) {
     const clang::QualType held = field->getType().getCanonicalType();
     const auto *builtin = held->getAs<clang::BuiltinType>();
+    const bool pointer = held->isPointerType() || held->isReferenceType();
     // Not every pattern of bits is a `bool`.
-    if (!builtin || !builtin->isInteger() || held->isBooleanType() ||
-        held.isVolatileQualified() || field->isBitField() ||
-        field->getName().empty())
+    if (!(pointer || (builtin && builtin->isInteger())) ||
+        held->isBooleanType() || held.isVolatileQualified() ||
+        field->isBitField() || field->getName().empty())
       return std::nullopt;
     result.fields.push_back(
         {field->getName().str(),
          static_cast<unsigned>(layout.getFieldOffset(field->getFieldIndex())),
-         static_cast<unsigned>(context.getTypeSize(held))});
+         pointer ? register_width
+                 : static_cast<unsigned>(context.getTypeSize(held)),
+         pointer});
   }
   if (result.fields.empty())
     return std::nullopt;
@@ -64,8 +83,8 @@ Passing passing(const clang::FunctionDecl &declared,
                 const llvm::Function &compiled) {
   Passing result;
   const clang::ASTContext &context = declared.getASTContext();
-  if (as_integer(declared.getReturnType(), *compiled.getReturnType(),
-                 compiled.hasRetAttribute(llvm::Attribute::NoUndef), context))
+  if (in_registers(declared.getReturnType(), *compiled.getReturnType(),
+                   compiled.hasRetAttribute(llvm::Attribute::NoUndef), context))
     result.result = declared.getReturnType();
 
   const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&declared);
@@ -74,14 +93,17 @@ Passing passing(const clang::FunctionDecl &declared,
   if (compiled.arg_size() != declared.getNumParams() + hidden)
     return result;
   if (hidden)
-    result.parameters.push_back({"this", std::nullopt});
+    result.parameters.push_back({"this", std::nullopt, false});
   for (unsigned i = 0; i < declared.getNumParams(); ++i) {
     const clang::ParmVarDecl &param = *declared.getParamDecl(i);
     const llvm::Argument &arg = *compiled.getArg(i + hidden);
-    Passing::Parameter passed{param.getName().str(), std::nullopt};
-    if (as_integer(param.getType(), *arg.getType(),
-                   arg.hasAttribute(llvm::Attribute::NoUndef), context))
+    Passing::Parameter passed{param.getName().str(), std::nullopt, false};
+    if (in_registers(param.getType(), *arg.getType(),
+                     arg.hasAttribute(llvm::Attribute::NoUndef), context))
       passed.small = param.getType();
+    else
+      passed.in_memory =
+          param.getType()->isRecordType() && arg.getType()->isPointerTy();
     result.parameters.push_back(std::move(passed));
   }
   return result;

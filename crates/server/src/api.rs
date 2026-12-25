@@ -240,7 +240,10 @@ fn version(v: &Option<Version>) -> Json {
             json!({ "chapter": c.name, "items": items::members(c).len() })
         }
         Some(
-            items::Body::Prose(text) | items::Body::Definition(text) | items::Body::Contract(text),
+            items::Body::Prose(text)
+            | items::Body::Definition(text)
+            | items::Body::Contract(text)
+            | items::Body::Loop(text),
         ) => json!({ "text": text }),
     }
 }

@@ -12,7 +12,7 @@ use clap::Args;
 use num_bigint::BigUint;
 use stemma_core::ast::{Package, Program, Type};
 use stemma_engine::interpret::{End, Interpreter};
-use stemma_engine::value::Value;
+use stemma_engine::value::{Pointer, Value};
 use stemma_engine::{Contracts, Options, Outcome, Report, Verdict, What};
 
 use crate::check::{check_all, find, in_parallel, inputs, symbol_name};
@@ -231,23 +231,39 @@ impl Conformance {
         let runs = |p: &&Program| {
             let types = p.params.iter().map(|p| &p.ty);
             let Some(zeros) = types.map(|t| zero(package, t)).collect() else { return false };
+            // An address says nothing that could be compared.
+            if holds_pointer(package, &p.returns) {
+                return false;
+            }
             !matches!(Interpreter::new(package).run(p, zeros), End::Unsupported(_))
         };
         let programs: Vec<&Program> = package.programs.iter().filter(runs).collect();
         let several = programs.iter().filter(|p| !p.params.is_empty()).count().max(1);
         let results = in_parallel(&programs, |program| {
             let mut random = Random(self.seed ^ hash(&program.instance));
-            let count = if program.params.is_empty() { 1 } else { self.inputs.div_ceil(several) };
+            let given = program.params.iter().any(|p| holds_pointer(package, &p.ty));
+            let mut count =
+                if program.params.is_empty() { 1 } else { self.inputs.div_ceil(several) };
             let rows: Vec<Vec<Value>> = (0..count)
                 .map(|_| program.params.iter().map(|p| random.value(package, &p.ty)).collect())
                 .collect();
             let compiled = self.execute(&program.instance, &rows).map_err(|e| e.to_string())?;
             let mut interpreter = Interpreter::new(package);
+            // A small type repeats its values, and a loop can take long.
+            let mut known: HashMap<String, End> = HashMap::new();
             let mut found: BTreeMap<String, (usize, String)> = BTreeMap::new();
             for (row, result) in rows.into_iter().zip(compiled) {
                 let shown = || row.iter().map(plain).collect::<Vec<_>>().join(" ");
-                let end = interpreter.run(program, row.clone());
-                if let Some(difference) = result.differs(&end, d) {
+                let end = known
+                    .entry(format!("{row:?}"))
+                    .or_insert_with(|| interpreter.run(program, row.clone()));
+                // Only some inputs may lead to what the engine cannot do yet
+                // with memory that a function is given.
+                if given && matches!(end, End::Unsupported(_)) {
+                    count -= 1;
+                    continue;
+                }
+                if let Some(difference) = result.differs(end, d) {
                     let entry = found.entry(difference).or_insert_with(|| (0, shown()));
                     entry.0 += 1;
                 }
@@ -395,11 +411,22 @@ fn verdict<'a>(
     }
 }
 
+fn holds_pointer(package: &Package, ty: &Type) -> bool {
+    match ty {
+        Type::Ptr => true,
+        Type::Rec(name) => {
+            let def = package.types.iter().find(|t| t.name == *name);
+            def.is_some_and(|d| d.fields.iter().any(|f| holds_pointer(package, &f.ty)))
+        }
+        _ => false,
+    }
+}
+
 /// A value whose parts are all made by `leaf`, or nothing if the type holds
-/// something other than integers and truth values.
+/// something other than integers, truth values and pointers.
 fn build(package: &Package, ty: &Type, leaf: &mut dyn FnMut(&Type) -> Value) -> Option<Value> {
     match ty {
-        Type::Bool | Type::Bv(_) => Some(leaf(ty)),
+        Type::Bool | Type::Bv(_) | Type::Ptr => Some(leaf(ty)),
         Type::Rec(name) => {
             let def = package.types.iter().find(|t| t.name == *name)?;
             let mut fields = vec![];
@@ -415,6 +442,7 @@ fn build(package: &Package, ty: &Type, leaf: &mut dyn FnMut(&Type) -> Value) -> 
 fn zero(package: &Package, ty: &Type) -> Option<Value> {
     build(package, ty, &mut |ty| match ty {
         Type::Bv(width) => Value::bv(*width, 0u8),
+        Type::Ptr => Value::Ptr(Pointer::NULL),
         _ => Value::Bool(false),
     })
 }
@@ -444,6 +472,14 @@ impl Random {
     /// Half of the numbers are near 0, near a power of two or near the largest
     /// value, where faults hide.
     fn leaf(&mut self, ty: &Type) -> Value {
+        if *ty == Type::Ptr {
+            let size = self.next() % 24;
+            let bytes: Vec<u8> = (0..size).map(|_| self.next() as u8).collect();
+            return Value::Ptr(match self.next() % 8 {
+                0 => Pointer::NULL,
+                _ => Pointer::to_bytes(1 + self.next() % (1 << 40), &bytes),
+            });
+        }
         let Type::Bv(width) = ty else { return Value::Bool(self.next() & 1 == 1) };
         let near = BigUint::from(self.next() % 5);
         // Adding the whole range and reducing later avoids negative numbers.

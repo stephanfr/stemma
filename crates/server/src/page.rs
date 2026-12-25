@@ -76,8 +76,8 @@ fn block(
     definitions: &Definitions,
 ) -> Block {
     let mut block = Block { id: id.to_string(), ..Block::default() };
-    if let Body::Definition(text) | Body::Contract(text) = &state[&id].body {
-        block.text = text.clone();
+    if let Some(text) = state[&id].body.formal() {
+        block.text = text.into();
     }
     let Some(formal) = project.formal(id) else { return block };
     match &formal.item {
@@ -87,13 +87,21 @@ fn block(
             let text = english::contract(c, &used, definitions);
             (block.english, block.definitions) = (text.contract, text.definitions);
         }
+        Item::Loop(l) => {
+            let used = definitions.reached(&formal.item);
+            let text = english::a_loop(l, &used, definitions);
+            (block.english, block.definitions) = (text.contract, text.definitions);
+        }
     }
     if let Some(known) = report.contracts.get(&id) {
         block.code = known.code.clone();
         block.samples = samples(known);
         block.marks.push(verdict(known));
     }
-    block.marks.push(approval(id, approvals));
+    // What is claimed about a loop is only a step of a proof.
+    if !matches!(formal.item, Item::Loop(_)) {
+        block.marks.push(approval(id, approvals));
+    }
     block
 }
 

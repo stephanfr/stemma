@@ -665,6 +665,10 @@ fn show(status: &Json, all: bool) -> bool {
         fine &= matches!(verdict, None | Some("proved" | "assumed"));
         println!("{:<12} {} ({})", verdict.unwrap_or(""), text(item, "name"), text(item, "place"));
         lines(item);
+        // What is claimed about a loop is proved, and nobody has to approve it.
+        if item["kind"] == "loop_invariant" {
+            continue;
+        }
         for a in list(&item["approvals"]) {
             let own = if a["own"] == true { ", who also wrote a part of it" } else { "" };
             println!("    approved by {}{own}", text(a, "by"));
@@ -693,10 +697,11 @@ fn show(status: &Json, all: bool) -> bool {
     fine
 }
 
-/// The item that someone means by its name or ID.
+/// The definition or contract that someone means by its name or ID.
 fn find<'a>(status: &'a Json, wanted: &str) -> Result<&'a Json> {
     let by = |test: &dyn Fn(&str) -> bool| -> Vec<&Json> {
         list(&status["items"])
+            .filter(|i| i["kind"] != "loop_invariant")
             .filter(|i| test(text(i, "name")) || text(i, "item") == wanted)
             .collect()
     };
@@ -769,6 +774,10 @@ fn restated(item: &Json, used: &[&Json]) -> Result<Vec<String>> {
         Item::Define(d) => vec![english::definition(d, &definitions)],
         Item::Contract(c) => {
             let text = english::contract(c, &definitions.reached(&items[0]), &definitions);
+            text.contract.into_iter().chain(text.definitions).collect()
+        }
+        Item::Loop(l) => {
+            let text = english::a_loop(l, &definitions.reached(&items[0]), &definitions);
             text.contract.into_iter().chain(text.definitions).collect()
         }
     })

@@ -588,16 +588,17 @@ Results: [M1-RESULTS.md](M1-RESULTS.md).
 
 ### M4: Loops, with the Internet checksum
 
-- [ ] Read-only byte memory: a single region per buffer, with bounds checks
-- [ ] Loop anchoring and invariants
-- [ ] Sequences and sums in specs
-- [ ] Automatic invariants for simple counters and bounds
+- [x] Read-only byte memory: a single region per buffer, with bounds checks
+- [x] Moved here from M5: writes to a function’s own local variables, also through pointers. Even simple loops over a class need them
+- [x] Loop anchoring and invariants
+- [x] Sequences and sums in specs
+- [x] Automatic invariants for simple counters and bounds
 
 **Accept when** the checksum is proved against the one’s complement sum in RFC 1071 for all lengths up to 65,535 bytes, including odd lengths.
 
 ### M5: Memory, with IPv4 header parsing
 
-- [ ] Extend M4’s read-only memory to writes, several regions and aliasing
+- [ ] Extend M4’s memory to writes through pointers that a function is given, several regions and aliasing
 - [ ] Type invariants
 - [ ] Contracts for the minimalstdlib code the parser calls
 

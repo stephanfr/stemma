@@ -2,7 +2,7 @@
 //! in English.
 
 use stemma_core::ast::Package;
-use stemma_spec::resolve::{Definitions, contract, definition};
+use stemma_spec::resolve::{Definitions, contract, definition, loops};
 use stemma_spec::syntax::{ExprKind, Item, Outcome};
 use stemma_spec::{Place, chapter, english, parse};
 
@@ -12,16 +12,24 @@ fn package() -> Package {
     stemma_core::read_text(include_str!("../../../tests/core/contracts.core")).unwrap()
 }
 
+fn with_loops() -> Package {
+    stemma_core::read_text(include_str!("../../../tests/core/loops.core")).unwrap()
+}
+
 /// The first error in a text, or nothing.
 fn error(text: &str) -> Option<String> {
-    let package = package();
+    error_in(&package(), text)
+}
+
+fn error_in(package: &Package, text: &str) -> Option<String> {
     let run = || {
         let items = parse(text, START)?;
         let definitions = Definitions::new(&items)?;
         for item in &items {
             match item {
-                Item::Define(d) => definition(d, &definitions, &package)?,
-                Item::Contract(c) => drop(contract(c, &definitions, &package)?),
+                Item::Define(d) => definition(d, &definitions, package)?,
+                Item::Contract(c) => drop(contract(c, &definitions, package)?),
+                Item::Loop(l) => drop(loops(l, &definitions, package)?),
             }
         }
         Ok::<_, stemma_spec::Error>(())
@@ -33,7 +41,7 @@ fn error(text: &str) -> Option<String> {
 fn errors_say_what_is_wrong() {
     let cases = [
         // Form
-        ("hello", "1:1: expected `define` or `contract`, not `hello`"),
+        ("hello", "1:1: expected `define`, `contract` or `loop`, not `hello`"),
         ("define a = b = 1", "1:14: `=` defines a name; to compare, write `==`"),
         (
             "define a = 1 < 2 > 1",
@@ -47,7 +55,7 @@ fn errors_say_what_is_wrong() {
         ("define a = 0x10", "1:12: `0x10` is not a decimal number"),
         ("define when = 1", "1:8: `when` has a fixed meaning, so it cannot name a definition"),
         ("define uint8 = 1", "1:8: `uint8` is a type, so it cannot name a definition"),
-        ("define a = old", "1:12: `old` cannot be used yet"),
+        ("define a = always", "1:12: `always` cannot be used yet"),
         ("contract doubled(n: uint32)", "1:10: this contract does not say what the function does"),
         (
             "contract doubled(n: uint32) otherwise: returns 1",
@@ -211,6 +219,12 @@ fn operators_bind_as_in_mathematics() {
         ("a or b and not c == d", "a or (b and (not (c == d)))"),
         ("-2^2 + 3 * 4 - 5", "((-(2^2)) + (3 * 4)) - 5"),
         ("0 <= a < b", "0 <= a < b"),
+        ("a div 2 * 3 mod 4 - b[i + 1]", "(((a div 2) * 3) mod 4) - (b[(i + 1)])"),
+        ("if a == 1 then b else c + 1", "if (a == 1) then b else (c + 1)"),
+        ("1 + (if a then b else c)", "1 + ((if a then b else c))"),
+        ("sum of a * k + 1 for 0 <= k < n + 1", "sum of ((a * k) + 1) for 0 <= k < (n + 1)"),
+        ("2 * (sum of k for 0 < k <= n)", "2 * ((sum of k for 0 < k <= n))"),
+        ("old a + b.c[0].d", "(old a) + (((b.c)[0]).d)"),
     ];
     for (short, long) in same {
         let read = |text: &str| {
@@ -301,4 +315,151 @@ fn a_block_is_split_without_loss() {
     // Comments and layout do not change what an item means.
     let again = parse("define   a=1", START).unwrap();
     assert_eq!(english::canonical(&again[0]), english::canonical(&pieces[0].item));
+}
+
+#[test]
+fn errors_about_memory_and_loops_say_what_is_wrong() {
+    let package = with_loops();
+    let f = "contract fixed.total(p: const uint8_t*, n: uint64)";
+    let l = "loop 1 of fixed.total(p: const uint8_t*, n: uint64)";
+    let cases = [
+        // Expressions
+        (
+            "define a(s: sequence of int8) = s[0]".to_string(),
+            "1:10: only a `sequence of uint8` can be used so far",
+        ),
+        ("define a(n: int) = n[0]".into(), "1:20: this has to be a sequence, but is a number"),
+        ("define a(n: int) = size(n)".into(), "1:25: this has to be a sequence, but is a number"),
+        ("define a(n: int, m: int) = n div m".into(), "1:28: the divisor has to be a constant"),
+        ("define a(n: int) = n mod 0".into(), "1:20: the divisor has to be greater than 0"),
+        (
+            "define a(n: int) = n mod 2 mod".into(),
+            "1:31: expected a value, not the end of the block",
+        ),
+        (
+            "define a(n: int) = sum of k for k < n".into(),
+            "1:20: a sum ends with its range, such as `for 0 <= k < n`",
+        ),
+        (
+            "define a(n: int) = sum of k == 1 for 0 <= k < n".into(),
+            "1:27: this has to be a number, but is a truth value",
+        ),
+        (
+            "define a(n: int) = if n then 1 else 2".into(),
+            "1:23: this has to be true or false, but is a number",
+        ),
+        (
+            "define a(n: int) = if n == 0 then 1".into(),
+            "1:36: expected `else`, not the end of the block",
+        ),
+        (
+            "define a(n: int) = if n == 0 then 1 else true".into(),
+            "1:42: this has to be a number, but is a truth value",
+        ),
+        ("define size = 1".into(), "1:8: `size` has a fixed meaning"),
+        // Memory
+        (format!("{f} returns memory(n, n)[0]"), "1:67: this has to be a pointer, but is `uint64`"),
+        (
+            format!("{f} returns memory(p)[0]"),
+            "1:60: `memory` takes a pointer and a number of bytes",
+        ),
+        (format!("{f} returns uint32(p)"), "1:67: this has to be a number, but is a pointer"),
+        (
+            format!("{f} when readable(p, n): unspecified otherwise: unspecified"),
+            "1:57: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+        ),
+        (
+            format!("{f} requires readable(p, n) or n == 0 unspecified"),
+            "1:61: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+        ),
+        (format!("{f} returns old n"), "1:60: `old` only has a meaning in what a loop keeps"),
+        (
+            "contract fixed.total(p: int32, n: uint64) unspecified".into(),
+            "1:22: `p` is a pointer in the code, not `int32`: `fixed.total(const uint8_t*, size_t)`",
+        ),
+        (format!("{f} returns some n where n == 1"), "1:52: `n` has a meaning here already"),
+        (format!("{f} returns some r"), "1:66: expected `where`, not the end of the block"),
+        // Loops
+        (
+            "loop one of fixed.total() keeps true".into(),
+            "1:6: expected the number of the loop, counted from 1",
+        ),
+        (l.into(), "1:11: this does not say what the loop keeps"),
+        (format!("{l} keeps true returns 1"), "1:64: expected `keeps`, not `returns`"),
+        (format!("{l} keeps true let a = 1"), "1:64: `let` comes before what the loop keeps"),
+        (format!("{l} keeps nowhere == 1"), "1:59: nothing here is called `nowhere`"),
+        (format!("{l} keeps old s == 1"), "1:59: `s` is not a parameter"),
+        (format!("{l} keeps n"), "1:59: this has to be true or false, but is `uint64`"),
+        (
+            format!("{l} keeps readable(p, n)"),
+            "1:59: `readable` can only stand after `requires`, by itself or joined to others with `and`",
+        ),
+        (l.replace("loop 1", "loop 2") + " keeps true", "1:11: `fixed.total` has only one loop"),
+        ("loop 1 of some(n: uint32) keeps true".into(), "1:11: `some` has no loops"),
+    ];
+    for (text, message) in cases {
+        assert_eq!(error_in(&package, &text).as_deref(), Some(message), "{text}");
+    }
+}
+
+#[test]
+fn texts_about_memory_and_loops_are_accepted() {
+    let package = with_loops();
+    let f = "contract fixed.total(p: const uint8_t*, n: uint64)";
+    let l = "loop 1 of fixed.total(p: const uint8_t*, n: uint64)";
+    for text in [
+        format!("{f} requires readable(p, n) returns some r where uint32(r) <= size(memory(p, n))"),
+        format!("{f} requires n < 5 and readable(p, n) unspecified"),
+        // A number without a sign counts bytes, so it needs no conversion.
+        format!("{f} requires readable(p, 2 * n + 1) unspecified"),
+        format!("{l} let d = memory(p, n) keeps uint32(s) <= 255 * n and old n == n"),
+        "define last(d: sequence of uint8) = if size(d) > 0 then d[size(d) - 1] else 0".into(),
+        "define many(n: int) = sum of (sum of j * k for 0 <= j < k) for 0 <= k < n".into(),
+        "define many(n: int) = (n mod 7) div 2".into(),
+    ] {
+        assert_eq!(error_in(&package, &text), None, "{text}");
+        let item = &parse(&text, START).unwrap()[0];
+        let canonical = english::canonical(item);
+        assert_eq!(english::canonical(&parse(&canonical, START).unwrap()[0]), canonical);
+    }
+}
+
+#[test]
+fn memory_and_loops_read_as_english() {
+    let text = "define total(d: sequence of uint8, n: int) = sum of d[k] for 0 <= k < n
+        define half(n: int) = if n mod 2 == 0 then n div 2 else 0
+        contract fixed.total(p: const uint8_t*, n: uint64)
+          let data = memory(p, n)
+          requires readable(p, n)
+          when n == 0:  returns 0
+          otherwise:    returns some r where uint32(r) <= total(data, n)
+        loop 1 of fixed.total(p: const uint8_t*, n: uint64)
+          keeps uint64(i) <= old n";
+    let items = parse(text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let Item::Contract(c) = &items[2] else { unreachable!() };
+    let Item::Loop(l) = &items[3] else { unreachable!() };
+    assert_eq!(
+        english::contract(c, &[], &definitions).contract,
+        [
+            "Here `data` stands for the `n` bytes at `p`.",
+            "Whoever calls it must make sure that the `n` bytes at `p` exist and have been written.",
+            "If `n` equals 0, it returns 0.",
+            "In all other cases, it returns some `r`, and the contract only says that `uint32(r)` is at most `total(data, n)`.",
+        ]
+    );
+    assert_eq!(
+        english::a_loop(l, &[], &definitions).contract,
+        ["Each time the loop begins or starts over, `uint64(i)` is at most `old n`."]
+    );
+    let Item::Define(total) = &items[0] else { unreachable!() };
+    let Item::Define(half) = &items[1] else { unreachable!() };
+    assert_eq!(
+        english::definition(total, &definitions),
+        "`total(d, n)` is the sum of `d[k]`, for `k` from 0 up to but not including `n`."
+    );
+    assert_eq!(
+        english::definition(half, &definitions),
+        "`half(n)` is `n div 2` if `n mod 2` equals 0, and 0 otherwise."
+    );
 }

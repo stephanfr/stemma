@@ -84,6 +84,8 @@ impl Check {
             programs.extend(more);
         }
         let open = unproved(&package, &reports, &contracts);
+        let relied: HashSet<&str> =
+            reports.iter().flat_map(|r| &r.relies_on).map(String::as_str).collect();
         let mut counts = [0usize; 5];
         let mut tests = 0;
         let details = self.all || self.function.is_some();
@@ -91,7 +93,9 @@ impl Check {
             counts[report.verdict as usize] += 1;
             let refuted = matches!(report.verdict, Verdict::Refuted | Verdict::Unknown);
             let contract = contracts.get(program.instance.as_str());
-            if !details && !refuted && contract.is_none() && !open.contains(&*program.instance) {
+            let missed =
+                open.contains(&*program.instance) && relied.contains(program.instance.as_str());
+            if !details && !refuted && contract.is_none() && !missed {
                 continue;
             }
             println!("{:<12} {}", word(report.verdict), display_name(&package, program));
@@ -274,6 +278,11 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
             What::Requires { callee, condition } => {
                 let required = contracts[callee.as_str()].requires[*condition].0;
                 format!("The call meets what {} requires", specs.place(callee, required))
+            }
+            What::Claim { id, claim, first } => {
+                at = specs.claim(instance, id, *claim);
+                let when = if *first { "when the loop begins" } else { "each time around" };
+                format!("The claim about the loop holds {when}")
             }
             What::Case(i) => {
                 at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);

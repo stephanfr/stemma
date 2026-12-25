@@ -8,10 +8,12 @@ use stemma_core::ast::*;
 use stemma_solver::z3::ast::Bool;
 use stemma_solver::{Answer, Query};
 
-use crate::check::{Counterexample, Options, inputs};
-use crate::contract::Contracts;
-use crate::execute::{Execution, Exits, Unsupported};
+use crate::check::{Counterexample, Options, inputs, whole};
+use crate::contract::{Contracts, has_pointer};
+use crate::execute::{Execution, Exits, Loops, Unsupported};
 use crate::interpret::{End, Interpreter};
+use crate::memory::Memory;
+use crate::symbols::Symbols;
 
 #[derive(Debug, Clone)]
 pub enum Difference {
@@ -59,14 +61,20 @@ fn compare(
         }
     }
 
-    let args = inputs(old.0, old.1)?;
-    let always = Bool::from_bool(true);
     // A contract can leave open what a function returns, which is no help here.
     let none = Contracts::new();
-    let mut a = Execution::new(old.0, &none, options);
-    let old_exits = a.run(old.1, args.clone(), always.clone())?;
-    let mut b = Execution::new(new.0, &none, options);
-    let new_exits = b.run(new.1, args.clone(), always)?;
+    let mut all = old.1.params.iter().map(|p| &p.ty).chain([&old.1.returns]);
+    if all.any(|ty| has_pointer(old.0, ty)) {
+        return Err(cannot(&new.1.instance, "it is given a pointer or returns one".into()));
+    }
+    let whole = [old, new].iter().any(|(package, program)| whole(package, program, &none));
+    let (a, b) = (Symbols::new(old.0, whole), Symbols::new(new.0, whole));
+    let args = inputs(&a, old.1)?;
+    let always = Bool::from_bool(true);
+    let mut a = Execution::new(&a, &none, options, Loops::Refuse);
+    let old_exits = a.run(old.1, args.clone(), always.clone(), Memory::default())?;
+    let mut b = Execution::new(&b, &none, options, Loops::Refuse);
+    let new_exits = b.run(new.1, args.clone(), always, Memory::default())?;
     for (execution, program) in [(&a, old.1), (&b, new.1)] {
         if !execution.choices.is_empty() {
             return Err(cannot(&program.instance, "it uses arbitrary values".into()));
@@ -76,12 +84,14 @@ fn compare(
         }
     }
 
+    let differ = outcomes_differ(&old_exits, &new_exits);
+    let general = [a.symbols.facts(), b.symbols.facts()].concat();
     let mut queries: Vec<Vec<&Bool>> = vec![];
     for o in &b.obligations {
-        queries.push(a.facts.iter().chain(&b.facts[..o.facts]).chain([&o.fails]).collect());
+        let known = general.iter().chain(&a.facts).chain(&b.facts[..o.facts]);
+        queries.push(known.chain([&o.fails]).collect());
     }
-    let differ = outcomes_differ(&old_exits, &new_exits);
-    queries.push(a.facts.iter().chain(&b.facts).chain([&differ]).collect());
+    queries.push(general.iter().chain(&a.facts).chain(&b.facts).chain([&differ]).collect());
 
     for query in queries {
         let model = match Query::new(query).ask(options.limits) {
@@ -120,11 +130,11 @@ fn outcomes_differ(old: &Exits, new: &Exits) -> Bool {
     let no = Bool::from_bool(false);
     let mut differences = vec![];
     match (&old.returned, &new.returned) {
-        (Some((a, x)), Some((b, y))) => {
+        (Some((a, x, _)), Some((b, y, _))) => {
             differences.push(a.eq(b).not());
             differences.push(Bool::and(&[a, b, &x.equals(y).not()]));
         }
-        (Some((a, _)), None) | (None, Some((a, _))) => differences.push(a.clone()),
+        (Some((a, ..)), None) | (None, Some((a, ..))) => differences.push(a.clone()),
         (None, None) => {}
     }
     let when = |exits: &Exits, kind: &str| {

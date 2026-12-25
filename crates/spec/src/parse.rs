@@ -29,13 +29,19 @@ const RESERVED: &[&str] = &[
     "keeps",
     "nothing",
     "changes",
+    "if",
+    "else",
+    "for",
 ];
 
-const LATER: &[&str] = &["old", "always", "loop", "keeps", "nothing", "changes"];
+const LATER: &[&str] = &["always", "nothing", "changes"];
+
+/// What a definition cannot be called, though a parameter can.
+const BUILT_IN: &[&str] = &["memory", "readable", "size"];
 
 /// Longest first.
 const SYMBOLS: &[&str] =
-    &["==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "^", "(", ")", ",", ":", "."];
+    &["==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "^", "(", ")", "[", "]", ",", ":", "."];
 
 /// Reads the items of one formal block. `start` is where the block begins in
 /// its file, so that errors point there.
@@ -69,7 +75,10 @@ pub fn pieces(text: &str, start: Place) -> Result<Vec<Piece<'_>>> {
             Token::End => return Ok(items),
             Token::Word("define") => Item::Define(parser.define()?),
             Token::Word("contract") => Item::Contract(parser.contract()?),
-            other => return error(at, format!("expected `define` or `contract`, not {other}")),
+            Token::Word("loop") => Item::Loop(parser.a_loop()?),
+            other => {
+                return error(at, format!("expected `define`, `contract` or `loop`, not {other}"));
+            }
         };
         let piece = &text[done..parser.used];
         done = parser.used;
@@ -211,6 +220,9 @@ impl<'a> Parser<'a> {
     fn define(&mut self) -> Result<Define> {
         self.expect(Token::Word("define"))?;
         let (name, at) = self.name("a definition")?;
+        if BUILT_IN.contains(&name.as_str()) {
+            return error(at, format!("`{name}` has a fixed meaning"));
+        }
         let params = if self.peek()?.0 == Token::Symbol("(") { self.params()? } else { vec![] };
         self.expect(Token::Symbol("="))?;
         Ok(Define { at, name, params, value: self.expr()? })
@@ -294,6 +306,48 @@ impl<'a> Parser<'a> {
         Ok((name.into(), at))
     }
 
+    fn a_let(&mut self) -> Result<Let> {
+        self.next()?;
+        let (name, at) = self.name("a value")?;
+        self.expect(Token::Symbol("="))?;
+        Ok(Let { at, name, value: self.expr()? })
+    }
+
+    /// `loop 1 of function(…)` with what it keeps.
+    fn a_loop(&mut self) -> Result<Loop> {
+        self.expect(Token::Word("loop"))?;
+        let (token, at) = self.next()?;
+        let number = match token {
+            Token::Number(digits) => digits.parse().ok().filter(|n| *n > 0),
+            _ => None,
+        };
+        let Some(number) = number else {
+            return error(at, "expected the number of the loop, counted from 1");
+        };
+        self.expect(Token::Word("of"))?;
+        let (function, at) = self.function_name()?;
+        let params = self.params()?;
+        let mut l = Loop { at, number, function, params, lets: vec![], keeps: vec![] };
+        loop {
+            match self.peek()? {
+                (Token::Word("let"), _) if l.keeps.is_empty() => l.lets.push(self.a_let()?),
+                (Token::Word("let"), at) => {
+                    return error(at, "`let` comes before what the loop keeps");
+                }
+                (Token::Word("keeps"), _) => {
+                    self.next()?;
+                    l.keeps.push(self.expr()?);
+                }
+                (Token::End | Token::Word("define" | "contract" | "loop"), _) => break,
+                (token, at) => return error(at, format!("expected `keeps`, not {token}")),
+            }
+        }
+        if l.keeps.is_empty() {
+            return error(l.at, "this does not say what the loop keeps");
+        }
+        Ok(l)
+    }
+
     fn contract(&mut self) -> Result<Contract> {
         self.expect(Token::Word("contract"))?;
         let (function, at) = self.function_name()?;
@@ -318,13 +372,8 @@ impl<'a> Parser<'a> {
             let closed =
                 matches!(c.cases.last(), Some(Case { when, .. }) if !matches!(when, When::If(_)));
             match word {
-                "define" | "contract" => break,
-                "let" if c.cases.is_empty() => {
-                    self.next()?;
-                    let (name, at) = self.name("a value")?;
-                    self.expect(Token::Symbol("="))?;
-                    c.lets.push(Let { at, name, value: self.expr()? });
-                }
+                "define" | "contract" | "loop" => break,
+                "let" if c.cases.is_empty() => c.lets.push(self.a_let()?),
                 "requires" if c.cases.is_empty() => {
                     self.next()?;
                     c.requires.push(self.expr()?);
@@ -382,7 +431,7 @@ impl<'a> Parser<'a> {
 
     fn outcome(&mut self) -> Result<Outcome> {
         match self.next()? {
-            (Token::Word("returns"), _) => Ok(Outcome::Returns(self.expr()?)),
+            (Token::Word("returns"), _) => self.returned(),
             (Token::Word("unspecified"), _) => Ok(Outcome::Unspecified),
             (Token::Word("raises"), _) => {
                 let mut kind = self.name("an exception")?.0;
@@ -395,6 +444,26 @@ impl<'a> Parser<'a> {
                 error(at, format!("expected `returns`, `raises` or `unspecified`, not {token}"))
             }
         }
+    }
+
+    /// `some r where …`, or a value. A value can start with something called
+    /// `some`.
+    fn returned(&mut self) -> Result<Outcome> {
+        if self.peek()?.0 != Token::Word("some") {
+            return Ok(Outcome::Returns(self.expr()?));
+        }
+        let before = (self.rest, self.at, self.read, self.used);
+        self.next()?;
+        if let (Token::Word(word), _) = self.peek()?
+            && !RESERVED.contains(&word)
+            && !matches!(word, "div" | "mod")
+        {
+            let (name, _) = self.name("the result")?;
+            self.expect(Token::Word("where"))?;
+            return Ok(Outcome::Such(name, self.expr()?));
+        }
+        (self.rest, self.at, self.read, self.used) = before;
+        Ok(Outcome::Returns(self.expr()?))
     }
 
     fn quoted(&mut self) -> Result<String> {
@@ -525,15 +594,42 @@ impl<'a> Parser<'a> {
     fn product(&mut self) -> Result<Expr> {
         let mut left = self.negation()?;
         let mut length = 0;
-        while self.peek()?.0 == Token::Symbol("*") {
+        loop {
+            let how = match self.peek()?.0 {
+                Token::Symbol("*") => Arithmetic::Multiply,
+                Token::Word("div") => Arithmetic::Divide,
+                Token::Word("mod") => Arithmetic::Remainder,
+                _ => return Ok(left),
+            };
             let at = self.next()?.1;
             self.long(&mut length, at)?;
             let right = self.negation()?;
             let start = left.at;
-            let kind = ExprKind::Calculate(Arithmetic::Multiply, left.into(), right.into());
-            left = Expr { at: start, kind };
+            left = Expr { at: start, kind: ExprKind::Calculate(how, left.into(), right.into()) };
         }
-        Ok(left)
+    }
+
+    /// `for 0 <= k < n`, after the value to add up.
+    fn a_sum(&mut self, at: Place) -> Result<ExprKind> {
+        self.expect(Token::Word("of"))?;
+        let value = self.expr()?;
+        self.expect(Token::Word("for"))?;
+        let range = self.nested(Self::comparison)?;
+        let form = || error(at, "a sum ends with its range, such as `for 0 <= k < n`");
+        let ExprKind::Compare(low, rest) = range.kind else { return form() };
+        let Ok([(first, middle), (second, high)]) = <[_; 2]>::try_from(rest) else {
+            return form();
+        };
+        let ExprKind::Name(name) = middle.kind else { return form() };
+        let reaches = |how| match how {
+            Comparison::Less => Some(false),
+            Comparison::LessEqual => Some(true),
+            _ => None,
+        };
+        let (Some(from_low), Some(to_high)) = (reaches(first), reaches(second)) else {
+            return form();
+        };
+        Ok(ExprKind::Sum(Box::new(Sum { value, low: *low, from_low, to_high, name, high })))
     }
 
     fn negation(&mut self) -> Result<Expr> {
@@ -572,6 +668,17 @@ impl<'a> Parser<'a> {
                 return error(at, format!("`{word}` cannot be used yet"));
             }
             Token::Word("not") => return error(at, "put `not` in parentheses here"),
+            Token::Word("old") => ExprKind::Old(self.name("a parameter")?.0),
+            Token::Word("if") => {
+                let condition = self.expr()?;
+                self.expect(Token::Word("then"))?;
+                let then = self.expr()?;
+                self.expect(Token::Word("else"))?;
+                ExprKind::If(condition.into(), then.into(), self.expr()?.into())
+            }
+            Token::Word("sum") if self.peek()?.0 == Token::Word("of") => {
+                self.nested(|p| Ok(Expr { at, kind: p.a_sum(at)? }))?.kind
+            }
             Token::Word(word) if !RESERVED.contains(&word) => {
                 if self.peek()?.0 == Token::Symbol("(") {
                     self.next()?;
@@ -602,7 +709,19 @@ impl<'a> Parser<'a> {
         };
         let mut result = Expr { at, kind };
         let mut length = 0;
-        while self.peek()?.0 == Token::Symbol(".") {
+        loop {
+            match self.peek()?.0 {
+                Token::Symbol(".") => {}
+                Token::Symbol("[") => {
+                    let open = self.next()?.1;
+                    self.long(&mut length, open)?;
+                    let index = self.expr()?;
+                    self.expect(Token::Symbol("]"))?;
+                    result = Expr { at, kind: ExprKind::Element(result.into(), index.into()) };
+                    continue;
+                }
+                _ => return Ok(result),
+            }
             let dot = self.next()?.1;
             self.long(&mut length, dot)?;
             // A field can have any name, even one with a meaning here.
@@ -612,7 +731,6 @@ impl<'a> Parser<'a> {
             };
             result = Expr { at, kind: ExprKind::Field(result.into(), field) };
         }
-        Ok(result)
     }
 }
 

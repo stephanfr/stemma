@@ -8,8 +8,8 @@ namespace stemma {
 ///
 ///     {"program": ID, "check": ID, "inputs": ["2147483647", "1"]}
 ///
-/// with the inputs in the order of the parameters. Writes a program to `out`
-/// that makes the call, and prints
+/// with the inputs in the order of the parameters, written as for `run`. Writes
+/// a program to `out` that makes the call, and prints
 ///
 ///     {"call": "average(2147483647, 1)", "traps": true}
 ///

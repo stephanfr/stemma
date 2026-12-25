@@ -1,0 +1,144 @@
+# Contracts and claims for loops.core
+
+Every loop that adds something up needs a claim. That a counter stays below the length is found without one.
+
+```stemma
+define total(data: sequence of uint8, n: int) = sum of data[k] for 0 <= k < n
+```
+
+Reading one byte too many.
+
+```stemma
+contract broken.bounds(p: const uint8_t*, n: uint64)
+  requires readable(p, n)
+  unspecified
+contract fixed.bounds(p: const uint8_t*, n: uint64)
+  requires readable(p, n)
+  unspecified
+```
+
+Leaving out the first byte.
+
+```stemma
+contract broken.total(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of broken.total(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+contract fixed.total(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of fixed.total(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+```
+
+A claim that is right at first and wrong later, and one that is wrong from the start.
+
+```stemma
+contract broken.claim(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of broken.claim(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) <= 300
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+contract fixed.claim(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of fixed.claim(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+```
+
+```stemma
+contract broken.start(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of broken.start(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint64(i) >= 1
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+contract fixed.start(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  returns uint32(total(data, n))
+loop 1 of fixed.start(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) == uint32(total(data, uint64(i)))
+```
+
+Reading from an empty buffer, whose pointer may be null, and reading two bytes at once.
+
+```stemma
+contract broken.first(p: const uint8_t*, n: uint64)
+  requires readable(p, n)
+  returns memory(p, n)[0]
+contract fixed.first(p: const uint8_t*, n: uint64)
+  requires readable(p, n)
+  returns memory(p, n)[0]
+```
+
+```stemma
+contract broken.wide(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 2:  returns uint16(data[0] + 256 * data[1])
+  otherwise:    returns 0
+contract fixed.wide(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 2:  returns uint16(data[0] + 256 * data[1])
+  otherwise:    returns 0
+```
+
+Losing a bit while carrying.
+
+```stemma
+define carried(n: int) = if n == 0 then 0 else 1 + (n - 1) mod 65535
+```
+
+```stemma
+contract broken.fold(s: uint32)
+  returns uint16(65535 - carried(s))
+loop 1 of broken.fold(s: uint32)
+  keeps carried(uint32(t)) == carried(old s)
+contract fixed.fold(s: uint32)
+  returns uint16(65535 - carried(s))
+loop 1 of fixed.fold(s: uint32)
+  keeps carried(uint32(t)) == carried(old s)
+```
+
+A result that is not fully known.
+
+```stemma
+contract some(n: uint32)
+  returns some r where uint32(r) <= n
+```
+
+Giving a function fewer bytes than it was told.
+
+```stemma
+contract broken.passes(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  unspecified
+contract fixed.passes(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  unspecified
+```
+
+A write is not supported yet.
+
+```stemma
+contract unsupported.write(p: const uint8_t*, n: uint64)
+  requires readable(p, n)
+  unspecified
+```

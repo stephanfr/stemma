@@ -16,6 +16,7 @@ fn key_of(code: &str, chapter: &str, instance: &str, options: &Options) -> Hash 
     let set = Set::new(&items, &package).unwrap();
     let contracts: Contracts =
         set.contracts.iter().map(|(_, c)| (c.instance.as_str(), c)).collect();
+    let contracts = contracts.with_loops(set.loops.iter().map(|(_, l)| l));
     let program = package.programs.iter().find(|p| p.instance == instance).unwrap();
     key::program(&package, program, &contracts, options).0
 }
@@ -89,4 +90,21 @@ fn a_contract_has_a_key_of_its_own() {
     let one = key("contract doubled(n: uint32)\n  returns uint32(2 * n)");
     assert_eq!(one, key("# why\ncontract doubled(n: uint32) returns uint32(2*n)"));
     assert_ne!(one, key("contract doubled(n: uint32)\n  returns uint32(3 * n)"));
+}
+
+#[test]
+fn what_a_loop_keeps_changes_only_its_function() {
+    let code = include_str!("../../../tests/core/loops.core");
+    let chapter = include_str!("../../../tests/core/loops.md");
+    let options = Options::default();
+    let key = |text: &str, instance: &str| key_of(code, text, instance, &options);
+    let at = chapter.find("loop 1 of fixed.total").unwrap();
+    let (before, after) = chapter.split_at(at);
+    let changed = format!("{before}{}", after.replacen("keeps", "keeps 1 == 1\n  keeps", 1));
+    assert_ne!(key(chapter, "fixed.total"), key(&changed, "fixed.total"));
+    // It relies on the contract of the other, and nobody else sees its loops.
+    assert_eq!(key(chapter, "fixed.passes"), key(&changed, "fixed.passes"));
+    assert_eq!(key(chapter, "broken.total"), key(&changed, "broken.total"));
+    let remark = format!("{before}{}", after.replacen("keeps", "# a remark\n  keeps", 1));
+    assert_eq!(key(chapter, "fixed.total"), key(&remark, "fixed.total"));
 }

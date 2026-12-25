@@ -8,8 +8,13 @@ mod encode;
 mod execute;
 pub mod interpret;
 pub mod key;
+mod loops;
+mod memory;
 pub mod places;
+mod pointer;
+mod symbols;
 pub mod value;
+mod whole;
 
 pub use check::{Counterexample, Finding, Options, Outcome, Report, Verdict, check};
 pub use contract::Contracts;

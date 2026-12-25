@@ -1,20 +1,26 @@
-//! Core values and expressions as Z3 terms. Records are taken apart, so Z3 sees
-//! only booleans, bit-vectors and integers.
+//! Core values and expressions as Z3 terms. Records and pointers are taken apart,
+//! so Z3 sees only booleans, bit-vectors and integers.
 
 use num_bigint::{BigInt, BigUint};
 use stemma_core::Op;
-use stemma_core::ast::{Package, Type};
+use stemma_core::ast::Type;
 use stemma_solver::z3::ast::{Ast, BV, Bool, Int};
 use stemma_solver::z3::{DeclKind, Model};
 
+use crate::pointer::Pointer;
+use crate::symbols::Symbols;
 use crate::value::Value;
+use crate::whole::{self, Nat};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Term {
     Unit,
     Bool(Bool),
+    /// A fixed-width integer, in one of two encodings. See [`Symbols::whole`].
     Bv(BV),
+    Nat(Nat),
     Int(Int),
+    Ptr(Pointer),
     Rec(String, Vec<(String, Term)>),
 }
 
@@ -36,21 +42,24 @@ pub fn all(all: &[Bool]) -> Bool {
 
 impl Term {
     /// An unknown value of a type.
-    pub fn fresh(name: &str, ty: &Type, package: &Package) -> Encoded<Term> {
+    pub fn fresh(name: &str, ty: &Type, symbols: &Symbols) -> Encoded<Term> {
         Ok(match ty {
             Type::Unit => Term::Unit,
             Type::Bool => Term::Bool(Bool::fresh_const(name)),
+            Type::Bv(width) if symbols.whole => Term::Nat(symbols.nat(name, *width)),
             Type::Bv(width) => Term::Bv(BV::fresh_const(name, *width)),
             Type::Int => Term::Int(Int::fresh_const(name)),
             Type::Rec(record) => {
-                let def = package.types.iter().find(|t| t.name == *record).expect("validated");
+                let def =
+                    symbols.package.types.iter().find(|t| t.name == *record).expect("validated");
                 let fields = def.fields.iter().map(|f| {
-                    let term = Term::fresh(&format!("{name}.{}", f.name), &f.ty, package)?;
+                    let term = Term::fresh(&format!("{name}.{}", f.name), &f.ty, symbols)?;
                     Ok((f.name.clone(), term))
                 });
                 Term::Rec(record.clone(), fields.collect::<Encoded<_>>()?)
             }
             Type::Seq(_) => return Err("a value of a sequence type".into()),
+            Type::Ptr if symbols.whole => Term::Ptr(Pointer::fresh(name, symbols)),
             Type::Ptr | Type::Mem(_) => return Err("a value of a pointer or memory type".into()),
             Type::Ref => return Err("a reference to an object".into()),
         })
@@ -63,12 +72,21 @@ impl Term {
         }
     }
 
+    pub fn pointer(&self) -> &Pointer {
+        match self {
+            Term::Ptr(p) => p,
+            _ => unreachable!("validated"),
+        }
+    }
+
     pub fn equals(&self, other: &Term) -> Bool {
         match (self, other) {
             (Term::Unit, Term::Unit) => Bool::from_bool(true),
             (Term::Bool(a), Term::Bool(b)) => a.eq(b),
             (Term::Bv(a), Term::Bv(b)) => a.eq(b),
+            (Term::Nat(a), Term::Nat(b)) => a.value.eq(&b.value),
             (Term::Int(a), Term::Int(b)) => a.eq(b),
+            (Term::Ptr(a), Term::Ptr(b)) => a.equals(b),
             (Term::Rec(_, a), Term::Rec(_, b)) => {
                 let equal: Vec<Bool> =
                     a.iter().zip(b).map(|((_, a), (_, b))| a.equals(b)).collect();
@@ -86,7 +104,9 @@ impl Term {
         match (self, other) {
             (Term::Bool(a), Term::Bool(b)) => Term::Bool(condition.ite(a, b)),
             (Term::Bv(a), Term::Bv(b)) => Term::Bv(condition.ite(a, b)),
+            (Term::Nat(a), Term::Nat(b)) => Term::Nat(a.choose(condition, b)),
             (Term::Int(a), Term::Int(b)) => Term::Int(condition.ite(a, b)),
+            (Term::Ptr(a), Term::Ptr(b)) => Term::Ptr(a.choose(condition, b)),
             (Term::Rec(name, a), Term::Rec(_, b)) => {
                 let fields =
                     a.iter().zip(b).map(|((f, a), (_, b))| (f.clone(), a.choose(condition, b)));
@@ -105,7 +125,9 @@ impl Term {
                 // Read through an integer, since `as_u64` stops at 64 bits.
                 Value::bv(b.get_size(), number(&model.eval(&b.to_int(false), true)?)?.to_biguint()?)
             }
+            Term::Nat(n) => Value::bv(n.width, number(&model.eval(&n.value, true)?)?.to_biguint()?),
             Term::Int(i) => Value::Int(number(&model.eval(i, true)?)?),
+            Term::Ptr(p) => Value::Ptr(p.value(model)?),
             Term::Rec(name, fields) => {
                 let fields = fields.iter().map(|(f, t)| Some((f.clone(), t.value(model)?)));
                 Value::Rec(name.clone(), fields.collect::<Option<_>>()?)
@@ -123,8 +145,8 @@ fn number(i: &Int) -> Option<BigInt> {
     }
 }
 
-/// `None` for operations on pointers, memory and sequences.
-pub fn apply(op: Op, index: &[u32], args: &[Term]) -> Option<Term> {
+/// `None` for operations on memory and sequences.
+pub fn apply(op: Op, index: &[u32], args: &[Term], symbols: &Symbols) -> Option<Term> {
     use Term::{Bool as B, Bv, Int as I};
     Some(match (op, args) {
         (Op::Eq, [a, b]) => B(a.equals(b)),
@@ -146,6 +168,12 @@ pub fn apply(op: Op, index: &[u32], args: &[Term]) -> Option<Term> {
             Op::Ge => B(a.ge(b)),
             _ => return None,
         },
+        (Op::PtrAdd, [Term::Ptr(p), Term::Nat(by)]) => Term::Ptr(p.add(by, symbols)),
+        (Op::Offset, [Term::Ptr(p)]) => Term::Nat(p.offset()),
+        (Op::Region, [Term::Ptr(p)]) => I(p.region()),
+        (Op::IntToBv, [I(i)]) if symbols.whole => Term::Nat(Nat::wrapped(index[0], i)),
+        (_, [Term::Nat(a)]) => whole::apply(op, index, &[a], symbols)?,
+        (_, [Term::Nat(a), Term::Nat(b)]) => whole::apply(op, index, &[a, b], symbols)?,
         (Op::IntToBv, [I(i)]) => Bv(BV::from_int(i, index[0])),
         (Op::Concat, [Bv(a), Bv(b)]) => Bv(a.concat(b)),
         (_, [Bv(a), Bv(b)]) => pairs(op, a, b)?,
