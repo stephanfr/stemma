@@ -29,6 +29,8 @@ private:
   };
   struct Entry {
     TranslatedFunction function;
+    /// Two files disagree about it.
+    bool disputed = false;
     /// To compare it with the one from another file.
     std::string contents;
   };

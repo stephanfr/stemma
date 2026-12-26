@@ -263,7 +263,7 @@ CREATE TABLE item (
   workspace_id uuid NOT NULL REFERENCES workspace(id),
   kind         text NOT NULL CHECK (kind IN
     ('chapter','prose','definition','contract','type_invariant',
-     'loop_invariant','anchor'))
+     'loop_invariant','requirement','anchor'))
 );
 CREATE TABLE version (            -- immutable
   hash bytea PRIMARY KEY,         -- SHA-256 of kind + body
@@ -676,9 +676,20 @@ If the gain is small, record that and keep the feature optional.
 
 ### M7: TCP segments and state machine
 
-- [ ] Segment and option parsing
-- [ ] State transitions specified against RFC 9293, with numbered requirements linked to contracts
-- [ ] Report listing unproven requirements and every assumption beneath each proof
+- [x] Segment and option parsing
+- [x] State transitions specified against RFC 9293, with numbered requirements linked to contracts
+- [x] Report listing unproven requirements and every assumption beneath each proof
+
+Decided on 2026-12-25:
+
+- A requirement is an item of a chapter, with an approval of its own. It names the contracts that meet it, or says why it is not met.
+- A definition may use itself if it names a number that gets smaller, with `decreases`. The tool proves that it does.
+- A call of a virtual function without a body can use a contract. That contract can only be assumed. Other virtual calls stay unsupported.
+- Taken on trust, and named in each report: `send_tcp` changes nothing in the connection; the lock-free functions of the byte ring, the receive buffer and the wake flag do what their contracts say (M8 connects them to Concord); and while the stack works on a connection, no other task changes its ordinary fields.
+- A contract of a transition gives the new state, the ending, the event and the fields that may change. Retransmission and congestion control are covered as far as the transitions need, and for safety.
+- `apart(a, b)` with two objects says that they share no bytes.
+
+The proofs in the chapters about a connection are by Z3 alone. cvc5 did not finish them in 10 minutes. The chapters on sequence numbers, the IPv4 header and the checksum are still checked by both.
 
 **Accept when** every state transition function has an approved contract that is proved or explicitly marked otherwise.
 

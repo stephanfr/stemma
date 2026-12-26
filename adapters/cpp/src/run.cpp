@@ -42,6 +42,8 @@ struct Passed {
   /// is aligned, and how many bytes it needs. A bad one never gets passed.
   bool never_null = false;
   uint64_t align = 1, bytes = 0;
+  /// What is passed is not the pointer but what is there, in registers.
+  bool by_value = false;
 };
 
 struct Signature {
@@ -79,6 +81,8 @@ constexpr uint64_t crash = 1000;
 std::string harness_type(const Passed &passed) {
   if (passed.small)
     return passed.small->size > 64 ? "pair" : "uint64_t";
+  if (passed.by_value)
+    return passed.width > 64 ? "pair" : "uint64_t";
   const unsigned width = passed.width;
   if (width == 1)
     return "_Bool";
@@ -94,6 +98,9 @@ Signature signature_of(const clang::FunctionDecl *declared,
                        const llvm::Function &function) {
   Signature result;
   const Passing passed = declared ? passing(*declared, function) : Passing();
+  if (passed.carried_result)
+    throw BadInput("cannot be run: it returns a class that is more than its "
+                   "fields");
   // A class fills the low bits of a register, whatever width Clang gives it.
   const auto one = [&](const llvm::Type &type,
                        const std::optional<clang::QualType> &small) -> Passed {
@@ -111,9 +118,22 @@ Signature signature_of(const clang::FunctionDecl *declared,
   if (function.arg_size() != passed.parameters.size())
     throw BadInput("cannot be run: its parameters are not those of the source");
   for (const llvm::Argument &a : function.args()) {
-    if (a.hasStructRetAttr() || passed.parameters[a.getArgNo()].in_memory)
-      throw BadInput("cannot be run: it takes or returns a class in memory");
-    Passed param = one(*a.getType(), passed.parameters[a.getArgNo()].small);
+    if (a.hasStructRetAttr())
+      throw BadInput("cannot be run: it returns a class in memory");
+    const Passing::Parameter &about = passed.parameters[a.getArgNo()];
+    if (about.carried || about.in_memory) {
+      // Core has a pointer to it in both cases. From registers, only the bytes
+      // that hold data are copied.
+      const clang::ASTContext &context = declared->getASTContext();
+      const ClassSize size = size_of(*about.object, context);
+      result.params.push_back(
+          about.carried ? Passed{size.size > 8 ? 128u : 64u, std::nullopt, true,
+                                 true, 1, size.data, true}
+                        : Passed{64, std::nullopt, true, true, size.align,
+                                 size.size, false});
+      continue;
+    }
+    Passed param = one(*a.getType(), about.small);
     if (param.pointer) {
       param.never_null = a.hasNonNullAttr();
       param.align = a.getParamAlign().valueOrOne().value();
@@ -391,11 +411,25 @@ llvm::APInt slot_value(const char *bytes) {
 
 std::string shown(const llvm::APInt &value, const Passed &passed) {
   if (passed.small) {
-    std::vector<std::string> fields;
-    for (const SmallClass::Field &field : passed.small->fields)
-      fields.push_back(llvm::toString(
-          value.extractBits(field.width, field.offset), 10, false));
-    return "{" + llvm::join(fields, ",") + "}";
+    // With the braces of the classes inside.
+    std::string all = "{";
+    std::vector<SmallClass::Within> open;
+    for (const SmallClass::Field &field : passed.small->fields) {
+      size_t same = 0;
+      while (same < open.size() && same < field.within.size() &&
+             open[same].name == field.within[same].name)
+        ++same;
+      all.append(open.size() - same, '}');
+      if (all.back() != '{')
+        all += ",";
+      all.append(field.within.size() - same, '{');
+      open = field.within;
+      const llvm::APInt held = value.extractBits(field.width, field.offset);
+      // A compiled function can return a `bool` that is none.
+      all += field.truth && held.ule(1) ? (held.isZero() ? "false" : "true")
+                                        : llvm::toString(held, 10, false);
+    }
+    return all + std::string(open.size() + 1, '}');
   }
   const unsigned width = passed.width;
   if (width == 0)
@@ -469,7 +503,10 @@ std::string read_arguments(const Signature &signature, Calls &calls) {
             if (!address)
               throw wrong("`" + (*fields)[n].str() + "` is not a pointer");
             held = *address;
-          } else if (!number((*fields)[n], field.width, held)) {
+          } else if (field.truth &&
+                     ((*fields)[n] == "true" || (*fields)[n] == "false")) {
+            held = (*fields)[n] == "true";
+          } else if (field.truth || !number((*fields)[n], field.width, held)) {
             throw wrong("`" + words[i].str() + "` does not fit the class");
           }
           value.insertBits(held.zextOrTrunc(field.width), field.offset);
@@ -479,7 +516,14 @@ std::string read_arguments(const Signature &signature, Calls &calls) {
         if (!address)
           throw wrong("`" + words[i].str() + "` is not a pointer");
         value = *address;
-        callable &= is_reference(*read_buffer(words[i]), param);
+        const Buffer buffer = *read_buffer(words[i]);
+        callable &= is_reference(buffer, param);
+        if (param.by_value && callable) {
+          value = 0;
+          for (unsigned n = 0; n < param.bytes; ++n)
+            value.insertBits(buffer.bytes[buffer.offset + n].value_or(0xaa),
+                             8 * n, 8);
+        }
       } else if (width == 1 && (words[i] == "true" || words[i] == "false"))
         value = words[i] == "true";
       else if (width == 1 || !number(words[i], width, value))

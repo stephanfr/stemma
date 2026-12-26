@@ -65,6 +65,8 @@ const VERDICTS = {
   faulty: ["bad", "contract is wrong"],
   assumed: ["doubt", "assumed"],
   open: ["doubt", "rests on something open"],
+  missing: ["doubt", "contract missing"],
+  unmet: ["doubt", "not met, on purpose"],
   unknown: ["doubt", "no answer"],
   unsupported: ["doubt", "unsupported"],
   waiting: ["doubt", "waiting for a proof"],

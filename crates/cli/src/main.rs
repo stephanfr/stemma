@@ -4,6 +4,7 @@ mod conformance;
 mod diff;
 mod facts;
 mod files;
+mod helpers;
 mod ingest;
 mod json;
 mod remote;

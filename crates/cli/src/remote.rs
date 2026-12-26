@@ -660,7 +660,8 @@ impl Status {
     }
 }
 
-/// Prints a report. `true` if every contract is proved or openly assumed, and
+/// Prints a report. `true` if every contract is proved or openly assumed, each
+/// requirement rests on such contracts or is openly not met, and
 /// nothing is refuted or undecided.
 fn show(status: &Json, all: bool) -> bool {
     let mut fine = list(&status["warnings"]).next().is_none();
@@ -672,7 +673,7 @@ fn show(status: &Json, all: bool) -> bool {
     };
     for item in list(&status["items"]) {
         let verdict = item["verdict"].as_str();
-        fine &= matches!(verdict, None | Some("proved" | "assumed"));
+        fine &= matches!(verdict, None | Some("proved" | "assumed" | "unmet"));
         println!("{:<12} {} ({})", verdict.unwrap_or(""), text(item, "name"), text(item, "place"));
         lines(item);
         // What is claimed about a loop is proved, and nobody has to approve it.
@@ -793,6 +794,16 @@ fn restated(item: &Json, used: &[&Json]) -> Result<Vec<String>> {
         Item::Type(t) => {
             let text = english::a_type(t, &definitions.reached(&items[0]), &definitions);
             text.contract.into_iter().chain(text.definitions).collect()
+        }
+        Item::Requirement(r) => {
+            let mut lines = english::requirement(r).contract;
+            for item in &items[1..] {
+                if let Item::Contract(c) = item {
+                    let text = english::contract(c, &[], &definitions).contract.join(" ");
+                    lines.push(format!("`{}`: {text}", c.function));
+                }
+            }
+            lines
         }
     })
 }

@@ -112,26 +112,34 @@ std::string class_literal(llvm::StringRef text, clang::QualType type,
   std::vector<std::string> literals;
   // By the word they are in.
   std::map<unsigned, std::string> pointers;
-  auto field = record->field_begin();
-  for (size_t i = 0; i < values.size(); ++i, ++field) {
+  // Its own braces, or none, only name the fields of classes inside of it if
+  // those can be left out there too.
+  bool aggregate = record->isAggregate();
+  for (size_t i = 0; i < values.size(); ++i) {
+    const clang::QualType held = small.fields[i].type;
+    for (const SmallClass::Within &within : small.fields[i].within)
+      aggregate &=
+          llvm::cast<clang::CXXRecordDecl>(within.declared)->isAggregate();
     if (small.fields[i].pointer) {
-      literals.push_back(
-          pointer_literal(values[i], field->getType(), context, memory));
+      literals.push_back(pointer_literal(values[i], held, context, memory));
       pointers[small.fields[i].offset / 64] =
           "reinterpret_cast<unsigned long>(" + literals.back() + ")";
-      if (field->getType()->isReferenceType() && !record->isAggregate())
+      if (held->isReferenceType() && !aggregate)
         return "";
       continue;
     }
     const unsigned width = small.fields[i].width;
     llvm::APInt number(width, 0);
-    if (values[i].getAsInteger(10, number) || number.getActiveBits() > width)
+    if (small.fields[i].truth && (values[i] == "true" || values[i] == "false"))
+      number = values[i] == "true";
+    else if (values[i].getAsInteger(10, number) ||
+             number.getActiveBits() > width)
       throw BadInput("an input is not a number");
     number = number.zextOrTrunc(width);
-    literals.push_back(literal(number, field->getType(), context));
+    literals.push_back(literal(number, held, context));
     bytes.insertBits(number, small.fields[i].offset);
   }
-  if (record->isAggregate())
+  if (aggregate)
     return name + "{" + llvm::join(literals, ", ") + "}";
   // Its constructors may not allow every value that its fields can have.
   for (const clang::QualType whole :
@@ -211,8 +219,10 @@ void replay(const std::filesystem::path &config_file,
           given.push_back(&(*inputs)[a.getArgNo()]);
       const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(function);
       const bool member = method && !method->isStatic();
+      // A result that Core has in memory is one more.
+      const bool more = passing(*function, f).carried_result.has_value();
       if (function->getNumParams() + member != given.size() ||
-          f.arg_size() != inputs->size())
+          f.arg_size() + more != inputs->size())
         throw bad("the number of inputs is wrong");
       std::string on;
       if (member) {
@@ -244,6 +254,11 @@ void replay(const std::filesystem::path &config_file,
         }
         if ((type->isPointerType() || type->isReferenceType()) && text) {
           arguments.push_back(pointer_literal(*text, type, context, memory));
+          continue;
+        }
+        if (type->isRecordType() && text && read_buffer(*text)) {
+          arguments.push_back(pointer_literal(
+              *text, context.getLValueReferenceType(type), context, memory));
           continue;
         }
         if (!type->isIntegralOrEnumerationType()) {

@@ -63,6 +63,8 @@ main:focus-visible { outline: none; }
 .card { border: 1px solid var(--line); border-radius: 6px; padding: .5rem 1rem 1rem; margin: 1rem 0; }
 ul.plain { list-style: none; padding: 0; } ul.plain li { padding: .35rem 0; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline; }
 ul.plain li .standing { margin-left: auto; }
+ul.plain li .why { flex-basis: 100%; }
+ul.plain li .why p { margin: .15rem 0; }
 #said { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); max-width: min(46rem, 92vw);
   background: var(--ink); color: var(--page); border-radius: 6px; padding: .6rem 1rem; white-space: pre-wrap; z-index: 2; }
 #said:empty { display: none; } #said.wrong { background: var(--bad); }

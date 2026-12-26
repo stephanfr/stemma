@@ -6,7 +6,7 @@ use num_bigint::{BigInt, BigUint};
 use stemma_core::Op;
 use stemma_solver::z3::ast::{Bool, Int};
 
-use crate::encode::{Term, any};
+use crate::encode::{Term, all, any};
 use crate::symbols::Symbols;
 
 /// A number from 0 up to, but not including, 2 to the power of `width`.
@@ -22,7 +22,18 @@ pub struct Nat {
     zeros: u32,
     /// It is this number plus a constant, wrapped around.
     from: Option<(Int, BigUint)>,
+    /// This much can be added without wrapping around: to what it is `from`, or
+    /// to the number itself.
+    spare: u64,
+    /// If it can only be one of a few constants: which, and when. Exactly one of
+    /// the conditions holds.
+    pub few: Vec<(Bool, BigUint)>,
+    /// So many of its lowest bits are those of this number.
+    like: Option<(Int, u32)>,
 }
+
+/// As many as are kept apart.
+pub const FEW: usize = 8;
 
 pub fn int(n: &BigInt) -> Int {
     n.to_string().parse().expect("a decimal number")
@@ -45,17 +56,35 @@ impl Nat {
             zeros: n.trailing_zeros().map_or(width, |z| z as u32),
             known: Some(n.clone()),
             from: None,
+            spare: 0,
+            few: vec![],
+            like: None,
         }
     }
 
     /// The caller knows that the value is in range.
     pub fn new(width: u32, value: Int) -> Nat {
-        Nat { width, value, known: None, bound: width, zeros: 0, from: None }
+        Nat {
+            width,
+            value,
+            known: None,
+            bound: width,
+            zeros: 0,
+            from: None,
+            spare: 0,
+            few: vec![],
+            like: None,
+        }
     }
 
     /// A number known to be less than 2 to the power of `bound`.
     pub fn below(width: u32, value: Int, bound: u32) -> Nat {
         Nat { bound: bound.min(width), ..Nat::new(width, value) }
+    }
+
+    /// The caller knows that this much more is still in range.
+    pub fn with_spare(self, spare: u64) -> Nat {
+        Nat { spare, ..self }
     }
 
     /// The remainder of any number.
@@ -71,7 +100,45 @@ impl Nat {
             bound: self.bound.max(other.bound),
             zeros: self.zeros.min(other.zeros),
             from: None,
+            spare: 0,
+            few: self.or_one_of(condition, other),
+            like: None,
         }
+    }
+
+    /// The constants that it can be. None if there are too many to tell.
+    fn each(&self) -> Vec<(Bool, BigUint)> {
+        match &self.known {
+            Some(n) => vec![(Bool::from_bool(true), n.clone())],
+            None => self.few.clone(),
+        }
+    }
+
+    fn or_one_of(&self, condition: &Bool, other: &Nat) -> Vec<(Bool, BigUint)> {
+        let (these, those) = (self.each(), other.each());
+        if these.is_empty() || those.is_empty() {
+            return vec![];
+        }
+        let not = condition.not();
+        let these = these.into_iter().map(|(when, n)| (Bool::and(&[condition, &when]), n));
+        let those = those.into_iter().map(|(when, n)| (Bool::and(&[&not, &when]), n));
+        few(these.chain(those))
+    }
+
+    /// What its lowest bits are like once something is added that ends with so
+    /// many zeros.
+    fn like_after(&self, zeros: u32) -> (Int, u32) {
+        let (like, bits) = self.like.clone().unwrap_or((self.value.clone(), self.width));
+        (like, bits.min(zeros))
+    }
+
+    /// Whether so many of the lowest bits are surely those of the other number.
+    pub fn ends_like(&self, other: &Nat, bits: u32) -> bool {
+        self.like.as_ref().is_some_and(|(like, n)| *like == other.value && *n >= bits)
+    }
+
+    pub fn equals(&self, other: &Nat) -> Bool {
+        compared(self, other, |a, b| a == b).unwrap_or_else(|| self.value.eq(&other.value))
     }
 
     /// As something unknown, if it is not a constant, and what is added to it.
@@ -97,13 +164,30 @@ impl Nat {
         let Some(from) = from else { return Nat::constant(self.width, &more) };
         let from = from.clone();
         if more == BigUint::ZERO {
-            return Nat::new(self.width, from);
+            return Nat { spare: self.spare, ..Nat::new(self.width, from) };
         }
         // Written the same way for the same distance, however it was reached.
         let sum = &from + int(&more.clone().into());
         let wrapped = &from - int(&(size - &more).into());
-        let value = sum.lt(power(self.width)).ite(&sum, &wrapped);
-        Nat { from: Some((from, more)), ..Nat::new(self.width, value) }
+        let value = match more <= BigUint::from(self.spare) {
+            true => sum,
+            false => sum.lt(power(self.width)).ite(&sum, &wrapped),
+        };
+        let like = self.like_after(more.trailing_zeros().unwrap_or(0) as u32);
+        let spare = self.spare;
+        Nat { from: Some((from, more)), spare, like: Some(like), ..Nat::new(self.width, value) }
+    }
+
+    /// The number of a place so much further, which nothing wraps around.
+    pub fn further(&self, by: u64) -> Int {
+        let (from, already) = self.parts();
+        let more = already + by;
+        match from {
+            None => int(&more.into()),
+            Some(_) if by == 0 => self.value.clone(),
+            Some(from) if more <= BigUint::from(self.spare) => from + int(&more.into()),
+            Some(_) => &self.value + Int::from_u64(by),
+        }
     }
 
     pub fn signed(&self) -> Int {
@@ -140,6 +224,9 @@ impl Nat {
             bound: (self.bound + by).min(self.width),
             zeros: (self.zeros + by).min(self.width),
             from: None,
+            spare: 0,
+            few: vec![],
+            like: None,
         }
     }
 
@@ -164,6 +251,71 @@ impl Nat {
     }
 }
 
+/// The same constants, each only once. None if there are too many.
+fn few(all: impl Iterator<Item = (Bool, BigUint)>) -> Vec<(Bool, BigUint)> {
+    let mut found: Vec<(Bool, BigUint)> = vec![];
+    for (when, n) in all {
+        match found.iter().position(|(_, m)| *m == n) {
+            Some(i) => found[i].0 = Bool::or(&[&found[i].0, &when]),
+            None if found.len() == FEW => return vec![],
+            None => found.push((when, n)),
+        }
+    }
+    found
+}
+
+/// Every combination of the constants that some numbers can be. None if there
+/// are too many to tell.
+fn combinations(args: &[&Nat]) -> Vec<(Bool, Vec<Nat>)> {
+    let each: Vec<_> = args.iter().map(|a| a.each()).collect();
+    let count = each.iter().map(Vec::len).product::<usize>();
+    if count > FEW * FEW {
+        return vec![];
+    }
+    let combination = |mut n: usize| {
+        let mut when = vec![];
+        let mut constant = vec![];
+        for (arg, each) in args.iter().zip(&each) {
+            let (condition, value) = &each[n % each.len()];
+            n /= each.len();
+            if condition.as_bool() != Some(true) {
+                when.push(condition.clone());
+            }
+            constant.push(Nat::constant(arg.width, value));
+        }
+        (all(&when), constant)
+    };
+    (0..count).map(combination).collect()
+}
+
+/// What an operation can result in, if each argument is one of a few constants.
+fn combined(op: Op, index: &[u32], args: &[&Nat]) -> Vec<(Bool, BigUint)> {
+    let results = combinations(args).into_iter().map(|(when, constant)| {
+        let constant: Vec<&Nat> = constant.iter().collect();
+        match constants(op, index, &constant) {
+            Some(Term::Nat(Nat { known: Some(result), .. })) => Some((when, result)),
+            _ => None,
+        }
+    });
+    results.collect::<Option<Vec<_>>>().map_or(vec![], |all| few(all.into_iter()))
+}
+
+/// Whether two numbers compare like this, if both are among a few constants.
+fn compared(a: &Nat, b: &Nat, holds: impl Fn(&BigUint, &BigUint) -> bool) -> Option<Bool> {
+    let all = combinations(&[a, b]);
+    let holds = |(_, n): &(Bool, Vec<Nat>)| match (&n[0].known, &n[1].known) {
+        (Some(a), Some(b)) => holds(a, b),
+        _ => unreachable!("constants"),
+    };
+    let count = all.iter().filter(|n| holds(n)).count();
+    match count {
+        _ if all.is_empty() => None,
+        0 => Some(Bool::from_bool(false)),
+        n if n == all.len() => Some(Bool::from_bool(true)),
+        _ => Some(any(&all.iter().filter(|n| holds(n)).map(|n| n.0.clone()).collect::<Vec<_>>())),
+    }
+}
+
 /// The value of an operation on fixed-width integers. What cannot be said in
 /// whole numbers becomes an arbitrary value, which is sound for proofs.
 pub fn apply(op: Op, index: &[u32], args: &[&Nat], symbols: &Symbols) -> Option<Term> {
@@ -172,6 +324,25 @@ pub fn apply(op: Op, index: &[u32], args: &[&Nat], symbols: &Symbols) -> Option<
     {
         return Some(known);
     }
+    let few = combined(op, index, args);
+    Some(match calculated(op, index, args, symbols)? {
+        Term::Nat(n) => {
+            let (zeros, like) = match (op, args) {
+                (Op::Bvadd, [a, b]) => {
+                    let (one, other) = (a.like_after(b.zeros), b.like_after(a.zeros));
+                    let like = if one.1 >= other.1 { one } else { other };
+                    (a.zeros.min(b.zeros), Some(like))
+                }
+                (Op::Bvmul, [a, b]) => ((a.zeros + b.zeros).min(n.width), None),
+                _ => (n.zeros, n.like.clone()),
+            };
+            Term::Nat(Nat { few, zeros, like, ..n })
+        }
+        other => other,
+    })
+}
+
+fn calculated(op: Op, index: &[u32], args: &[&Nat], symbols: &Symbols) -> Option<Term> {
     Some(match args {
         [a] => one(op, index, a)?,
         [a, b] if op == Op::Concat => {
@@ -193,6 +364,16 @@ fn constants(op: Op, index: &[u32], args: &[&Nat]) -> Option<Term> {
         (Op::Bvadd, [a, b]) => nat(width, *a + *b),
         (Op::Bvsub, [a, b]) => nat(width, *a + size(width) - *b),
         (Op::Bvmul, [a, b]) => nat(width, *a * *b),
+        (Op::Udiv, [a, b]) if b.bits() > 0 => nat(width, *a / *b),
+        (Op::Urem, [a, b]) if b.bits() > 0 => nat(width, *a % *b),
+        (Op::Shl, [a, b]) => match u32::try_from(*b) {
+            Ok(by) if by < width => nat(width, *a << by),
+            _ => None,
+        },
+        (Op::Lshr, [a, b]) => match u32::try_from(*b) {
+            Ok(by) if by < width => nat(width, *a >> by),
+            _ => None,
+        },
         (Op::Zext | Op::Trunc, [a]) => nat(index[0], (*a).clone()),
         _ => None,
     }
@@ -206,7 +387,7 @@ fn one(op: Op, index: &[u32], a: &Nat) -> Option<Term> {
             Term::Nat(Nat::new(width, is_zero.ite(&zero(), &(power(width) - &a.value))))
         }
         Op::Bvnot => Term::Nat(Nat::new(width, power(width) - 1 - &a.value)),
-        Op::Zext => Term::Nat(Nat { width: index[0], from: None, ..a.clone() }),
+        Op::Zext => Term::Nat(Nat { width: index[0], from: None, spare: 0, ..a.clone() }),
         Op::Sext => {
             let filled = &a.value + power(index[0]) - power(width);
             let value = a.negative().ite(&filled, &a.value);
@@ -241,8 +422,11 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
                 _ => None,
             };
             if bound <= width {
-                let from = constant.and_then(|c| c.from);
-                Term::Nat(Nat { from, ..Nat::below(width, sum, bound) })
+                let (from, spare) = constant.map_or((None, 0), |c| match c.from {
+                    Some(from) => (Some(from), c.spare),
+                    None => (None, 0),
+                });
+                Term::Nat(Nat { from, spare, ..Nat::below(width, sum, bound) })
             } else if let Some(sum) = constant {
                 Term::Nat(sum)
             } else {
@@ -321,8 +505,8 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
                 }
             }
         }
-        Op::Ult => B(x.lt(y)),
-        Op::Ule => B(x.le(y)),
+        Op::Ult => B(compared(a, b, |a, b| a < b).unwrap_or_else(|| x.lt(y))),
+        Op::Ule => B(compared(a, b, |a, b| a <= b).unwrap_or_else(|| x.le(y))),
         Op::Slt => B(a.signed().lt(b.signed())),
         Op::Sle => B(a.signed().le(b.signed())),
         Op::UaddOverflows => B((x + y).ge(power(width))),

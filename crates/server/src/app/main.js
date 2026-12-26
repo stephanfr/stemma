@@ -88,7 +88,7 @@ async function page(current) {
   const branch = new Branch(w, b, role, current);
   top(branch, view);
   const pages = {
-    contents: contentsPage, read: readPage, edit: editPage, drafts: draftsPage,
+    contents: contentsPage, requirements: requirementsPage, read: readPage, edit: editPage, drafts: draftsPage,
     reviews: rest.length ? reviewPage : reviewsPage, ask: askPage,
     lapsed: lapsedPage, merge: mergePage, code: codePage,
   };
@@ -120,7 +120,7 @@ function top(branch, view) {
     link("#/", "Stemma"),
     branch && [
       el("span", `${branch.workspace} / ${branch.name}`),
-      tab("contents", "Chapters"),
+      tab("contents", "Chapters"), tab("requirements", "Requirements"),
       branch.may("author") && tab("drafts", "My drafts"),
       tab("reviews", "Reviews"), tab("lapsed", "Lapsed approvals"),
       tab("merge", "Branches"), tab("code", "Code"),
@@ -199,6 +199,35 @@ async function contentsPage(branch) {
       }))];
 }
 
+/** Which requirements are proved, and what every proof takes on trust. */
+async function requirementsPage(branch) {
+  const [state, status] = await Promise.all(
+    [post(`${branch.api}/look`), get(`${branch.api}/status`)]);
+  const known = new Map(status.items.map((i) => [i.item, i]));
+  const all = state.items.filter((i) => i.kind === "requirement");
+  if (all.some((i) => i.verdict === "waiting")) later(open, 3000);
+  const trusts = (i) => known.get(i.item)?.trusted ?? [];
+  const row = (i) => el("li", link(branch.to("read", i.chapter, i.item), i.name), standing(i),
+    el("div.why", (known.get(i.item)?.lines ?? []).map((line) => el("p.soft", line))));
+  const group = (title, verdicts) => {
+    const some = all.filter((i) => verdicts === null
+      ? !["proved", "assumed", "unmet"].includes(i.verdict) : verdicts.includes(i.verdict));
+    return some.length > 0 && [el("h2", `${title} (${some.length})`),
+      el("ul.plain", { "data-group": title }, some.map(row))];
+  };
+  const taken = [...new Set(state.items.flatMap(trusts))].sort();
+  const resting = (one) => state.items.filter((i) => trusts(i).includes(one));
+  return [el("h1", "Requirements"), warnings(state.warnings),
+    all.length === 0 && el("p", "No chapter names a requirement yet."),
+    group("Not proved", null), group("Not met, on purpose", ["unmet"]),
+    group("Assumed", ["assumed"]), group("Proved", ["proved"]),
+    el("h2", `Taken on trust (${taken.length})`),
+    taken.length === 0 ? el("p", "No proof here rests on an assumption.")
+      : el("ul.plain", { "data-group": "Taken on trust" }, taken.map((one) => el("li", one,
+        el("details", el("summary", `${resting(one).length} items rest on this`),
+          el("ul", resting(one).map((i) => el("li", link(branch.to("read", i.chapter, i.item), i.name)))))))) ];
+}
+
 /** Approve or withdraw, for one item exactly as it is shown. */
 function decide(branch, item, done) {
   if (!branch.may("approver") || item.approval === null || item.gone) return null;
@@ -209,7 +238,8 @@ function decide(branch, item, done) {
       say(`You approved ${item.name}.`);
       done();
     }, { kind: "main" });
-    place.replaceChildren(el("span", "Approve exactly this text, with the definitions it uses?"),
+    const uses = item.kind === "requirement" ? "contracts it names" : "definitions it uses";
+    place.replaceChildren(el("span", `Approve exactly this text, with the ${uses}?`),
       yes, button("Cancel", () => place.replaceChildren(ask)));
     yes.focus();
   });
@@ -434,7 +464,7 @@ async function draftsPage(branch) {
   const commit = async () => {
     await post(`${branch.api}/commit`, { from: state.commit, message: message.value, code: branch.code });
     delete chosen[branch.key];
-    fresh = drafts.filter((d) => d.new && ["definition", "contract", "type_invariant"].includes(d.kind))
+    fresh = drafts.filter((d) => d.new && ["definition", "contract", "type_invariant", "requirement"].includes(d.kind))
       .map((d) => d.item);
     say("Committed. Everyone in the workspace sees it now.");
     go(fresh.length ? branch.to("ask") : branch.to("contents"));

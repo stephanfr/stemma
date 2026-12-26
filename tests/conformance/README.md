@@ -17,7 +17,7 @@ Each adapter brings a small project, a configuration for `ingest`, and a file wi
 5. **Counterexamples are real.** `run` executes the compiled function on every counterexample, and it must trap for the reason given. `replay` must write a test for it.
 6. **Core means what the code does.** Each function that can run gets random inputs, one million in total by default. Core, read by the interpreter, and the compiled code must return the same value or fail the same check. The optimized code must agree wherever Core returns a value. The same goes for what each buffer that the function was given holds afterwards. Bytes of which Core does not know the value, such as padding, are not compared.
 
-A record travels to and from the adapter as its fields in order, such as `{1,2}`. Memory between the fields has no defined value, so an adapter fills it with something other than zeros before it runs a function.
+A record travels to and from the adapter as its fields in order, such as `{1,2}`, or `{1,{2,3}}` if one of them is a record itself. Memory between the fields has no defined value, so an adapter fills it with something other than zeros before it runs a function.
 
 A pointer travels as the bytes that it points to, such as `[1,2,?]`, where `?` is a byte that was never written. `[1,2,3]+1` points to the second of them, `@4` after that gives the address modulo 16, and `null` is a null pointer. Random inputs contain such buffers too. A function has no contract here. One with references gets valid objects, but for any other pointer nothing says what is there. So where the engine cannot say what happens, the input is left out and not counted. If the compiled code crashes, for example because it follows a null pointer, the answer is `a crash` in place of a check.
 

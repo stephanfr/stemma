@@ -33,8 +33,9 @@ endif()
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../cpp-opt cpp-opt)
 
 add_executable(stemma-adapter-cpp
-  src/main.cpp src/arguments.cpp src/classes.cpp src/compile.cpp src/ingest.cpp src/programs.cpp src/replay.cpp
-  src/run.cpp src/source_text.cpp src/translate.cpp src/translation_unit.cpp)
+  src/main.cpp src/arguments.cpp src/classes.cpp src/compile.cpp src/ingest.cpp src/made_loops.cpp
+  src/programs.cpp src/replay.cpp
+  src/run.cpp src/source_text.cpp src/translate.cpp src/translation_unit.cpp src/virtual_calls.cpp)
 target_include_directories(stemma-adapter-cpp SYSTEM PRIVATE
   ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_compile_definitions(stemma-adapter-cpp PRIVATE

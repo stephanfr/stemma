@@ -1,6 +1,7 @@
 //! Proves that a function's checks cannot fail, for all inputs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use stemma_core::ast::*;
 use stemma_solver::z3::Model;
@@ -16,7 +17,9 @@ use crate::encode::{self, Encoded, Term};
 use crate::execute::{Execution, Exits, Free, Loops, Unsupported, What, programs_by_view};
 use crate::interpret::{End, Interpreter, changed};
 use crate::memory::{Memory, certain, never};
+use crate::pieces::pieces;
 use crate::pointer::Base;
+use crate::recursive::ends;
 use crate::symbols::Symbols;
 use crate::value::Value;
 
@@ -39,6 +42,10 @@ const STEPS: u64 = 1_000_000;
 #[derive(Debug, Clone)]
 pub struct Options {
     pub limits: Limits,
+    /// The time for all questions about a function without a contract. Whatever is
+    /// open by then is not proved. Such a function is checked for any arguments,
+    /// which few are written for, so more is seldom worth it.
+    pub alone: Duration,
     /// Calls inside calls that are still inlined.
     pub depth: usize,
     /// Statements in a function after inlining.
@@ -49,7 +56,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { limits: Limits::default(), depth: 32, statements: 20_000, cross_check: false }
+        Options {
+            limits: Limits::default(),
+            alone: Duration::from_secs(10),
+            depth: 32,
+            statements: 20_000,
+            cross_check: false,
+        }
     }
 }
 
@@ -162,6 +175,9 @@ pub(crate) fn whole(package: &Package, program: &Program, contracts: &Contracts)
             return true;
         }
         for s in p.blocks.iter().flat_map(|b| &b.statements) {
+            if matches!(s.kind, StatementKind::Load { .. }) {
+                return true; // of a constant
+            }
             if let StatementKind::Call { callee: Callee::Direct(name), .. } = &s.kind {
                 // One that was only declared can have a contract too.
                 if contracts.get(name.as_str()).is_some_and(|c| contract_needs_whole(c)) {
@@ -212,6 +228,11 @@ pub fn check<'a>(
         report.unsupported = Some(cannot(reason.into()));
         return report;
     }
+    let mut options = options.clone();
+    if !contracts.contains_key(&*program.instance) {
+        options.limits.until = Some(Instant::now() + options.alone);
+    }
+    let options = &options;
     let whole = whole(package, program, contracts);
     let task = Task { package, program, contract, contracts, options };
     let symbols = Symbols::new(package, whole);
@@ -222,17 +243,38 @@ pub fn check<'a>(
             return report;
         }
     };
+    let used = symbols.uses.borrow().definitions();
+    if let Some(Err(why)) = used.iter().map(|d| ends(package, d, options)).find(Result::is_err) {
+        // What such a definition says could be a contradiction.
+        report.unsupported = Some(cannot(why));
+        return report;
+    }
     report.assumptions = attempt.execution.assumptions.clone();
     report.relies_on = attempt.execution.relies_on.iter().cloned().collect();
 
     let loose = &attempt.execution.loose;
     let mut open = vec![];
-    let settled = attempt.settle(options);
+    let trivial = |q: &Question| q.more.iter().any(|b| never(&b.simplify()));
+    let mut settled: Vec<bool> = attempt.questions.iter().map(trivial).collect();
+    let mut group = 0;
     let mut searches = SEARCHES;
-    for (question, settled) in attempt.questions.iter().zip(settled) {
-        let answered = match settled {
+    for (n, question) in attempt.questions.iter().enumerate() {
+        let late = options.limits.left().is_none();
+        if n == group && n < attempt.asserted && !late {
+            group = attempt.settle(n, &mut settled, options);
+        }
+        let answered = match settled[n] {
             true => Answered::No,
-            false => attempt.ask(question, &[], options),
+            false if late => {
+                report.findings.push(Finding {
+                    what: question.what.clone(),
+                    instance: question.instance.clone(),
+                    source: question.source,
+                    outcome: Outcome::Unknown("timeout, as for all that is after it".into()),
+                });
+                break;
+            }
+            false => attempt.ask_parts(question, options),
         };
         let outcome = match answered {
             Answered::No => Outcome::Proved,
@@ -310,12 +352,15 @@ pub fn check<'a>(
 }
 
 /// Something to prove: these cannot all be true at once.
+#[derive(Clone)]
 struct Question {
     what: What,
     instance: String,
     source: u32,
     /// How many of the execution's facts are known by then.
     facts: usize,
+    /// How many of those that are always true have to do with it.
+    learned: usize,
     more: Vec<Bool>,
 }
 
@@ -325,6 +370,9 @@ enum Answered {
     Yes(Model),
     Unknown(String),
 }
+
+/// With how many steps from a question to the facts it is asked first.
+pub(crate) const NEAR: [usize; 2] = [1, 2];
 
 /// One way of running a program on unknown values.
 struct Attempt<'a> {
@@ -345,38 +393,85 @@ impl Attempt<'_> {
     /// one to fail would do so with all of those before it met. Anything else,
     /// such as what a contract promises, could rule out a run in which an
     /// earlier question fails.
-    fn settle(&self, options: &Options) -> Vec<bool> {
-        let mut settled: Vec<bool> =
-            self.questions.iter().map(|q| q.more.iter().any(|b| never(&b.simplify()))).collect();
-        let mut start = 0;
-        while start < self.asserted {
-            let first = &self.questions[start];
-            let next = |n: &usize| {
-                *n < self.asserted && self.questions[*n].facts == first.facts + (*n - start)
+    ///
+    /// This looks at the group that begins with one question, and says where it
+    /// ends.
+    fn settle(&self, start: usize, settled: &mut [bool], options: &Options) -> usize {
+        let first = &self.questions[start];
+        let next = |n: &usize| {
+            *n < self.asserted && self.questions[*n].facts == first.facts + (*n - start)
+        };
+        let end = (start..start + GROUP).take_while(next).last().map_or(start + 1, |n| n + 1);
+        let open: Vec<usize> = (start..end).filter(|n| !settled[*n]).collect();
+        if open.len() > 1 {
+            let fails = open.iter().map(|n| encode::all(&self.questions[*n].more));
+            let together = Question {
+                what: first.what.clone(),
+                instance: first.instance.clone(),
+                source: first.source,
+                facts: first.facts,
+                learned: self.questions[end - 1].learned,
+                more: vec![encode::any(&fails.collect::<Vec<_>>())],
             };
-            let end = (start..start + GROUP).take_while(next).last().map_or(start + 1, |n| n + 1);
-            let open: Vec<usize> = (start..end).filter(|n| !settled[*n]).collect();
-            if open.len() > 1 {
-                let fails = open.iter().map(|n| encode::all(&self.questions[*n].more));
-                let together = Question {
-                    what: first.what.clone(),
-                    instance: first.instance.clone(),
-                    source: first.source,
-                    facts: first.facts,
-                    more: vec![encode::any(&fails.collect::<Vec<_>>())],
-                };
-                if let Answered::No = self.ask(&together, &[], options) {
-                    open.into_iter().for_each(|n| settled[n] = true);
-                }
+            if let Answered::No = self.ask(&together, &[], options) {
+                open.into_iter().for_each(|n| settled[n] = true);
             }
-            start = end;
         }
-        settled
+        end
     }
 
     fn ask(&self, question: &Question, small: &[Bool], options: &Options) -> Answered {
-        let facts = self.execution.symbols.facts();
+        let symbols = &self.execution.symbols;
+        let facts = &symbols.facts()[..question.learned];
         let own = &self.execution.facts[..question.facts];
+        // Whatever is left out can only keep something from being proved.
+        let all: Vec<Bool> = own.iter().chain(facts).cloned().collect();
+        for steps in NEAR {
+            let said = question.more.iter().chain(small);
+            if let Some(fewer) = symbols.names.choose(&all, said, steps)
+                && let Answered::No = self.ask_with(&fewer, &[], question, small, options)
+            {
+                return Answered::No;
+            }
+        }
+        let said = own.iter().chain(&question.more).chain(small);
+        if let Some(fewer) = symbols.names.choose(facts, said, usize::MAX)
+            && let Answered::No = self.ask_with(&fewer, own, question, small, options)
+        {
+            return Answered::No;
+        }
+        self.ask_with(facts, own, question, small, options)
+    }
+
+    /// The same for a promise that may be long. If it is too hard as a whole, it
+    /// is proved part by part.
+    fn ask_parts(&self, question: &Question, options: &Options) -> Answered {
+        let whole = self.ask(question, &[], options);
+        let Answered::Unknown(_) = whole else { return whole };
+        if !matches!(question.what, What::Case(_)) {
+            return whole;
+        }
+        // Without parts there is nothing more to try, and it stays open.
+        let Some(parts) = pieces(&question.more) else { return whole };
+        for more in parts {
+            let part = Question { more, ..question.clone() };
+            match self.ask(&part, &[], options) {
+                Answered::No => {}
+                // What breaks a part breaks the whole.
+                other => return other,
+            }
+        }
+        Answered::No
+    }
+
+    fn ask_with(
+        &self,
+        facts: &[Bool],
+        own: &[Bool],
+        question: &Question,
+        small: &[Bool],
+        options: &Options,
+    ) -> Answered {
         let query = Query::new(facts.iter().chain(own).chain(&question.more).chain(small));
         let answer = query.ask(options.limits);
         if options.cross_check && !matches!(answer, Answer::Unknown(_)) {
@@ -426,6 +521,8 @@ impl<'a> Task<'a> {
         for t in given.chain(required) {
             execution.facts.push(scope.truth(t).map_err(cannot)?);
         }
+        symbols.separate(&execution.facts, self.options.limits, self.options.cross_check);
+        symbols.limit(&execution.facts, self.options.limits, self.options.cross_check);
         let always = Bool::from_bool(true);
         let exits = execution.run(self.program, args.clone(), always, memory.clone())?;
 
@@ -434,6 +531,7 @@ impl<'a> Task<'a> {
             instance: o.instance.clone(),
             source: o.source,
             facts: o.facts,
+            learned: o.learned,
             more: vec![o.fails.clone()],
         });
         let mut questions: Vec<Question> = obligations.collect();
@@ -449,6 +547,7 @@ impl<'a> Task<'a> {
                 instance: self.program.instance.clone(),
                 source: r.source,
                 facts: execution.facts.len(),
+                learned: symbols.learned(),
                 more,
             });
         }
@@ -464,6 +563,7 @@ impl<'a> Task<'a> {
                     instance: instance.clone(),
                     source: self.program.blocks[0].ending.source,
                     facts: execution.facts.len(),
+                    learned: symbols.learned(),
                     more,
                 });
             };
@@ -651,7 +751,8 @@ impl<'a> Task<'a> {
         question: &Question,
         whole: bool,
     ) -> Option<Counterexample> {
-        if attempt.execution.symbols.counts.borrow().is_empty() {
+        let symbols = attempt.execution.symbols;
+        if symbols.counts.borrow().is_empty() && symbols.uses.borrow().open.is_empty() {
             return None;
         }
         let position = attempt.questions.iter().position(|q| std::ptr::eq(q, question))?;

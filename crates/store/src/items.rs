@@ -24,6 +24,8 @@ pub enum Body {
     Loop(String),
     /// What always holds for the objects of a type.
     Type(String),
+    /// What another document asks for.
+    Requirement(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,15 +63,18 @@ impl Body {
             Body::Contract(_) => "contract",
             Body::Loop(_) => "loop_invariant",
             Body::Type(_) => "type_invariant",
+            Body::Requirement(_) => "requirement",
         }
     }
 
     /// The text of a formal item.
     pub fn formal(&self) -> Option<&str> {
         match self {
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
-                Some(text)
-            }
+            Body::Definition(text)
+            | Body::Contract(text)
+            | Body::Loop(text)
+            | Body::Type(text)
+            | Body::Requirement(text) => Some(text),
             Body::Chapter(_) | Body::Prose(_) => None,
         }
     }
@@ -81,7 +86,8 @@ impl Body {
             | Body::Definition(text)
             | Body::Contract(text)
             | Body::Loop(text)
-            | Body::Type(text) => json!({ "text": text }),
+            | Body::Type(text)
+            | Body::Requirement(text) => json!({ "text": text }),
             Body::Chapter(c) => {
                 let parts: Vec<Json> = c.parts.iter().map(part_json).collect();
                 json!({ "name": c.name, "parts": parts })
@@ -100,6 +106,7 @@ impl Body {
             "contract" => Body::Contract(text("text")?),
             "loop_invariant" => Body::Loop(text("text")?),
             "type_invariant" => Body::Type(text("text")?),
+            "requirement" => Body::Requirement(text("text")?),
             "chapter" => {
                 let parts = value["parts"].as_array().ok_or_else(broken)?;
                 let parts = parts.iter().map(|p| part(p).ok_or_else(broken));
@@ -121,12 +128,14 @@ impl Body {
         match self {
             Body::Chapter(c) => c.name.clone(),
             Body::Prose(text) => first_line(text),
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
-                match formal(text, START) {
-                    Ok(item) => item.name().to_string(),
-                    Err(_) => first_line(text),
-                }
-            }
+            Body::Definition(text)
+            | Body::Contract(text)
+            | Body::Loop(text)
+            | Body::Type(text)
+            | Body::Requirement(text) => match formal(text, START) {
+                Ok(item) => item.name().to_string(),
+                Err(_) => first_line(text),
+            },
         }
     }
 }
@@ -253,6 +262,7 @@ fn key(item: &Item) -> String {
             format!("loop {} of {}({})", l.number, l.function, types.join(", "))
         }
         Item::Type(t) => format!("type {}", t.name),
+        Item::Requirement(r) => format!("requirement {}", r.name),
     }
 }
 
@@ -276,7 +286,11 @@ pub fn edit(state: &State, name: &str, text: Option<&str>) -> Result<Vec<(Uuid, 
     for id in old.iter().flat_map(|(_, c)| members(c)) {
         match &state.get(&id).ok_or_else(|| Error::Invalid(format!("{id} is gone")))?.body {
             Body::Prose(text) => proses.push((id, text, before)),
-            Body::Definition(text) | Body::Contract(text) | Body::Loop(text) | Body::Type(text) => {
+            Body::Definition(text)
+            | Body::Contract(text)
+            | Body::Loop(text)
+            | Body::Type(text)
+            | Body::Requirement(text) => {
                 let item = formal(text, START)?;
                 formals.push((id, key(&item), item.name().into()));
             }
@@ -347,6 +361,7 @@ pub fn edit(state: &State, name: &str, text: Option<&str>) -> Result<Vec<(Uuid, 
                         Item::Contract(_) => Body::Contract(piece.text.into()),
                         Item::Loop(_) => Body::Loop(piece.text.into()),
                         Item::Type(_) => Body::Type(piece.text.into()),
+                        Item::Requirement(_) => Body::Requirement(piece.text.into()),
                     };
                     used += piece.before.len() + piece.text.len();
                     items.push((piece.before.into(), id));
@@ -377,6 +392,7 @@ pub fn edit_one(state: &State, item: Uuid, text: &str) -> Result<(Uuid, Option<V
         (Body::Contract(_), Item::Contract(_)) => Body::Contract(text),
         (Body::Loop(_), Item::Loop(_)) => Body::Loop(text),
         (Body::Type(_), Item::Type(_)) => Body::Type(text),
+        (Body::Requirement(_), Item::Requirement(_)) => Body::Requirement(text),
         _ => return invalid("the new text is not the same kind of item"),
     };
     Ok((item, Some(Version::new(new))))
@@ -421,7 +437,8 @@ pub fn formals(state: &State) -> Result<Vec<Formal>> {
 pub struct Closure {
     /// Changes with the meaning of any part, and not with comments or layout.
     pub hash: Hash,
-    /// The definitions it reaches.
+    /// The definitions it reaches. For a requirement also the contracts that
+    /// it names, since they give it its meaning here.
     pub definitions: Vec<Uuid>,
 }
 
@@ -436,11 +453,27 @@ pub fn closures(formals: &[Formal]) -> Result<HashMap<Uuid, Closure>> {
     let one = |f: &Formal| {
         let mut parts = vec![english::canonical(&f.item)];
         let mut reached = vec![];
-        for d in definitions.reached(&f.item) {
-            let used = ids[d.name.as_str()];
-            parts.push(english::canonical(&used.item));
-            reached.push(used.id);
+        let named = |other: &&Formal| match (&f.item, &other.item) {
+            (Item::Requirement(r), Item::Contract(c)) => r.names(&c.function),
+            _ => false,
+        };
+        let contracts: Vec<&Formal> = formals.iter().filter(named).collect();
+        let defines = std::iter::once(f).chain(contracts.iter().copied());
+        let defines = defines.flat_map(|one| definitions.reached(&one.item));
+        let mut texts = vec![];
+        for used in defines.map(|d| ids[d.name.as_str()]).chain(contracts.iter().copied()) {
+            if !reached.contains(&used.id) {
+                texts
+                    .push((matches!(used.item, Item::Contract(_)), english::canonical(&used.item)));
+                reached.push(used.id);
+            }
         }
+        // Where the contracts stand does not matter. Definitions alone are in
+        // the order of their names already, and approvals rely on it.
+        if !contracts.is_empty() {
+            texts.sort();
+        }
+        parts.extend(texts.into_iter().map(|(_, text)| text));
         let parts: Vec<&[u8]> = parts.iter().map(|p| p.as_bytes()).collect();
         (f.id, Closure { hash: hash_of(&parts), definitions: reached })
     };
@@ -500,7 +533,7 @@ pub fn validate(state: &State) -> Result<()> {
 mod tests {
     use super::*;
 
-    const TEXT: &str = include_str!("../../../docs/chapters/sequence-numbers.md");
+    const TEXT: &str = include_str!("../tests/common/chapter.md");
 
     fn apply(state: &mut State, changes: Vec<(Uuid, Option<Version>)>) {
         for (id, version) in changes {
@@ -601,6 +634,34 @@ mod tests {
         let changed: Vec<_> =
             old.iter().zip(&new).filter(|(x, y)| x != y).map(|(x, _)| x.0.as_str()).collect();
         assert_eq!(changed, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_requirement_depends_on_its_contracts() {
+        let text = "```stemma\ndefine a = 1\ncontract f(n: uint32) returns a\ncontract g(n: uint32) \
+                    returns 1\nrequirement \"R\" says \"x\" met by f\n```\n";
+        let hash = |text: &str, name: &str| {
+            let state = state(text);
+            closures(&formals(&state).unwrap()).unwrap()[&named(&state, name)].clone()
+        };
+        let old = hash(text, "R");
+        assert_eq!(old.definitions.len(), 2, "the contract and what it uses");
+        for (from, to, moves) in [
+            ("a = 1", "a = 2", true),
+            ("returns a", "returns a + 1", true),
+            ("returns 1", "returns 2", false),
+        ] {
+            assert_eq!(hash(&text.replace(from, to), "R").hash != old.hash, moves, "{to}");
+        }
+        // The contract does not know about it.
+        let other = text.replace("says \"x\"", "says \"y\"");
+        assert_eq!(hash(text, "f").hash, hash(&other, "f").hash);
+        assert_ne!(old.hash, hash(&other, "R").hash);
+        let twice = format!("{text}\n```stemma\nrequirement \"R\" says \"z\" met by g\n```\n");
+        let mut state = State::new();
+        let changes = edit(&state, "c", Some(&twice)).unwrap();
+        apply(&mut state, changes);
+        assert!(validate(&state).unwrap_err().to_string().contains("already"));
     }
 
     #[test]

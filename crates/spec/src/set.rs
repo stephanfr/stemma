@@ -6,9 +6,9 @@ use stemma_core::ast::Package;
 
 use crate::checked::{Contract, Loop, Rule};
 use crate::resolve::{
-    Definitions, contract, definition, knows, knows_type, loops, type_rules, valid,
+    Definitions, contract, definition, knows, knows_type, loops, objects, type_rules, valid,
 };
-use crate::syntax::Item;
+use crate::syntax::{Item, Requirement};
 use crate::{Error, Place};
 
 /// `O` says where an item comes from, such as its file.
@@ -19,11 +19,15 @@ pub struct Set<O> {
     /// The types with rules, by their name in the source, and where each rule
     /// stands.
     pub types: Vec<(O, String, Vec<Place>)>,
+    /// What these say about each object of a type, by its name in the package.
+    pub objects: HashMap<String, Vec<Rule>>,
     /// What the functions without a contract are checked for: that they work
     /// with every valid argument. No caller relies on these.
     pub valid: Vec<Contract>,
     /// Why others without a contract cannot be checked, by instance.
     pub unclear: Vec<(String, String)>,
+    /// Whether there are contracts for the functions they name is not looked at.
+    pub requirements: Vec<(O, Requirement)>,
     /// Contracts for functions that the package could not translate.
     pub untranslated: Vec<(O, Place, String)>,
     /// Contracts for functions that the package does not have.
@@ -37,11 +41,12 @@ impl<O: Clone> Set<O> {
             let origin = origin.clone();
             move |e| (origin, e)
         };
-        let (mut seen, mut types) = (HashMap::new(), HashMap::new());
+        let (mut seen, mut types, mut required) = (HashMap::new(), HashMap::new(), HashMap::new());
         for (origin, item) in items {
             let (known, message) = match item {
                 Item::Define(d) => (&mut seen, format!("`{}` is defined twice", d.name)),
                 Item::Type(t) => (&mut types, format!("`{}` has rules in two places", t.name)),
+                Item::Requirement(r) => (&mut required, format!("{:?} is here twice", r.name)),
                 Item::Contract(_) | Item::Loop(_) => continue,
             };
             if known.insert(item.name(), ()).is_some() {
@@ -54,8 +59,10 @@ impl<O: Clone> Set<O> {
             contracts: vec![],
             loops: vec![],
             types: vec![],
+            objects: HashMap::new(),
             valid: vec![],
             unclear: vec![],
+            requirements: vec![],
             untranslated: vec![],
             unknown: vec![],
         };
@@ -80,6 +87,7 @@ impl<O: Clone> Set<O> {
                         set.types.push((origin.clone(), name, places));
                     }
                 },
+                Item::Requirement(r) => set.requirements.push((origin.clone(), r.clone())),
                 Item::Contract(c) => {
                     let found = match contract(c, &definitions, package) {
                         Err(e) if !knows(package, &c.function) => {
@@ -122,11 +130,14 @@ impl<O: Clone> Set<O> {
                 }
             }
         }
+        // What is wrong with one of them was found above.
+        set.objects = objects(&definitions, package).unwrap_or_default();
+        let valid = valid(&definitions, package);
         for p in &package.programs {
             if known.contains_key(&p.instance) || !tried.insert(&p.instance) {
                 continue;
             }
-            match valid(p, &definitions, package) {
+            match valid(p) {
                 Ok(c) => {
                     let pointers = c.params.iter().any(|p| p.ty.holds_pointers(package));
                     if pointers || !c.types().is_empty() {

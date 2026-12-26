@@ -97,12 +97,24 @@ pub fn block(
             let text = english::a_type(t, &used, definitions);
             (block.english, block.definitions) = (text.contract, text.definitions);
         }
+        Item::Requirement(r) => {
+            block.english = english::requirement(r).contract;
+            let used = project.closures[&id].definitions.iter().filter_map(|i| project.formal(*i));
+            for used in used {
+                if let Item::Contract(c) = &used.item {
+                    let text = english::contract(c, &[], definitions);
+                    let lines = text.contract.join(" ");
+                    block.definitions.push(format!("`{}`: {lines}", c.function));
+                }
+            }
+        }
     }
+    let is_requirement = matches!(formal.item, Item::Requirement(_));
     if let Some(known) = report.contracts.get(&id) {
         let code = known.code.iter();
         block.code = code.map(|c| (c.signature.clone(), c.place.clone())).collect();
         block.samples = samples(known);
-        block.marks.push(verdict(known));
+        block.marks.push(verdict(known, is_requirement));
     }
     // What is claimed about a loop is only a step of a proof.
     if !matches!(formal.item, Item::Loop(_)) {
@@ -111,8 +123,12 @@ pub fn block(
     block
 }
 
-fn verdict(known: &ItemReport) -> Mark {
+fn verdict(known: &ItemReport, is_requirement: bool) -> Mark {
     let (tone, label) = match known.verdict {
+        Verdict::Proved if is_requirement => (Tone::Good, "Proved, as far as the contracts say it"),
+        Verdict::Assumed if is_requirement => (Tone::Doubt, "Assumed in part, not proved"),
+        Verdict::Missing => (Tone::Doubt, "Not proved: a contract is missing"),
+        Verdict::Unmet => (Tone::Doubt, "Not met, on purpose"),
         Verdict::Proved => (Tone::Good, "Proved: the code does what the contract says"),
         Verdict::Refuted => (Tone::Bad, "Refuted: the code does something else"),
         Verdict::Faulty => (Tone::Bad, "The contract itself is wrong"),

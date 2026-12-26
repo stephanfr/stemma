@@ -43,9 +43,9 @@ The code first adds up, then carries. That way a checksum can cover data in seve
 contract minimaltcpip::checksum_add(sum: uint32, bytes: byte_view)
   let data = memory(bytes.data_, bytes.length_)
   requires readable(bytes.data_, bytes.length_)
-  requires sum < 2^17
+  requires sum < 2^19
   returns some result where
-    uint32(result) < 2^17 and
+    (uint32(result) < 2^17 or uint32(result) <= sum) and
     carried(uint32(result)) == carried(sum + total(data, (size(data) + 1) div 2))
 
 contract minimaltcpip::checksum_finish(sum: uint32)
@@ -59,7 +59,8 @@ A loop is proved by saying what stays true each time around. The first loop has 
 ```stemma
 loop 1 of minimaltcpip::checksum_add(sum: uint32, bytes: byte_view)
   let data = memory(bytes.data_, bytes.length_)
-  keeps sum < 2^17
+  keeps sum < 2^17 or sum <= old sum
+  keeps old sum < 2^19
   keeps carried(sum) == carried(old sum + total(data, uint64(i) div 2))
 ```
 

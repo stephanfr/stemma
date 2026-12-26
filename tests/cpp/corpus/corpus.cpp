@@ -61,6 +61,47 @@ union Shifted {
   } early;
 };
 
+// A small class with another one in it, a truth value and an enumeration.
+struct Choice {
+  Range range;
+  bool chosen;
+  Level level;
+};
+// Small too, but its bytes are more than its fields: a value may be missing.
+class Maybe {
+public:
+  Maybe() : empty(0), present(false) {}
+  Maybe(i32 v) : value(v), present(true) {}
+  union {
+    char empty;
+    i32 value;
+  };
+  bool present;
+};
+// The compiler writes its constructor.
+struct Settings {
+  i32 share = 100;
+  i32 parts = 0;
+};
+// And makes the elements one by one.
+struct Step {
+  Step() : by(1) {}
+  i32 by;
+};
+struct Steps {
+  Step all[3];
+};
+// What a call of its functions reaches is not known.
+class Source {
+public:
+  virtual i32 next(Maybe last) noexcept = 0;
+
+protected:
+  ~Source() = default;
+};
+constexpr Settings standard{90, 3};
+constexpr i32 table[4] = {1, 2, 3, 2147483647};
+
 namespace broken {
 
 i32 average(i32 a, i32 b) { return (a + b) / 2; }
@@ -323,6 +364,59 @@ i32 newest(u8 n) {
     if (i == 0)
       found = i;
     last = found;
+  }
+  return last;
+}
+
+
+i32 length_of(Choice c) {
+  if (!c.chosen || c.level != Level::high)
+    return 0;
+  return c.range.end - c.range.begin;
+}
+
+Choice choose(i32 a) {
+  return {{a, a + 1}, a > 0, a > 9 ? Level::high : Level::low};
+}
+i32 through_choice(i32 a) { return choose(a).range.end; }
+
+i32 looked_up(u8 i) {
+  const i32 *entry = &table[i & 3];
+  return *entry + 1;
+}
+
+const Settings &finer(const Settings &a, const Settings &b) {
+  return a.parts > b.parts ? a : b;
+}
+i32 constant_share(i32 parts) {
+  return standard.share / (finer({parts, parts}, standard).parts - 3);
+}
+
+Maybe positive(i32 a) { return a > 0 ? Maybe(a) : Maybe(); }
+i32 value_of(Maybe m) { return m.value; }
+i32 through_maybe(i32 a) { return value_of(positive(a)); }
+
+i32 made_by_compiler(i32 a) {
+  Settings s;
+  s.share = a;
+  return s.share / s.parts;
+}
+
+i32 cells_of(Row row) { return row.cells[0] + row.cells[7]; }
+i32 through_row(i32 a) { return cells_of({{a, 0, 0, 0, 0, 0, 0, 1}}); }
+
+i32 one_by_one(i32 a) {
+  Steps steps;
+  return a + steps.all[0].by + steps.all[2].by;
+}
+
+i32 skipping(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i) {
+    const Settings s{i, 1};
+    if (finer(s, standard).parts != 3)
+      continue;
+    last = 2147483647 + s.share;
   }
   return last;
 }
@@ -624,6 +718,60 @@ i32 newest(u8 n) {
   return last;
 }
 
+
+i32 length_of(Choice c) {
+  if (!c.chosen || c.level != Level::high || c.range.begin < 0 ||
+      c.range.end < 0)
+    return 0;
+  return c.range.end - c.range.begin;
+}
+
+Choice choose(i32 a) {
+  return {{a, a < 100 ? a + 1 : a}, a > 0, a > 9 ? Level::high : Level::low};
+}
+i32 through_choice(i32 a) { return choose(a).range.end; }
+
+i32 looked_up(u8 i) {
+  const i32 *entry = &table[i & 3];
+  return *entry - 1;
+}
+
+const Settings &finer(const Settings &a, const Settings &b) {
+  return a.parts > b.parts ? a : b;
+}
+i32 constant_share(i32 parts) {
+  return standard.share / finer({parts, parts}, standard).parts;
+}
+
+Maybe positive(i32 a) { return a > 0 ? Maybe(a) : Maybe(); }
+i32 value_of(Maybe m) { return m.present ? m.value : 0; }
+i32 through_maybe(i32 a) { return value_of(positive(a)); }
+
+i32 made_by_compiler(i32 a) {
+  Settings s;
+  s.parts = 7;
+  return a / s.parts + s.share / 2;
+}
+
+i32 cells_of(Row row) { return row.cells[0] / 2 + row.cells[7]; }
+i32 through_row(i32 a) { return cells_of({{a, 0, 0, 0, 0, 0, 0, 1}}); }
+
+i32 one_by_one(i32 a) {
+  Steps steps;
+  return a / 2 + steps.all[0].by + steps.all[2].by;
+}
+
+i32 skipping(u8 n) {
+  i32 last = 0;
+  for (u8 i = 0; i < n; ++i) {
+    const Settings s{i, 1};
+    if (finer(s, standard).parts != 3)
+      continue;
+    last = 2147483000 + s.share;
+  }
+  return last;
+}
+
 } // namespace fixed
 
 // Code that is right but uses what the translation does not cover. It must be
@@ -641,16 +789,20 @@ i32 loop(u8 n) {
 // Nobody says what is there.
 i32 pointer(const i32 *p) { return p ? *p : 0; }
 
-i32 array(u8 i) {
-  const i32 table[4] = {1, 2, 3, 4};
-  return table[i & 3];
-}
+i32 changing[4] = {1, 2, 3, 4};
+i32 array(u8 i) { return changing[i & 3]; }
 
-struct Choice {
+struct Mixed {
   i32 value;
-  bool chosen;
+  Color color;
 };
-i32 class_value(Choice c) { return c.value; }
+i32 class_value(i32 a) {
+  Mixed m;
+  if (a > 0)
+    m = {a, red};
+  Mixed other = m;
+  return a > 0 ? other.value : 0;
+}
 
 Range partly_set(i32 a) {
   Range r;
@@ -706,6 +858,9 @@ again:
 
 // A caller of something unsupported.
 i32 through(u8 n) { return jumps_back(n); }
+
+// Nobody says what the function that is reached does.
+i32 asks(Source &source) { return source.next(1) == 1 ? 1 : 0; }
 
 i32 recursive(u8 n) { return n == 0 ? 0 : recursive(n - 1); }
 

@@ -38,6 +38,8 @@ pub struct Obligation {
     pub fails: Bool,
     /// How many of the facts were known by then.
     pub facts: usize,
+    /// How many of those that are always true.
+    pub learned: usize,
     pub what: What,
     pub instance: String,
     pub source: u32,
@@ -178,8 +180,12 @@ pub struct Execution<'a> {
     pub(crate) learned: HashMap<(Vec<(String, usize)>, String), Learned>,
     pub(crate) path: Vec<(String, usize)>,
     /// Instances being executed, outermost first.
-    active: Vec<&'a str>,
-    statements: usize,
+    pub(crate) active: Vec<&'a str>,
+    pub(crate) statements: usize,
+    /// So many facts were known before the first statement.
+    pub(crate) given: usize,
+    /// How many loops are being followed one iteration at a time.
+    pub(crate) around: usize,
     /// How many regions the program has made.
     pub(crate) made: usize,
     /// For code that is going to rely on the result: nothing is known but what
@@ -286,6 +292,8 @@ impl<'a> Execution<'a> {
             relies_on: BTreeSet::new(),
             assumptions: vec![],
             loose: vec![],
+            around: 0,
+            given: 0,
             learned: HashMap::new(),
             path: vec![],
             active: vec![],
@@ -329,6 +337,9 @@ impl<'a> Execution<'a> {
         when: Bool,
         memory: Memory,
     ) -> Run<Exits> {
+        if self.active.is_empty() {
+            self.given = self.facts.len();
+        }
         self.active.push(&program.instance);
         self.inlined.insert(&program.instance);
         let names = program.params.iter().map(|p| p.name.as_str());
@@ -397,6 +408,9 @@ impl<'a> Execution<'a> {
             if self.statements > self.options.statements {
                 return Err(at("it is too large after inlining".into()));
             }
+            if self.options.limits.left().is_none() {
+                return Err(at("it takes too long to follow without a contract".into()));
+            }
             let symbols = self.symbols;
             let eval = |s: &State<'a>, e| self::eval(s, e, symbols).map_err(at);
             match &statement.kind {
@@ -428,6 +442,7 @@ impl<'a> Execution<'a> {
                     self.obligations.push(Obligation {
                         fails: Bool::and(&[&state.when, &condition.not()]),
                         facts: self.facts.len(),
+                        learned: self.symbols.learned(),
                         what: What::Check(check.clone()),
                         instance: program.instance.clone(),
                         source,
@@ -483,7 +498,7 @@ impl<'a> Execution<'a> {
                         true => symbols.anything(&count).map_err(at)?,
                         false => from.pointer().clone(),
                     };
-                    let copied = state.memory.copy(to.pointer(), &there, &count, &surely);
+                    let copied = state.memory.copy(to.pointer(), &there, &count, symbols, &surely);
                     copied.map_err(at)?;
                     self.keeps_to_itself(&state.memory).map_err(at)?;
                 }
@@ -495,7 +510,8 @@ impl<'a> Execution<'a> {
                     };
                     let when = state.when.clone();
                     let surely = |b: &Bool| self.knows(&when, b);
-                    state.memory.fill(to.pointer(), &byte, &count, &surely).map_err(at)?;
+                    let filled = state.memory.fill(to.pointer(), &byte, &count, symbols, &surely);
+                    filled.map_err(at)?;
                 }
                 StatementKind::Free { pointer } => {
                     let pointer = eval(&state, pointer)?;
@@ -516,7 +532,15 @@ impl<'a> Execution<'a> {
                             (exits.map_err(at)?, &promised.returns)
                         } else {
                             let callee = self.programs.get(&(name.as_str(), safety)).copied();
-                            let Some(callee) = callee else {
+                            let whole = |p: &&Program| {
+                                let gaps = &symbols.package.gaps;
+                                !gaps.iter().any(|g| g.instance.as_ref() == Some(&p.instance))
+                            };
+                            let Some(callee) = callee.filter(whole) else {
+                                if self.never_here(&state) {
+                                    self.path.pop();
+                                    return Ok(ways);
+                                }
                                 return Err(at(self.no_program(name)));
                             };
                             if self.active.contains(&name.as_str()) {
@@ -575,6 +599,9 @@ impl<'a> Execution<'a> {
                     }
                 }
                 StatementKind::Gap { gap } => {
+                    if self.never_here(&state) {
+                        return Ok(ways);
+                    }
                     let gap = &symbols.package.gaps[*gap as usize - 1];
                     return Err(at(format!("{}: {}", gap.reason, gap.explanation)));
                 }
@@ -592,6 +619,9 @@ impl<'a> Execution<'a> {
             })
         };
         let mut go = |to: &str, condition: &Bool| {
+            if never(condition) {
+                return;
+            }
             let mut next = state.clone();
             // Not simplified by Z3: it would use operations of its own, which
             // other solvers do not know.
@@ -653,6 +683,7 @@ impl<'a> Execution<'a> {
                 self.obligations.push(Obligation {
                     fails: state.when.clone(),
                     facts: self.facts.len(),
+                    learned: self.symbols.learned(),
                     what: What::Check(check.clone()),
                     instance: program.instance.clone(),
                     source,
@@ -721,6 +752,7 @@ impl<'a> Execution<'a> {
         self.obligations.push(Obligation {
             fails: Bool::and(&[when, &holds.not()]),
             facts: self.facts.len(),
+            learned: self.symbols.learned(),
             what,
             instance: instance.into(),
             source,
@@ -793,6 +825,7 @@ impl<'a> Execution<'a> {
             self.obligations.push(Obligation {
                 fails: Bool::and(&[when, &met.not()]),
                 facts: self.facts.len(),
+                learned: self.symbols.learned(),
                 what,
                 instance: here.0.into(),
                 source: here.1,
@@ -818,7 +851,7 @@ impl<'a> Execution<'a> {
             let cell = Cell::kept(size, contents, start, None);
             let place = scope.value(&place)?;
             // It is a part of a valid object.
-            after.put(place.pointer(), &[(0, cell)], size, &|_| true)?;
+            after.put(place.pointer(), &[(0, cell)], size, symbols, &|_| true)?;
         }
         let result = Term::fresh_or_own("result", &contract.returns, &owns, symbols)?;
         let mut scope = Scope::new(symbols, &args).in_memory(&before, &after);
@@ -881,16 +914,19 @@ impl<'a> Execution<'a> {
         Ok(Exits { returned: Some((returns, result, after)), raised })
     }
 
+    /// Whether no run gets here, so that it does not matter what comes next.
+    fn never_here(&self, state: &State<'a>) -> bool {
+        !self.wary && (self.cannot_be(state) || self.shown(&Bool::from_bool(false), state))
+    }
+
     /// Why a function has no program: the gap says it better than "missing".
     fn no_program(&self, instance: &str) -> String {
         let declared = self.symbols.package.declarations.iter().find(|d| d.instance == instance);
         let symbol = declared.map(|d| &d.symbol);
-        let gap = self
-            .symbols
-            .package
-            .gaps
-            .iter()
-            .find(|g| g.instance.is_none() && Some(&g.symbol) == symbol);
+        let gap = self.symbols.package.gaps.iter().find(|g| match &g.instance {
+            Some(of) => of == instance,
+            None => Some(&g.symbol) == symbol,
+        });
         match gap {
             Some(gap) => {
                 format!("a call of {instance}, which has {}: {}", gap.reason, gap.explanation)
@@ -990,6 +1026,7 @@ pub(crate) fn eval(state: &State, e: &Expr, symbols: &Symbols) -> encode::Encode
             }
         }
         Expr::NullPtr if symbols.whole => Term::Ptr(Pointer::to(Base::Null)),
+        Expr::Global(name) if symbols.whole => Term::Ptr(symbols.global(name)?),
         Expr::NullPtr | Expr::Global(_) => return Err("a pointer".into()),
         Expr::NullRef => return Err("a reference to an object".into()),
         Expr::Seq { .. } => return Err("a sequence".into()),

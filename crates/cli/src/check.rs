@@ -1,6 +1,7 @@
 //! `stemma check`: proves the checks in a package's functions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,8 +11,10 @@ use stemma_engine::{
     Contracts, Counterexample, Finding, Free, Options, Outcome, Report, Verdict, What, check,
 };
 use stemma_spec::checked;
+use stemma_spec::syntax::Met;
 
 use crate::diff::ending;
+use crate::helpers::{FLAG, Helpers, answer};
 use crate::replay::Replay;
 use crate::specs::Specs;
 use crate::{Result, files};
@@ -35,12 +38,27 @@ pub struct Check {
     specs: Vec<PathBuf>,
     #[command(flatten)]
     replay: Replay,
+    /// Answer questions on standard input. The command starts itself this way
+    #[arg(long, hide = true, requires = "specs")]
+    answer: bool,
 }
 
 impl Check {
     pub fn run(self) -> Result {
         let (package, _) = files::package(&self.package)?;
         let specs = Specs::read(&self.specs, &package)?;
+        let options = Options { cross_check: self.cross_check, ..Options::default() };
+        if self.answer {
+            return std::thread::scope(|scope| {
+                let thread = std::thread::Builder::new().stack_size(stemma_engine::STACK);
+                let work = || {
+                    let contracts = specs.by_instance();
+                    answer(&package, &contracts, &options).map_err(|e| e.to_string())
+                };
+                thread.spawn_scoped(scope, work)?.join().expect("answering does not panic")?;
+                Ok(true)
+            });
+        }
         let mut programs = match &self.function {
             Some(wanted) => find(&package, wanted),
             None => package.programs.iter().collect(),
@@ -68,13 +86,22 @@ impl Check {
             };
         }
 
-        let options = Options { cross_check: self.cross_check, ..Options::default() };
-        if !specs.examine(&package, &options) {
-            println!("nothing is proved with contracts that are wrong themselves");
+        let helpers = self.helpers();
+        const WRONG: &str = "nothing is proved with contracts that are wrong themselves";
+        if self.function.is_none() && !specs.examine(&package, &options, Some(&helpers), None) {
+            println!("{WRONG}");
             return Ok(false);
         }
         let contracts = specs.by_instance();
-        let mut reports = check_all(&package, &programs, &contracts, &options);
+        let check_all = |programs: &[&Program]| {
+            // To start helpers takes a moment too.
+            let helped = !self.specs.is_empty() && programs.len() >= HELPED;
+            in_parallel(programs, |program| {
+                let settled = if helped { helpers.check(&program.instance) } else { None };
+                settled.unwrap_or_else(|| check(&package, program, &contracts, &options))
+            })
+        };
+        let mut reports = check_all(&programs);
         // A proof counts only if the contracts it relies on are proved as well.
         loop {
             let known: HashSet<&str> = programs.iter().map(|p| p.instance.as_str()).collect();
@@ -88,12 +115,20 @@ impl Check {
             if more.is_empty() {
                 break;
             }
-            reports.extend(check_all(&package, &more, &contracts, &options));
+            reports.extend(check_all(&more));
             programs.extend(more);
         }
         let open = unproved(&package, &reports, &contracts);
         let relied: HashSet<&str> =
             reports.iter().flat_map(|r| &r.relies_on).map(String::as_str).collect();
+        // For a few functions, only the contracts that matter to them are examined.
+        let used = programs.iter().map(|p| p.instance.as_str()).chain(relied.iter().copied());
+        if self.function.is_some()
+            && !specs.examine(&package, &options, Some(&helpers), Some(&used.collect()))
+        {
+            println!("{WRONG}");
+            return Ok(false);
+        }
         let mut counts = [0usize; 5];
         let mut tests = 0;
         let details = self.all || self.function.is_some();
@@ -121,6 +156,9 @@ impl Check {
             for callee in report.relies_on.iter().filter(|c| open.contains(c.as_str())) {
                 println!("    counts only if {callee} keeps its contract, which is not proved");
             }
+            for one in trusted(&package, &program.instance, &reports, &contracts) {
+                println!("    takes on trust: {one}");
+            }
             for finding in &report.findings {
                 let (Outcome::Refuted(c), What::Check(check)) = (&finding.outcome, &finding.what)
                 else {
@@ -142,6 +180,9 @@ impl Check {
         for (file, at, function) in specs.untranslated() {
             println!("{file}:{}: {function} is not translated, so nothing is proved", at.line);
         }
+        // Of a few functions alone one cannot tell.
+        let all_met =
+            self.function.is_some() || requirements(&package, &specs, &reports, &contracts, &open);
         let [proved, refuted, unknown, unsupported, assumed] = counts;
         let assumed_text = if assumed > 0 { format!(", {assumed} assumed") } else { String::new() };
         println!(
@@ -151,7 +192,25 @@ impl Check {
         Ok(proved + assumed == reports.len()
             && gaps.is_empty()
             && open.is_empty()
+            && all_met
             && specs.untranslated().is_empty())
+    }
+}
+
+/// From so many functions on, helpers save time.
+pub const HELPED: usize = 4;
+
+impl Check {
+    fn helpers(&self) -> Helpers {
+        let mut args: Vec<OsString> = vec!["check".into(), FLAG.into()];
+        if self.cross_check {
+            args.push("--cross-check".into());
+        }
+        for file in &self.specs {
+            args.extend(["--spec".into(), file.into()]);
+        }
+        args.push(self.package.clone().into());
+        Helpers::new(args)
     }
 }
 
@@ -192,7 +251,11 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) 
         done
     };
     let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let start = |_| {
+            let thread = std::thread::Builder::new().stack_size(stemma_engine::STACK);
+            thread.spawn_scoped(scope, work).expect("the system can start a thread")
+        };
+        let workers: Vec<_> = (0..threads).map(start).collect();
         workers.into_iter().flat_map(|w| w.join().expect("a worker panicked")).collect()
     });
     results.sort_by_key(|(i, _)| *i);
@@ -235,6 +298,106 @@ pub fn unproved<'a>(
         }
         open.extend(more);
     }
+}
+
+/// Prints how each requirement stands and what its proof takes on trust.
+/// `false` if one is neither proved nor openly left out.
+fn requirements(
+    package: &Package,
+    specs: &Specs,
+    reports: &[Report],
+    contracts: &Contracts,
+    open: &HashSet<&str>,
+) -> bool {
+    let (mut proved, mut assumed, mut unmet, mut left) = (0, 0, 0, 0);
+    for (_, r) in specs.requirements() {
+        let mut lines = vec![];
+        let mut trust = BTreeSet::new();
+        let mut is_assumed = false;
+        let names = match &r.met {
+            Met::By(names) => names,
+            Met::Not(reason) => {
+                println!("requirement  {}: not met because {reason}", r.name);
+                unmet += 1;
+                continue;
+            }
+        };
+        for name in names {
+            let mut all = specs.named(name).peekable();
+            if all.peek().is_none() {
+                lines.push(format!("{name} has no contract that applies"));
+            }
+            for c in all {
+                if let Some(reason) = &c.assumed {
+                    is_assumed = true;
+                    trust.insert(format!("{name}, because {reason}"));
+                }
+                trust.extend(trusted(package, &c.instance, reports, contracts));
+                let report = reports.iter().find(|r| r.instance == c.instance);
+                match report.map(|r| r.verdict) {
+                    Some(Verdict::Proved | Verdict::Assumed)
+                        if open.contains(c.instance.as_str()) =>
+                    {
+                        lines.push(format!("{name} rests on something that is not proved"));
+                    }
+                    Some(Verdict::Proved | Verdict::Assumed) => {}
+                    Some(other) => lines.push(format!("{name} is {}", word(other))),
+                    None if c.assumed.is_some() => {}
+                    None => lines.push(format!("{name} has no code here")),
+                }
+            }
+        }
+        let (how, count) = match (lines.is_empty(), is_assumed) {
+            (true, false) => ("proved", &mut proved),
+            (true, true) => ("assumed, not proved", &mut assumed),
+            (false, _) => ("not proved", &mut left),
+        };
+        *count += 1;
+        println!("requirement  {}: {how}", r.name);
+        lines.iter().for_each(|line| println!("    {line}"));
+        trust.iter().for_each(|one| println!("    takes on trust: {one}"));
+    }
+    if !specs.requirements().is_empty() {
+        println!(
+            "requirements: {proved} proved, {assumed} assumed, {unmet} not met on purpose, \
+             {left} not proved"
+        );
+    }
+    left == 0
+}
+
+/// What the proof of a function rests on without a proof, all the way down:
+/// assumed contracts, and what the code itself says to assume.
+fn trusted(
+    package: &Package,
+    instance: &str,
+    reports: &[Report],
+    contracts: &Contracts,
+) -> BTreeSet<String> {
+    let mut seen: HashSet<&str> = HashSet::from([instance]);
+    let mut waiting = vec![instance];
+    let mut found = BTreeSet::new();
+    while let Some(name) = waiting.pop() {
+        for report in reports.iter().filter(|r| r.instance == name) {
+            for (reason, _, source) in &report.assumptions {
+                found.insert(format!("{reason:?} at {}", place(package, *source)));
+            }
+            for callee in &report.relies_on {
+                if !seen.insert(callee) {
+                    continue;
+                }
+                let contract = contracts.get(callee.as_str());
+                if let Some(reason) = contract.and_then(|c| c.assumed.as_deref()) {
+                    found.insert(format!(
+                        "{}, because {reason}",
+                        contracts[callee.as_str()].function
+                    ));
+                }
+                waiting.push(callee);
+            }
+        }
+    }
+    found
 }
 
 fn word(verdict: Verdict) -> &'static str {
@@ -334,12 +497,5 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
             }
         }
     }
-    let mut assumptions: Vec<_> = report
-        .assumptions
-        .iter()
-        .map(|(reason, _, source)| format!("assumes {reason:?} at {}", place(package, *source)))
-        .collect();
-    assumptions.dedup();
-    lines.extend(assumptions);
     lines
 }

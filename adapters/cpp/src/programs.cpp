@@ -31,6 +31,8 @@ void change_sources(TranslatedFunction &function, const Change &change) {
 /// Everything that two files must agree on.
 std::string contents(const TranslatedFunction &f) {
   std::string all = f.program.SerializeAsString();
+  for (const auto &[name, global] : f.globals)
+    all += global.SerializeAsString();
   for (const auto &gap : f.gaps)
     all += "\n" + gap.reason + "\n" + gap.explanation + "\n" +
            std::to_string(gap.source);
@@ -53,12 +55,15 @@ void Programs::add(TranslatedFunction function,
   const auto [known, added] = by_instance.try_emplace(
       {function.info.instance, function.program.view()}, entries.size());
   if (added) {
-    entries.push_back({std::move(function), std::move(all)});
+    entries.push_back({std::move(function), false, std::move(all)});
     return;
   }
   // The linker keeps one of them, and cannot tell which was meant.
   Entry &first = entries[known->second];
-  if (first.contents != all && !first.function.program.blocks().empty())
+  if (first.contents == all)
+    return;
+  first.disputed = true;
+  if (!first.function.program.blocks().empty())
     drop(first, "cpp.unsupported",
          "two files compile it differently, although it is one function",
          first.function.program.blocks(0).ending().source());
@@ -81,6 +86,19 @@ void Programs::finish(ir::Package &package) {
   for (const ir::Symbol &symbol : package.symbols())
     if (symbol.kind() == ir::SYMBOL_KIND_FUNCTION)
       symbols.emplace(symbol.id(), &symbol);
+
+  // Constants are named across files too.
+  std::map<std::string, ir::Global> globals;
+  for (Entry &entry : entries)
+    for (const auto &[name, global] : entry.function.globals) {
+      const auto [known, added] = globals.try_emplace(name, global);
+      if (!added && !entry.function.program.blocks().empty() &&
+          known->second.SerializeAsString() != global.SerializeAsString())
+        drop(entry, "cpp.unsupported",
+             "it uses the constant `" + name +
+                 "`, which another file defines differently",
+             entry.function.program.blocks(0).ending().source());
+    }
 
   // Calls across files. Every callee needs a program, or a symbol that says
   // why it has none, and caller and callee must agree about its type.
@@ -146,9 +164,18 @@ void Programs::finish(ir::Package &package) {
             !with_checks.contains(f.info.instance));
   });
 
+  // A function that could not be translated still has a type, and what it is
+  // given is known. A contract can say the rest.
+  const auto typed = [](const Entry &entry) {
+    const TranslatedFunction &f = entry.function;
+    return f.program.blocks().empty() && !entry.disputed && !f.gaps.empty() &&
+           f.program.view() == ir::VIEW_SAFETY && f.program.has_returns();
+  };
+  std::map<std::string, ir::Global> used;
   std::set<std::string> covered, declared;
   for (Entry &entry : entries)
-    if (!entry.function.program.blocks().empty()) {
+    if (!entry.function.program.blocks().empty() ||
+        (typed(entry) && symbols.contains(entry.function.info.symbol))) {
       declared.insert(entry.function.info.instance);
       covered.insert(entry.function.info.symbol);
     }
@@ -158,20 +185,39 @@ void Programs::finish(ir::Package &package) {
       for (auto &[instance, declaration] : f.callees)
         if (declared.insert(instance).second)
           *package.add_declarations() = declaration;
+      used.merge(f.globals);
       *package.add_programs() = std::move(f.program);
       continue;
     }
     if (!symbols.contains(f.info.symbol))
       continue; // its definition is outside the project
     covered.insert(f.info.symbol);
+    const bool has_type = typed(entry);
+    ir::Block body;
+    body.set_name("entry");
     for (const auto &missing : f.gaps) {
       ir::Gap &gap = *package.add_gaps();
       gap.set_reason(missing.reason);
       gap.set_explanation(f.info.name + ": " + missing.explanation);
       *gap.mutable_location() = sources.at(missing.source - 1).location();
       gap.set_symbol(f.info.symbol);
+      if (!has_type)
+        continue;
+      gap.set_instance(f.info.instance);
+      ir::Statement &s = *body.add_statements();
+      s.set_gap(static_cast<uint32_t>(package.gaps_size()));
+      s.set_source(missing.source);
+    }
+    if (has_type) {
+      body.mutable_ending()->set_source(f.gaps.front().source);
+      body.mutable_ending()->set_unreachable("cpp.unreachable");
+      f.program.clear_locals();
+      *f.program.add_blocks() = std::move(body);
+      *package.add_programs() = std::move(f.program);
     }
   }
+  for (auto &[name, global] : used)
+    *package.add_globals() = std::move(global);
   for (const auto &symbol : package.symbols())
     if (symbols.contains(symbol.id()) && !covered.contains(symbol.id())) {
       ir::Gap &gap = *package.add_gaps();

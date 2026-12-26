@@ -1,17 +1,19 @@
 //! Contracts from chapter files, for the commands that work without a server.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use stemma_core::ast::Package;
 use stemma_engine::contract::{Fault, Problem, examine};
 use stemma_engine::{Contracts, Options, shown};
-use stemma_spec::checked::{Loop, Rule};
+use stemma_spec::checked::{Contract, Loop, Rule};
 use stemma_spec::set::Set;
-use stemma_spec::syntax::Item;
+use stemma_spec::syntax::{Item, Requirement};
 use stemma_spec::{Place, chapter};
 
-use crate::check::in_parallel;
+use crate::check::{HELPED, in_parallel};
 use crate::files;
+use crate::helpers::Helpers;
 
 pub struct Specs(Set<String>);
 
@@ -36,6 +38,15 @@ impl Specs {
     /// File, place and function.
     pub fn untranslated(&self) -> &[(String, Place, String)] {
         &self.0.untranslated
+    }
+
+    pub fn requirements(&self) -> &[(String, Requirement)] {
+        &self.0.requirements
+    }
+
+    /// The contracts of the functions with this name.
+    pub fn named<'a>(&'a self, function: &str) -> impl Iterator<Item = &'a Contract> {
+        self.0.contracts.iter().map(|(_, c)| c).filter(move |c| c.function == function)
     }
 
     pub fn by_instance(&self) -> Contracts<'_> {
@@ -64,12 +75,25 @@ impl Specs {
         format!("{file}:{}:{}", at.line, at.column)
     }
 
-    /// Prints what is wrong with the contracts themselves. `false` if that is
-    /// more than a remark, so that no proof with them would mean anything.
-    pub fn examine(&self, package: &Package, options: &Options) -> bool {
+    /// Prints what is wrong with the contracts themselves, or `only` with those
+    /// of these functions. `false` if that is more than a remark, so that no
+    /// proof with them would mean anything.
+    pub fn examine(
+        &self,
+        package: &Package,
+        options: &Options,
+        helpers: Option<&Helpers>,
+        only: Option<&HashSet<&str>>,
+    ) -> bool {
         let mut fine = true;
-        let results = in_parallel(&self.0.contracts, |(_, c)| examine(package, c, options));
-        for ((_, c), problems) in self.0.contracts.iter().zip(results) {
+        let wanted = |c: &Contract| only.is_none_or(|only| only.contains(c.instance.as_str()));
+        let these: Vec<_> = self.0.contracts.iter().filter(|(_, c)| wanted(c)).collect();
+        let results = in_parallel(&these, |(_, c)| {
+            let helpers = helpers.filter(|_| these.len() >= HELPED);
+            let settled = helpers.and_then(|h| h.examine(&c.instance));
+            settled.unwrap_or_else(|| examine(package, c, options))
+        });
+        for ((_, c), problems) in these.iter().zip(results) {
             for Problem { at, what, example } in problems {
                 fine &= !what.is_error();
                 let case = |i: usize| c.cases[i].at.line;

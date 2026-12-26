@@ -142,3 +142,32 @@ contract unsupported.write(p: const uint8_t*, n: uint64)
   requires readable(p, n)
   unspecified
 ```
+
+Counting records, each of which starts with its length. How many there are can only be said by a definition that uses itself. A record that claims to be empty takes one byte.
+
+```stemma
+define step(data: sequence of uint8, at: int) = if data[at] == 0 then 1 else data[at]
+define records(data: sequence of uint8, at: int) =
+  if at >= size(data) then 0 else 1 + records(data, at + step(data, at))
+  decreases size(data) - at
+contract broken.records(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires n < 2^32
+  requires readable(p, n)
+  returns some r where uint32(r) == records(data, 0)
+loop 1 of broken.records(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) <= uint64(i)
+  keeps uint64(i) < 2^33
+  keeps uint32(s) + records(data, uint64(i)) == records(data, 0)
+contract fixed.records(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires n < 2^32
+  requires readable(p, n)
+  returns some r where uint32(r) == records(data, 0)
+loop 1 of fixed.records(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  keeps uint32(s) <= uint64(i)
+  keeps uint64(i) < 2^33
+  keeps uint32(s) + records(data, uint64(i)) == records(data, 0)
+```

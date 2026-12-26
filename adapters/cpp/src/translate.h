@@ -10,6 +10,7 @@
 #include "classes.h"
 #include "core.pb.h"
 #include "source_text.h"
+#include "virtual_calls.h"
 
 namespace stemma {
 
@@ -35,9 +36,17 @@ struct FunctionInfo {
     bool in_memory = false;
     /// What a pointer that is not one in the source refers to.
     std::optional<core::v1::Refers> refers = std::nullopt;
+    /// Set for a class in registers that is not a small one.
+    std::optional<ClassSize> carried = std::nullopt;
   };
   std::vector<Parameter> parameters;
   std::optional<SmallClass> small_result;
+  /// A class in registers that is not a small one.
+  struct Carried {
+    core::v1::Refers refers;
+    ClassSize size;
+  };
+  std::optional<Carried> carried_result;
   /// The loops written in the function, with their symbols.
   struct Loop {
     std::string id;
@@ -47,7 +56,12 @@ struct FunctionInfo {
   /// Where it is written, for code without debug information.
   core::v1::Location location;
 };
-using FunctionInfos = std::map<std::string, FunctionInfo>;
+struct FunctionInfos : std::map<std::string, FunctionInfo> {
+  /// Whether the file is compiled with exceptions. Without them, nothing that
+  /// it calls can throw.
+  bool exceptions = true;
+  VirtualCalls virtual_calls;
+};
 
 /// The locations that statements refer to, numbered from 1.
 class SourceMap {
@@ -89,6 +103,8 @@ struct TranslatedFunction {
   std::vector<Missing> gaps;
   /// The signatures the function's calls rely on, by instance.
   std::map<std::string, core::v1::Declaration> callees;
+  /// The constants whose address it uses, by name.
+  std::map<std::string, core::v1::Global> globals;
   /// Made by applying facts, so that it only exists in a release build.
   bool changed = false;
   /// Where things are in the IR, for `stemma facts`. Blocks by name, and calls

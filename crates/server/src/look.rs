@@ -237,7 +237,7 @@ fn subjects<'a>(project: &Project, unit: &'a Unit, id: Uuid) -> Vec<&'a Symbol> 
             let is = |s: &&Symbol| s.kind == SymbolKind::Type && Some(&s.name) == name;
             package.symbols.iter().filter(is).collect()
         }
-        Some(Item::Define(_)) | None => vec![],
+        Some(Item::Define(_) | Item::Requirement(_)) | None => vec![],
     };
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found.dedup_by(|a, b| a.id == b.id);

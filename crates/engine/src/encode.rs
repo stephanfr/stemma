@@ -90,7 +90,7 @@ impl Term {
             (Term::Unit, Term::Unit) => Bool::from_bool(true),
             (Term::Bool(a), Term::Bool(b)) => a.eq(b),
             (Term::Bv(a), Term::Bv(b)) => a.eq(b),
-            (Term::Nat(a), Term::Nat(b)) => a.value.eq(&b.value),
+            (Term::Nat(a), Term::Nat(b)) => a.equals(b),
             (Term::Int(a), Term::Int(b)) => a.eq(b),
             (Term::Ptr(a), Term::Ptr(b)) => a.equals(b),
             (Term::Rec(_, a), Term::Rec(_, b)) => {

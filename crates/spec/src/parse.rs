@@ -33,6 +33,8 @@ const RESERVED: &[&str] = &[
     "if",
     "else",
     "for",
+    "decreases",
+    "requirement",
 ];
 
 const LATER: &[&str] = &["nothing"];
@@ -78,8 +80,9 @@ pub fn pieces(text: &str, start: Place) -> Result<Vec<Piece<'_>>> {
             Token::Word("contract") => Item::Contract(parser.contract()?),
             Token::Word("loop") => Item::Loop(parser.a_loop()?),
             Token::Word("type") => Item::Type(parser.a_type()?),
+            Token::Word("requirement") => Item::Requirement(parser.requirement()?),
             other => {
-                let message = "expected `define`, `contract`, `loop` or `type`";
+                let message = "expected `define`, `contract`, `loop`, `type` or `requirement`";
                 return error(at, format!("{message}, not {other}"));
             }
         };
@@ -106,6 +109,12 @@ impl std::fmt::Display for Token<'_> {
             Token::End => write!(f, "the end of the block"),
         }
     }
+}
+
+/// Whether the item before it is over.
+fn starts_item(token: Token) -> bool {
+    let words = ["define", "contract", "loop", "type", "requirement"];
+    token == Token::End || matches!(token, Token::Word(word) if words.contains(&word))
 }
 
 struct Parser<'a> {
@@ -229,7 +238,12 @@ impl<'a> Parser<'a> {
         let given = self.peek()?.0 == Token::Symbol("(");
         let params = if given { self.params(false)? } else { vec![] };
         self.expect(Token::Symbol("="))?;
-        Ok(Define { at, name, params, value: self.expr()? })
+        let value = self.expr()?;
+        let decreases = match self.take(Token::Word("decreases"))? {
+            true => Some(self.expr()?),
+            false => None,
+        };
+        Ok(Define { at, name, params, value, decreases })
     }
 
     /// A method can also have `this`, whose type its name says.
@@ -348,7 +362,7 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     l.keeps.push(self.expr()?);
                 }
-                (Token::End | Token::Word("define" | "contract" | "loop" | "type"), _) => break,
+                (token, _) if starts_item(token) => break,
                 (token, at) => return error(at, format!("expected `keeps`, not {token}")),
             }
         }
@@ -376,7 +390,7 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     always.push(self.expr()?);
                 }
-                (Token::End | Token::Word("define" | "contract" | "loop" | "type"), _) => break,
+                (token, _) if starts_item(token) => break,
                 (token, at) => return error(at, format!("expected `always`, not {token}")),
             }
         }
@@ -384,6 +398,69 @@ impl<'a> Parser<'a> {
             return error(at, "this does not say what always holds");
         }
         Ok(Type { at, name: name.into(), always })
+    }
+
+    /// `requirement "…"` with what it says, and which contracts meet it.
+    fn requirement(&mut self) -> Result<Requirement> {
+        self.expect(Token::Word("requirement"))?;
+        self.blanks();
+        let at = self.at;
+        let name = self.quoted("where the requirement is from")?;
+        self.expect(Token::Word("says"))?;
+        let says = self.quoted("what it says")?;
+        let met = match self.next()? {
+            (Token::Word("met"), _) => {
+                self.expect(Token::Word("by"))?;
+                Met::By(self.functions()?)
+            }
+            (Token::Word("not"), _) => {
+                self.expect(Token::Word("met"))?;
+                self.expect(Token::Word("because"))?;
+                Met::Not(self.quoted("a reason")?)
+            }
+            (token, at) => {
+                return error(at, format!("expected `met by` or `not met because`, not {token}"));
+            }
+        };
+        match self.peek()? {
+            (token, _) if starts_item(token) => Ok(Requirement { at, name, says, met }),
+            (token, at) => error(at, format!("nothing can follow here, not even {token}")),
+        }
+    }
+
+    /// Names of functions with commas between them. Brackets can hold commas
+    /// too, but a line always ends a name.
+    fn functions(&mut self) -> Result<Vec<String>> {
+        let mut all: Vec<String> = vec![];
+        loop {
+            self.blanks();
+            let at = self.at;
+            let line = self.rest.lines().next().unwrap_or("");
+            let line = &line[..line.find('#').unwrap_or(line.len())];
+            let mut open = 0u32;
+            let comma = line.char_indices().find(|(_, c)| {
+                match c {
+                    '<' | '(' | '[' => open += 1,
+                    '>' | ')' | ']' => open = open.saturating_sub(1),
+                    _ => {}
+                }
+                *c == ',' && open == 0
+            });
+            let end = comma.map_or(line.trim_end().len(), |(i, _)| i);
+            let written = &line[..end];
+            let name = written.trim_end_matches(',').trim();
+            if name.is_empty() {
+                return error(at, "expected the name of a function");
+            }
+            if all.iter().any(|other| other == name) {
+                return error(at, format!("`{name}` is here twice"));
+            }
+            all.push(name.into());
+            self.skip(end);
+            if !written.ends_with(',') && !self.take(Token::Symbol(","))? {
+                return Ok(all);
+            }
+        }
     }
 
     fn contract(&mut self) -> Result<Contract> {
@@ -411,7 +488,7 @@ impl<'a> Parser<'a> {
             let closed =
                 matches!(c.cases.last(), Some(Case { when, .. }) if !matches!(when, When::If(_)));
             match word {
-                "define" | "contract" | "loop" | "type" => break,
+                _ if starts_item(token) => break,
                 "let" if c.cases.is_empty() => c.lets.push(self.a_let()?),
                 "requires" if c.cases.is_empty() => {
                     self.next()?;
@@ -458,7 +535,7 @@ impl<'a> Parser<'a> {
                 "assumed" => {
                     self.next()?;
                     self.expect(Token::Word("because"))?;
-                    let reason = self.quoted()?;
+                    let reason = self.quoted("a reason")?;
                     if c.assumed.replace(reason).is_some() {
                         return error(at, "there are two reasons to assume this contract");
                     }
@@ -514,15 +591,15 @@ impl<'a> Parser<'a> {
         Ok(Outcome::Returns(self.expr()?))
     }
 
-    fn quoted(&mut self) -> Result<String> {
+    fn quoted(&mut self, what: &str) -> Result<String> {
         self.blanks();
         let at = self.at;
         let text = self.rest.strip_prefix('"').and_then(|r| r.find('"').map(|n| &r[..n]));
-        let Some(text) = text else { return error(at, "expected a reason in quotes") };
+        let Some(text) = text else { return error(at, format!("expected {what} in quotes")) };
         self.skip(text.len() + 2);
         let words: Vec<_> = text.split_whitespace().collect();
         if words.is_empty() {
-            return error(at, "a contract is only assumed for a reason");
+            return error(at, format!("expected {what} between the quotes"));
         }
         Ok(words.join(" "))
     }

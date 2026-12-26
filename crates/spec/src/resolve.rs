@@ -4,16 +4,21 @@
 //! in the contract. A field has none, so a contract has to say how to read it,
 //! by passing it to a typed parameter or writing `uint32(…)`.
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use num_bigint::BigInt;
 use stemma_core::ast::{
-    Package, Program, Referred, Refers, SymbolKind, Type, TypeDef, Variable, View,
+    self, Callee, Package, Program, Referred, Refers, StatementKind, SymbolKind, Type, TypeDef,
+    Variable, View,
 };
 use stemma_core::graph;
 
-use crate::checked::{self, Bytes, Load, Moment, Number, Rule, Truth, Value};
+use crate::checked::{
+    self, Applied, Argument, Body, Bytes, Load, Moment, Number, Recursive, Rule, Slot, Truth, Value,
+};
 use crate::parse::fixed_width;
 use crate::syntax::{
     Arithmetic, Comparison, Contract, Define, Expr, ExprKind, Item, Loop, Outcome, Param, Sum, When,
@@ -26,6 +31,7 @@ use crate::{Place, Result, error, limits, syntax};
 pub struct Definitions<'a> {
     defines: HashMap<&'a str, &'a Define>,
     types: Vec<&'a syntax::Type>,
+    requirements: HashSet<&'a str>,
 }
 
 impl<'a> Definitions<'a> {
@@ -43,6 +49,11 @@ impl<'a> Definitions<'a> {
                         return error(t.at, format!("`{}` has rules in two places", t.name));
                     }
                     all.types.push(t);
+                }
+                Item::Requirement(r) => {
+                    if !all.requirements.insert(&r.name) {
+                        return error(r.at, format!("{:?} is here twice", r.name));
+                    }
                 }
                 Item::Contract(_) | Item::Loop(_) => {}
             }
@@ -78,14 +89,30 @@ impl<'a> Definitions<'a> {
 /// Checks a definition on its own, whether or not a contract uses it.
 pub fn definition(d: &Define, definitions: &Definitions, package: &Package) -> Result<()> {
     let mut resolver = Resolver::new(definitions, package);
-    resolver.active.push(&d.name);
-    let mut scope = Scope::default();
-    for (i, p) in d.params.iter().enumerate() {
-        let ty = resolver.written(p)?;
-        scope.add(p.at, &p.name, resolver.typed(Value::Param(i), &ty), definitions)?;
+    if d.decreases.is_some() {
+        let sequences = d.params.iter().filter(|p| resolver.written(p) == Ok(Ty::Sequence));
+        let moments = vec![Moment::Before; sequences.count()];
+        let own = definitions.get(&d.name).filter(|own| std::ptr::eq(*own, d));
+        return resolver.recursive(own.expect("one of them"), moments).map(|_| ());
     }
-    resolver.expr(&d.value, &scope)?;
-    Ok(())
+    resolver.active.push(&d.name);
+    let mut read = |in_memory: bool| {
+        let mut scope = Scope::default();
+        for (i, p) in d.params.iter().enumerate() {
+            let value = match resolver.written(p)? {
+                Ty::Record(name) if in_memory => {
+                    let (pointer, when) = (Value::Param(i), Moment::Before);
+                    let spot = Spot { pointer, offset: 0, when };
+                    Typed { kind: Kind::Object { name, spot }, size: ONE }
+                }
+                ty => resolver.typed(Value::Param(i), &ty),
+            };
+            scope.add(p.at, &p.name, value, definitions)?;
+        }
+        resolver.expr(&d.value, &scope).map(|_| ())
+    };
+    // One may need the address of a part, which only objects in memory have.
+    read(false).or_else(|e| read(true).or(Err(e)))
 }
 
 /// Whether the package has a function of this name.
@@ -111,7 +138,7 @@ pub fn type_rules(
     };
     let spot = Spot { pointer: Value::Param(0), offset: 0, when: Moment::Before };
     let object = Kind::Object { name: name.clone(), spot };
-    resolver.rules_of(name, &object, "it", &mut vec![])?;
+    resolver.rules_of(name, &object, "it", None, &mut vec![])?;
     let def = package.types.iter().find(|d| d.name == *name).expect("validated");
     Ok(def.source_name.clone())
 }
@@ -249,15 +276,90 @@ fn symbols<'p>(
     Ok((found, None))
 }
 
-/// The contract that a program has without one of its own: its arguments are
-/// what their types promise, and so is what it returns and changes. `Err` says
-/// why that is not enough. Only for programs that are given pointers.
-pub fn valid(
-    program: &Program,
-    definitions: &Definitions,
-    package: &Package,
-) -> std::result::Result<checked::Contract, String> {
+/// What the rules of the types say about each object of a type, by its name in
+/// the package. The object is `Value::Param(0)`.
+pub fn objects(definitions: &Definitions, package: &Package) -> Result<HashMap<String, Vec<Rule>>> {
     let mut resolver = Resolver::new(definitions, package);
+    let mut ruled: HashSet<String> = HashSet::new();
+    for t in &definitions.types {
+        if let Ok(Ty::Record(name)) = resolver.named(t.at, &t.name) {
+            ruled.insert(name);
+        }
+    }
+    // Those that such an object is in, however deep.
+    loop {
+        let has = |ty: &Type| matches!(ty, Type::Rec(name) if ruled.contains(name));
+        let more = package.types.iter().filter(|t| !ruled.contains(&t.name));
+        let more: Vec<String> =
+            more.filter(|t| t.fields.iter().any(|f| has(&f.ty))).map(|t| t.name.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        ruled.extend(more);
+    }
+    let mut all = HashMap::new();
+    for name in ruled {
+        let spot = Spot { pointer: Value::Param(0), offset: 0, when: Moment::Before };
+        let mut rules = vec![];
+        let object = Kind::Object { name: name.clone(), spot };
+        resolver.rules_of(&name, &object, "it", None, &mut rules)?;
+        all.insert(name, rules);
+    }
+    Ok(all)
+}
+
+/// The type of an object that a program makes for itself. Core only has its
+/// size, but the functions that it is passed to say what they refer to.
+pub fn local_object(package: &Package, program: &Program, variable: &str) -> Option<String> {
+    let statements = || program.blocks.iter().flat_map(|b| &b.statements).map(|s| &s.kind);
+    let mut targets = statements().filter(|s| s.target() == Some(variable));
+    let (Some(StatementKind::Alloc { size, .. }), None) = (targets.next(), targets.next()) else {
+        return None;
+    };
+    let ast::Expr::Bv { value: size, .. } = size else { return None };
+    let mut found: Option<&Type> = None;
+    for s in statements() {
+        let StatementKind::Call { callee: Callee::Direct(callee), args, .. } = s else {
+            continue;
+        };
+        let Some(place) = args.iter().position(|a| *a == ast::Expr::Var(variable.into())) else {
+            continue;
+        };
+        let called = package.programs.iter().filter(|p| p.instance == *callee);
+        for refers in called.filter_map(|p| p.params.get(place)?.refers.as_ref()) {
+            let fits = refers.ty.size(package).is_some_and(|n| *size == n.into());
+            match found {
+                _ if !fits => {}
+                None => found = Some(&refers.ty),
+                Some(other) if *other == refers.ty => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    match found {
+        Some(Type::Rec(name)) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// The contracts that programs have without one of their own: their arguments
+/// are what their types promise, and so is what they return and change. `Err`
+/// says why that is not enough. Only for programs that are given pointers.
+pub fn valid<'d, 'a: 'd>(
+    definitions: &'d Definitions<'a>,
+    package: &'d Package,
+) -> impl Fn(&Program) -> std::result::Result<checked::Contract, String> + 'd {
+    let ruled: Rc<Ruled> = Rc::default();
+    move |program| {
+        let resolver = Resolver::new(definitions, package);
+        valid_program(program, Resolver { ruled: ruled.clone(), ..resolver })
+    }
+}
+
+fn valid_program(
+    program: &Program,
+    mut resolver: Resolver,
+) -> std::result::Result<checked::Contract, String> {
     for p in &program.params {
         let ty = p.refers.as_ref().map_or(&p.ty, |r| &r.ty);
         let new = p.refers.as_ref().is_some_and(|r| r.what != Referred::Object);
@@ -281,7 +383,8 @@ pub fn valid(
         .zip(&program.params)
         .map(|(g, p)| g.name.unwrap_or(&p.name).to_string())
         .collect();
-    let every: Vec<usize> = (0..params.len()).collect();
+    let whole = |param| Changed { param, from: 0, to: u64::MAX };
+    let every: Vec<Changed> = (0..params.len()).map(whole).collect();
     let rules = resolver.rules(&params, &names, &program.returns, &every);
     let (given, kept) = rules.map_err(|e| e.message)?;
     Ok(checked::Contract {
@@ -408,6 +511,15 @@ fn no_readable(at: Place, t: &Truth) -> Result<()> {
             Number::Divide(a, _) | Number::Remainder(a, _) => number(a),
             Number::If(t, a, b) => truth(t) || number(a) || number(b),
             Number::Sum { count, value, .. } => number(count) || number(value),
+            Number::Applied(a) => a.args.iter().any(argument),
+            Number::Again(args) => args.iter().any(argument),
+        }
+    }
+    fn argument(a: &Argument) -> bool {
+        match a {
+            Argument::Number(n) => number(n),
+            Argument::Truth(t) => truth(t),
+            Argument::Value(v) => value(v),
         }
     }
     fn bytes(b: &Bytes) -> bool {
@@ -415,7 +527,11 @@ fn no_readable(at: Place, t: &Truth) -> Result<()> {
     }
     fn value(v: &Value) -> bool {
         match v {
-            Value::Param(_) | Value::Result | Value::Local(_) | Value::Held(..) => false,
+            Value::Param(_)
+            | Value::Result
+            | Value::Local(_)
+            | Value::Held(..)
+            | Value::Slot(_) => false,
             Value::Element(s, n) => bytes(s) || number(n),
             Value::Load(l) => value(&l.pointer),
             Value::Moved(v, n) => value(v) || number(n),
@@ -434,6 +550,8 @@ fn no_readable(at: Place, t: &Truth) -> Result<()> {
             Truth::Compare(_, a, b) => number(a) || number(b),
             Truth::Apart(a, b) => bytes(a) || bytes(b),
             Truth::Readable(..) => true,
+            Truth::Applied(a) => a.args.iter().any(argument),
+            Truth::Again(args) => args.iter().any(argument),
         }
     }
     match truth(t) {
@@ -561,6 +679,29 @@ impl Spot {
     }
 }
 
+/// Bytes of an object that a function may change.
+struct Changed {
+    param: usize,
+    from: u64,
+    to: u64,
+}
+
+impl Changed {
+    /// None if it is not part of what a reference refers to.
+    fn of(place: &Value, ty: &Type, package: &Package) -> Option<Changed> {
+        let (param, from) = match place {
+            Value::Param(i) => (*i, 0),
+            Value::Moved(base, by) => match (&**base, &**by) {
+                (Value::Param(i), Number::Constant(by)) => (*i, u64::try_from(by).ok()?),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let size = ty.size(package).unwrap_or(u64::MAX);
+        Some(Changed { param, from, to: from.saturating_add(size) })
+    }
+}
+
 impl Kind {
     fn describe(&self) -> String {
         match self {
@@ -602,20 +743,69 @@ impl<'s> Scope<'s> {
     }
 }
 
+/// A definition that uses itself, while its text is read.
+struct Filling {
+    name: String,
+    used: bool,
+    truth: bool,
+    /// How many sums this is inside of.
+    sums: u32,
+    /// In its line `decreases`.
+    measured: bool,
+}
+
+/// A definition that uses itself, by name and by when its sequences are looked at.
+type Filled<'d> = (&'d str, Vec<Moment>);
+
 struct Resolver<'a, 'd> {
     definitions: &'d Definitions<'a>,
     package: &'d Package,
     /// The definitions being filled in, to find circles.
     active: Vec<&'d str>,
+    /// How many definitions this is inside of.
+    level: u32,
+    /// Those that use themselves, and that this is inside of.
+    filling: Vec<Filling>,
+    /// Those that are done.
+    done: HashMap<Filled<'d>, (Arc<Recursive>, Size)>,
     /// How many sums have got a number so far.
     sums: u32,
     /// Which memory is looked at.
     when: Moment,
+    ruled: Rc<Ruled>,
 }
+
+/// Which `type` items are about each type of the package. Looking them up by
+/// name takes a while.
+type Ruled = OnceCell<HashMap<String, Vec<usize>>>;
 
 impl<'a: 'd, 'd> Resolver<'a, 'd> {
     fn new(definitions: &'d Definitions<'a>, package: &'d Package) -> Self {
-        Resolver { definitions, package, active: vec![], sums: 0, when: Moment::Before }
+        Resolver {
+            definitions,
+            package,
+            active: vec![],
+            level: 0,
+            filling: vec![],
+            done: HashMap::new(),
+            sums: 0,
+            when: Moment::Before,
+            ruled: Rc::default(),
+        }
+    }
+
+    /// The numbers of the items with rules for a type.
+    fn items_about(&self, ty: &str) -> &[usize] {
+        let find = || {
+            let mut found: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, t) in self.definitions.types.iter().enumerate() {
+                if let Ok(Ty::Record(name)) = self.named(t.at, &t.name) {
+                    found.entry(name).or_default().push(i);
+                }
+            }
+            found
+        };
+        self.ruled.get_or_init(find).get(ty).map_or(&[], Vec::as_slice)
     }
 
     // Contracts
@@ -771,9 +961,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             Type::Ptr => Some(None),
             Type::Rec(name) => {
                 let def = self.package.types.iter().find(|t| t.name == *name)?;
-                let ruled = self.definitions.types.iter().any(|t| {
-                    self.named(t.at, &t.name).is_ok_and(|ty| ty == Ty::Record(name.clone()))
-                });
+                let ruled = !self.items_about(name).is_empty();
                 let found = def.fields.iter().find_map(|f| self.unruled(&f.ty))?;
                 match found {
                     None if ruled => None,
@@ -791,7 +979,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         params: &[Given],
         names: &[String],
         returns: &Type,
-        changed: &[usize],
+        changed: &[Changed],
     ) -> Result<(Vec<Rule>, Vec<Rule>)> {
         let (mut given, mut kept) = (vec![], vec![]);
         for (i, (p, name)) in params.iter().zip(names).enumerate() {
@@ -801,27 +989,44 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 let Type::Rec(ty) = &refers.ty else { continue };
                 if what == Some(Referred::Object) {
                     let object = Kind::Object { name: ty.clone(), spot: spot(Moment::Before) };
-                    self.rules_of(ty, &object, name, &mut given)?;
+                    self.rules_of(ty, &object, name, None, &mut given)?;
                 }
-                if what == Some(Referred::Result) || changed.contains(&i) {
+                let here = changed.iter().filter(|c| c.param == i);
+                let parts: Vec<(u64, u64)> = here.map(|c| (c.from, c.to)).collect();
+                if what == Some(Referred::Result) || !parts.is_empty() {
                     let name = if what == Some(Referred::Result) { "the result" } else { name };
                     let object = Kind::Object { name: ty.clone(), spot: spot(Moment::After) };
-                    self.rules_of(ty, &object, name, &mut kept)?;
+                    let only = (what != Some(Referred::Result)).then_some(&parts[..]);
+                    self.rules_of(ty, &object, name, only, &mut kept)?;
                 }
             } else if let Type::Rec(ty) = p.ty {
                 let record = Kind::Record { name: ty.clone(), value: Value::Param(i) };
-                self.rules_of(ty, &record, name, &mut given)?;
+                self.rules_of(ty, &record, name, None, &mut given)?;
             }
         }
         if let Type::Rec(ty) = returns {
             let record = Kind::Record { name: ty.clone(), value: Value::Result };
-            self.rules_of(ty, &record, "the result", &mut kept)?;
+            self.rules_of(ty, &record, "the result", None, &mut kept)?;
         }
         Ok((given, kept))
     }
 
     /// Adds what the type of an object and those of its fields say about it.
-    fn rules_of(&mut self, ty: &str, it: &Kind, about: &str, all: &mut Vec<Rule>) -> Result<()> {
+    fn rules_of(
+        &mut self,
+        ty: &str,
+        it: &Kind,
+        about: &str,
+        only: Option<&[(u64, u64)]>,
+        all: &mut Vec<Rule>,
+    ) -> Result<()> {
+        if let (Kind::Object { spot, .. }, Some(parts)) = (it, only) {
+            let size = Type::Rec(ty.into()).size(self.package).unwrap_or(u64::MAX);
+            let end = spot.offset.saturating_add(size);
+            if !parts.iter().any(|(from, to)| *from < end && spot.offset < *to) {
+                return Ok(());
+            }
+        }
         let before = std::mem::replace(
             &mut self.when,
             match it {
@@ -831,11 +1036,8 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 _ => Moment::Before,
             },
         );
-        let types = self.definitions.types.clone();
-        for t in types {
-            if !self.named(t.at, &t.name).is_ok_and(|found| found == Ty::Record(ty.into())) {
-                continue;
-            }
+        for i in self.items_about(ty).to_vec() {
+            let t = self.definitions.types[i];
             let def = self.package.types.iter().find(|d| d.name == ty).expect("validated");
             let mut scope = Scope::default();
             for f in &def.fields {
@@ -854,7 +1056,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         for f in self.parts(ty) {
             if let Type::Rec(inner) = &f.ty {
                 let field = self.part(Place { line: 0, column: 0 }, it, &f.name)?;
-                self.rules_of(inner, &field, &format!("{about}.{}", f.name), all)?;
+                self.rules_of(inner, &field, &format!("{about}.{}", f.name), only, all)?;
             }
         }
         self.when = before;
@@ -927,7 +1129,13 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 Type::Bool => Kind::Truth(Truth::Of(value.into())),
                 Type::Bv(width) => Kind::Bits { width: *width, value },
                 Type::Int => Kind::Number(Number::Unbounded(value.into())),
-                Type::Ptr => Kind::Pointer(value),
+                Type::Ptr => match local_object(self.package, program, &v.name) {
+                    Some(name) => {
+                        let spot = Spot { pointer: value, offset: 0, when: Moment::After };
+                        Kind::Object { name, spot }
+                    }
+                    None => Kind::Pointer(value),
+                },
                 _ => continue,
             };
             scope.names.push((name, Typed { kind, size: ONE }));
@@ -963,9 +1171,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         let mut changed = vec![];
         for e in &c.changes {
             let (value, ty) = self.changed(e, &scope)?;
-            if let Value::Param(i) = value {
-                changed.push(i);
-            }
+            changed.extend(Changed::of(&value, &ty, self.package));
             changes.push((value, ty));
         }
         let mut scope_after = self.afterwards(&scope, c, params)?;
@@ -1424,7 +1630,31 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         Ok((found, inside(&[value.size, n], 0)))
     }
 
-    /// `memory(p, n)`, `readable(p, n)`, `apart(p, n, q, m)` and `size(data)`.
+    /// The bytes that an object in memory takes up.
+    fn occupied(&mut self, object: &Expr, scope: &Scope) -> Result<Bytes> {
+        let value = self.expr(object, scope)?;
+        let Kind::Object { name, spot } = &value.kind else {
+            let shown = value.kind.describe();
+            return error(
+                object.at,
+                match value.kind {
+                    Kind::Record { .. } => "this object is not in memory".into(),
+                    Kind::Pointer(_) => "this is a pointer: `apart` also needs to know how many \
+                                         bytes there are, as in `apart(p, m, q, n)`"
+                        .into(),
+                    _ => format!("this has to be an object, but is {shown}"),
+                },
+            );
+        };
+        let Some(size) = Type::Rec(name.clone()).size(self.package) else {
+            return error(object.at, "how many bytes this object takes up is not known");
+        };
+        let size = Number::Constant(size.into());
+        Ok(Bytes { pointer: spot.address(), size, when: spot.when })
+    }
+
+    /// `memory(p, n)`, `readable(p, n)`, `apart(p, n, q, m)`, `apart(a, b)` and
+    /// `size(data)`.
     fn built_in(
         &mut self,
         at: Place,
@@ -1452,8 +1682,15 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 let kind = Kind::Truth(Truth::Apart(a.into(), b.into()));
                 Typed { kind, size: inside(&[m, n], 0) }
             }
+            ("apart", [a, b]) => {
+                let (a, b) = (self.occupied(a, scope)?, self.occupied(b, scope)?);
+                Typed { kind: Kind::Truth(Truth::Apart(a.into(), b.into())), size: ONE }
+            }
             ("apart", _) => {
-                return error(at, "`apart` takes two pairs of a pointer and a number of bytes");
+                return error(
+                    at,
+                    "`apart` takes two objects, or two pairs of a pointer and a number of bytes",
+                );
             }
             ("size", _) => return error(at, "`size` takes one sequence"),
             ("memory" | "readable", _) => {
@@ -1492,7 +1729,15 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             Typed { kind: Kind::Number(value), size },
             self.definitions,
         )?;
-        let (value, o) = self.number(&sum.value, &inner)?;
+        let inside_of = |all: &mut Vec<Filling>, by: i32| {
+            if let Some(f) = all.last_mut() {
+                f.sums = f.sums.saturating_add_signed(by);
+            }
+        };
+        inside_of(&mut self.filling, 1);
+        let value = self.number(&sum.value, &inner);
+        inside_of(&mut self.filling, -1);
+        let (value, o) = value?;
         let kind = Number::Sum { name, count: count.into(), value: value.into() };
         Ok(Typed {
             kind: Kind::Number(kind),
@@ -1631,11 +1876,18 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 format!("`{}` takes {} values, not {}", d.name, d.params.len(), args.len());
             return error(at, message);
         }
+        if d.decreases.is_some() {
+            return self.apply_recursive(at, d, args);
+        }
         if self.active.contains(&d.name.as_str()) {
-            return error(at, format!("the definition of `{}` leads back to itself", d.name));
+            let hint = match self.active.last() == Some(&d.name.as_str()) {
+                true => "; if it gets closer to an end each time, say how with `decreases …`",
+                false => "",
+            };
+            return error(at, format!("the definition of `{}` leads back to itself{hint}", d.name));
         }
         // Each level of definitions uses some of the stack.
-        if self.active.len() as u32 >= limits::NESTING {
+        if self.level >= limits::NESTING {
             return error(at, "definitions are nested too deeply");
         }
         let mut scope = Scope::default();
@@ -1643,13 +1895,194 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             scope.add(p.at, &p.name, self.convert(at, value, p)?, self.definitions)?;
         }
         self.active.push(&d.name);
+        self.level += 1;
         let result = self.expr(&d.value, &scope);
+        self.level -= 1;
         self.active.pop();
         // Its own text may be in another chapter, so the place is given here.
         result.or_else(|e| match e.at == at {
             true => Err(e),
             false => error(at, format!("in the definition of `{}`, {}", d.name, e.message)),
         })
+    }
+
+    /// A definition that uses itself is not filled in.
+    fn apply_recursive(
+        &mut self,
+        at: Place,
+        d: &'a Define,
+        args: Vec<(Place, Typed)>,
+    ) -> Result<Typed> {
+        let own = self.filling.iter().position(|f| f.name == d.name);
+        if own.is_some_and(|n| n + 1 < self.filling.len()) {
+            return error(at, format!("the definition of `{}` leads back to itself", d.name));
+        }
+        if let Some(f) = self.filling.last_mut().filter(|_| own.is_some()) {
+            if f.measured {
+                return error(at, "`decreases` cannot use the definition itself");
+            }
+            if f.sums > 0 {
+                return error(at, format!("`{}` cannot use itself in a sum yet", d.name));
+            }
+            f.used = true;
+        }
+        let (mut given, mut moments, mut sizes) = (vec![], vec![], vec![]);
+        let mut slot = 0;
+        for (p, (at, value)) in d.params.iter().zip(args) {
+            let value = self.convert(at, value, p)?;
+            sizes.push(value.size);
+            slot += 1;
+            given.push(match value.kind {
+                Kind::Number(n) => Argument::Number(n),
+                Kind::Truth(t) => Argument::Truth(t),
+                Kind::Fixed { value, .. } => Argument::Value(value),
+                Kind::Sequence(bytes) => {
+                    slot += 1;
+                    if own.is_none() {
+                        moments.push(bytes.when);
+                        given.push(Argument::Value(bytes.pointer.clone()));
+                        given.push(Argument::Number(bytes.size.clone()));
+                    } else if bytes.pointer != Value::Slot(slot - 2) {
+                        let message = format!(
+                            "where `{}` uses itself, it has to pass on `{}` as it is",
+                            d.name, p.name
+                        );
+                        return error(at, message);
+                    }
+                    continue;
+                }
+                // Such a parameter is refused where it is defined.
+                _ => return self.recursive(d, moments).and(error(at, "this cannot be passed on")),
+            });
+        }
+        // What it can be is not known, so a wide number.
+        let truth = |truth, a, b, size| Typed {
+            kind: if truth { Kind::Truth(a) } else { Kind::Number(b) },
+            size: inside(size, 128),
+        };
+        if own.is_some() {
+            let given = Arc::new(given);
+            let f = self.filling.last().expect("it is the last one");
+            return Ok(truth(f.truth, Truth::Again(given.clone()), Number::Again(given), &sizes));
+        }
+        let (of, size) = self.recursive(d, moments).or_else(|e| match e.at == at {
+            true => Err(e),
+            false => error(at, format!("in the definition of `{}`, {}", d.name, e.message)),
+        })?;
+        sizes.push(size);
+        let is_truth = matches!(of.body, Body::Truth(_));
+        let it = Arc::new(Applied { of, args: given });
+        Ok(truth(is_truth, Truth::Applied(it.clone()), Number::Applied(it), &sizes))
+    }
+
+    /// Reads a definition that uses itself.
+    fn recursive(&mut self, d: &'a Define, moments: Vec<Moment>) -> Result<(Arc<Recursive>, Size)> {
+        let key = (d.name.as_str(), moments);
+        if let Some(done) = self.done.get(&key) {
+            return Ok(done.clone());
+        }
+        if self.level >= limits::NESTING {
+            return error(d.at, "definitions are nested too deeply");
+        }
+        let (mut scope, mut slots) = (Scope::default(), vec![]);
+        let mut when = key.1.iter().copied();
+        for p in &d.params {
+            let ty = self.written(p)?;
+            let value = Value::Slot(slots.len());
+            let kind = match &ty {
+                Ty::Sequence => {
+                    let when = when.next().expect("one for each sequence");
+                    slots.extend([Slot::Pointer(when), Slot::Size]);
+                    let size = Number::Unbounded(Value::Slot(slots.len() - 1).into());
+                    Kind::Sequence(Bytes { pointer: value, size, when }.into())
+                }
+                Ty::Number | Ty::Bool | Ty::Fixed { .. } => {
+                    slots.push(match ty {
+                        Ty::Number => Slot::Number,
+                        Ty::Bool => Slot::Truth,
+                        Ty::Fixed { width, .. } => Slot::Fixed(width),
+                        _ => unreachable!("see above"),
+                    });
+                    self.typed(value, &ty).kind
+                }
+                _ => {
+                    let message = format!(
+                        "`{}` uses itself, so it can only be given numbers, truth values and \
+                         sequences",
+                        d.name
+                    );
+                    return error(p.at, message);
+                }
+            };
+            let size = Size { bits: 128, ..ONE };
+            scope.add(p.at, &p.name, Typed { kind, size }, self.definitions)?;
+        }
+        let truth = self.says_truth(&d.value, d, 100) == Some(true);
+        let new = Filling { name: d.name.clone(), used: false, truth, sums: 0, measured: true };
+        self.filling.push(new);
+        // Definitions that it uses may well use it in turn, but only once.
+        let active = std::mem::take(&mut self.active);
+        self.level += 1;
+        let read = self.recursive_parts(d, &scope);
+        self.level -= 1;
+        self.active = active;
+        let used = self.filling.pop().expect("just added").used;
+        let (decreases, body, size) = read?;
+        if !used {
+            let message = format!("`{}` does not use itself, so nothing `decreases`", d.name);
+            return error(d.at, message);
+        }
+        let done = (
+            Arc::new(Recursive { name: d.name.clone(), slots, decreases, body, depth: size.depth }),
+            size,
+        );
+        self.done.insert(key, done.clone());
+        Ok(done)
+    }
+
+    fn recursive_parts(&mut self, d: &'a Define, scope: &Scope) -> Result<(Number, Body, Size)> {
+        let measure = d.decreases.as_ref().expect("it uses itself");
+        let (decreases, m) = self.number(measure, scope)?;
+        let f = self.filling.last_mut().expect("just added");
+        f.measured = false;
+        let (body, n) = match f.truth {
+            true => {
+                let (truth, size) = self.sized_truth(&d.value, scope)?;
+                (Body::Truth(truth), size)
+            }
+            false => {
+                let (number, size) = self.number(&d.value, scope)?;
+                (Body::Number(number), size)
+            }
+        };
+        Ok((decreases, body, inside(&[m, n], 0)))
+    }
+
+    /// Whether a definition that uses itself is true or false, as far as its
+    /// form shows. Where it uses itself, nothing can be seen.
+    fn says_truth(&self, e: &Expr, of: &Define, left: u32) -> Option<bool> {
+        let left = left.checked_sub(1)?;
+        match &e.kind {
+            ExprKind::Bool(_)
+            | ExprKind::Not(_)
+            | ExprKind::And(..)
+            | ExprKind::Or(..)
+            | ExprKind::Compare(..) => Some(true),
+            ExprKind::If(_, a, b) => {
+                self.says_truth(a, of, left / 2).or_else(|| self.says_truth(b, of, left / 2))
+            }
+            ExprKind::Call(name, _) | ExprKind::Name(name) => {
+                if let Some(p) = of.params.iter().find(|p| p.name == *name) {
+                    return Some(p.ty.trim() == "bool");
+                }
+                match self.definitions.get(name) {
+                    Some(d) if d.name == of.name => None,
+                    Some(d) => self.says_truth(&d.value, d, left),
+                    None => Some(false),
+                }
+            }
+            _ => Some(false),
+        }
     }
 
     fn comparisons(

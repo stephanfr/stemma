@@ -83,6 +83,10 @@ fn limits_give_unknown_or_unsupported() {
     assert_eq!(report(&package, "fixed.inline", &small).verdict, Verdict::Unsupported);
 
     let limits = Limits { time: Duration::from_millis(1), ..Limits::default() };
+    // This function has no contract, and no time.
+    let brief = Options { alone: Duration::ZERO, ..Options::default() };
+    assert_ne!(report(&package, "fixed.inline", &brief).verdict, Verdict::Proved);
+
     let hurried = Options { limits, ..Options::default() };
     let report = report(&package, "hard.factor", &hurried);
     assert_eq!(report.verdict, Verdict::Unknown, "{report:?}");

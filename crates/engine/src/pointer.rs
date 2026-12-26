@@ -84,6 +84,20 @@ impl Pointer {
         pointer
     }
 
+    /// Anywhere in one of these, or outside of it.
+    pub fn into_one_of(name: &str, bases: &[Base], symbols: &Symbols) -> Pointer {
+        let mut others = Bool::from_bool(true);
+        let mut ways = vec![];
+        for (n, base) in bases.iter().enumerate() {
+            let here = Bool::fresh_const(name);
+            let last = n + 1 == bases.len();
+            let when = if last { others.clone() } else { and(&others, &here) };
+            others = and(&others, &here.not());
+            ways.push(Way { when, base: base.clone(), offset: symbols.nat(name, 64) });
+        }
+        Pointer { ways }
+    }
+
     /// Whether it may lead to memory that the program did not make.
     pub fn is_given(&self) -> bool {
         self.ways.iter().any(|way| matches!(way.base, Base::Given(_)))
@@ -98,7 +112,7 @@ impl Pointer {
                     (a, b) if a == b => Bool::from_bool(true),
                     _ => continue,
                 };
-                let offset = a.offset.value.eq(&b.offset.value);
+                let offset = a.offset.equals(&b.offset);
                 same.push(Bool::and(&[&a.when, &b.when, &one_region, &offset]));
             }
         }
@@ -137,6 +151,27 @@ impl Pointer {
             way.offset = sum;
         }
         moved
+    }
+
+    /// With a way for each place in the program's own memory, if there are only
+    /// a few: such places have to be constant.
+    pub fn spread(&self) -> Pointer {
+        let mut ways = vec![];
+        for (n, way) in self.ways.iter().enumerate() {
+            let (offset, left) = (&way.offset, self.ways.len() - n - 1);
+            let room = ways.len() + offset.few.len() + left <= whole::FEW;
+            let own = matches!(way.base, Base::Own(_)) && offset.known.is_none();
+            if !own || offset.few.is_empty() || !room {
+                ways.push(way.clone());
+                continue;
+            }
+            ways.extend(offset.few.iter().map(|(when, n)| Way {
+                when: and(&way.when, when),
+                base: way.base.clone(),
+                offset: Nat::constant(offset.width, n),
+            }));
+        }
+        Pointer { ways }
     }
 
     /// One number for all ways, given one for each.
@@ -197,6 +232,14 @@ pub fn aligned(region: &Region, offset: &Nat, by: &Int) -> Bool {
         && region.align.is_multiple_of(n)
     {
         return Bool::from_bool(at % n == BigUint::ZERO);
+    }
+    if let Some(n) = by.as_u64()
+        && n.is_power_of_two()
+        && region.align.is_multiple_of(n)
+        && region.align > 0
+        && offset.ends_like(&region.start, n.trailing_zeros())
+    {
+        return Bool::from_bool(true);
     }
     ((&region.address + &offset.value).modulo(power(64))).modulo(by).eq(Int::from_i64(0))
 }

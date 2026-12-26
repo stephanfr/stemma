@@ -7,7 +7,7 @@ use stemma_store::{Hash, Role, Store};
 use uuid::Uuid;
 
 pub const W: &str = "tcp";
-pub const TEXT: &str = include_str!("../../../../docs/chapters/sequence-numbers.md");
+pub const TEXT: &str = include_str!("chapter.md");
 
 /// One user for each role, and one who is no member.
 pub struct People {

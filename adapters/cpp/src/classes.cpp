@@ -40,6 +40,60 @@ bool in_registers(clang::QualType type, const llvm::Type &compiled,
          (small->fields.size() == 1 && small->fields[0].pointer);
 }
 
+/// Whether it passes any other class in registers.
+bool is_carried(clang::QualType type, const llvm::Type &compiled,
+                bool must_have_value, const clang::ASTContext &context) {
+  const auto *record = type.getCanonicalType()->getAsCXXRecordDecl();
+  return context.getTargetInfo().getTriple().isAArch64() &&
+         context.getTargetInfo().isLittleEndian() && !must_have_value &&
+         record && record->canPassInRegisters() &&
+         !type.isVolatileQualified() && !compiled.isPointerTy() &&
+         context.getTypeSize(type) <= carried(compiled);
+}
+
+/// Adds the fields of a class that starts so many bits after the whole one.
+/// Returns false if it holds anything else.
+bool add_fields(const clang::CXXRecordDecl *record, unsigned start,
+                const std::vector<SmallClass::Within> &within,
+                const clang::ASTContext &context, SmallClass &result) {
+  record = record ? record->getDefinition() : nullptr;
+  if (!record || record->isInvalidDecl() || record->isUnion() ||
+      record->isLambda() || record->getNumBases() || record->isDynamicClass() ||
+      !record->isTriviallyCopyable() || record->field_empty())
+    return false;
+  const clang::ASTRecordLayout &layout = context.getASTRecordLayout(record);
+  for (const clang::FieldDecl *field : record->fields()) {
+    const clang::QualType held = field->getType().getCanonicalType();
+    if (held.isVolatileQualified() || field->isBitField() ||
+        field->getName().empty())
+      return false;
+    const unsigned offset =
+        start +
+        static_cast<unsigned>(layout.getFieldOffset(field->getFieldIndex()));
+    if (const auto *inner = held->getAsCXXRecordDecl()) {
+      std::vector<SmallClass::Within> path = within;
+      path.push_back({field->getName().str(), inner->getDefinition(), ""});
+      if (!add_fields(inner, offset, path, context, result))
+        return false;
+      continue;
+    }
+    const auto *builtin = held->getAs<clang::BuiltinType>();
+    const auto *named = held->getAsEnumDecl();
+    const bool pointer = held->isPointerType() || held->isReferenceType();
+    // Without a fixed type, not every pattern of bits is an enumeration's.
+    if (!pointer && !(builtin && builtin->isInteger()) &&
+        !(named && named->isFixed() &&
+          !named->getIntegerType()->isBooleanType()))
+      return false;
+    result.fields.push_back(
+        {field->getName().str(), offset,
+         pointer ? register_width
+                 : static_cast<unsigned>(context.getTypeSize(held)),
+         pointer, held->isBooleanType(), field->getType(), within});
+  }
+  return true;
+}
+
 } // namespace
 
 std::optional<SmallClass> small_class(clang::QualType type,
@@ -47,36 +101,27 @@ std::optional<SmallClass> small_class(clang::QualType type,
   const auto *record =
       type.isNull() ? nullptr : type.getCanonicalType()->getAsCXXRecordDecl();
   record = record ? record->getDefinition() : nullptr;
-  if (!record || record->isInvalidDecl() || record->isUnion() ||
-      record->isLambda() || record->getNumBases() || record->isDynamicClass() ||
-      type.isVolatileQualified() || !record->isTriviallyCopyable() ||
+  if (!record || record->isInvalidDecl() || type.isVolatileQualified() ||
       !record->canPassInRegisters())
     return std::nullopt;
-  const clang::ASTRecordLayout &layout = context.getASTRecordLayout(record);
-  SmallClass result;
-  const auto size = 8 * layout.getSize().getQuantity();
+  const auto size =
+      8 * context.getASTRecordLayout(record).getSize().getQuantity();
   if (size > 2 * register_width)
     return std::nullopt;
+  SmallClass result;
   result.size = static_cast<unsigned>(size);
-  for (const clang::FieldDecl *field : record->fields()) {
-    const clang::QualType held = field->getType().getCanonicalType();
-    const auto *builtin = held->getAs<clang::BuiltinType>();
-    const bool pointer = held->isPointerType() || held->isReferenceType();
-    // Not every pattern of bits is a `bool`.
-    if (!(pointer || (builtin && builtin->isInteger())) ||
-        held->isBooleanType() || held.isVolatileQualified() ||
-        field->isBitField() || field->getName().empty())
-      return std::nullopt;
-    result.fields.push_back(
-        {field->getName().str(),
-         static_cast<unsigned>(layout.getFieldOffset(field->getFieldIndex())),
-         pointer ? register_width
-                 : static_cast<unsigned>(context.getTypeSize(held)),
-         pointer});
-  }
-  if (result.fields.empty())
+  if (!add_fields(record, 0, {}, context, result))
     return std::nullopt;
   return result;
+}
+
+ClassSize size_of(clang::QualType type, const clang::ASTContext &context) {
+  const auto bytes = [](clang::CharUnits n) {
+    return static_cast<uint64_t>(n.getQuantity());
+  };
+  return {bytes(context.getTypeSizeInChars(type)),
+          bytes(context.getTypeInfoDataSizeInChars(type).Width),
+          bytes(context.getTypeAlignInChars(type))};
 }
 
 Passing passing(const clang::FunctionDecl &declared,
@@ -86,6 +131,10 @@ Passing passing(const clang::FunctionDecl &declared,
   if (in_registers(declared.getReturnType(), *compiled.getReturnType(),
                    compiled.hasRetAttribute(llvm::Attribute::NoUndef), context))
     result.result = declared.getReturnType();
+  else if (is_carried(declared.getReturnType(), *compiled.getReturnType(),
+                      compiled.hasRetAttribute(llvm::Attribute::NoUndef),
+                      context))
+    result.carried_result = declared.getReturnType();
 
   const unsigned first =
       compiled.arg_size() && compiled.getArg(0)->hasStructRetAttr();
@@ -110,11 +159,18 @@ Passing passing(const clang::FunctionDecl &declared,
     const llvm::Argument &arg = *compiled.getArg(i + hidden + first);
     Passing::Parameter passed{param.getName().str(), std::nullopt, false};
     if (in_registers(param.getType(), *arg.getType(),
-                     arg.hasAttribute(llvm::Attribute::NoUndef), context))
+                     arg.hasAttribute(llvm::Attribute::NoUndef), context)) {
       passed.small = param.getType();
-    else
-      passed.in_memory =
-          param.getType()->isRecordType() && arg.getType()->isPointerTy();
+    } else if (param.getType()->isRecordType() &&
+               arg.getType()->isPointerTy()) {
+      passed.in_memory = true;
+      passed.object = param.getType();
+    } else if (is_carried(param.getType(), *arg.getType(),
+                          arg.hasAttribute(llvm::Attribute::NoUndef),
+                          context)) {
+      passed.carried = true;
+      passed.object = param.getType();
+    }
     if (const auto *reference =
             param.getType()->getAs<clang::ReferenceType>()) {
       const clang::QualType object = reference->getPointeeType();

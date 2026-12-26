@@ -10,16 +10,18 @@ pub enum Item {
     Contract(Contract),
     Loop(Loop),
     Type(Type),
+    Requirement(Requirement),
 }
 
 impl Item {
-    /// For a loop, that of its function.
+    /// For a loop, that of its function. For a requirement, where it is from.
     pub fn name(&self) -> &str {
         match self {
             Item::Define(d) => &d.name,
             Item::Contract(c) => &c.function,
             Item::Loop(l) => &l.function,
             Item::Type(t) => &t.name,
+            Item::Requirement(r) => &r.name,
         }
     }
 
@@ -29,6 +31,7 @@ impl Item {
             Item::Contract(c) => c.at,
             Item::Loop(l) => l.at,
             Item::Type(t) => t.at,
+            Item::Requirement(r) => r.at,
         }
     }
 }
@@ -48,6 +51,9 @@ pub struct Define {
     pub name: String,
     pub params: Vec<Param>,
     pub value: Expr,
+    /// For one that uses itself: a number that gets smaller each time, and is
+    /// never negative when it does.
+    pub decreases: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +90,31 @@ pub struct Type {
     pub at: Place,
     pub name: String,
     pub always: Vec<Expr>,
+}
+
+/// Something that another document asks for, such as a standard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requirement {
+    pub at: Place,
+    /// The document and the place in it.
+    pub name: String,
+    pub says: String,
+    pub met: Met,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Met {
+    /// The contracts of these functions say it together.
+    By(Vec<String>),
+    /// On purpose, for this reason.
+    Not(String),
+}
+
+impl Requirement {
+    /// Whether the contract of this function is one of those that meet it.
+    pub fn names(&self, function: &str) -> bool {
+        matches!(&self.met, Met::By(all) if all.iter().any(|name| name == function))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +271,8 @@ impl Item {
                 l.keeps.iter().for_each(|e| e.uses(&mut names));
             }
             Item::Type(t) => t.always.iter().for_each(|e| e.uses(&mut names)),
+            // It names functions, not definitions.
+            Item::Requirement(_) => {}
         }
         names
     }
@@ -249,6 +282,7 @@ impl Define {
     pub fn uses(&self) -> Vec<(&str, usize)> {
         let mut names = vec![];
         self.value.uses(&mut names);
+        self.decreases.iter().for_each(|e| e.uses(&mut names));
         names
     }
 }

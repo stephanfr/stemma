@@ -4,21 +4,24 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::ast::{ByteOrder, Package, Referred, Refers, Type};
 use stemma_solver::z3::Model;
 use stemma_solver::z3::ast::{BV, Bool, Int};
 use stemma_solver::{Answer, Query};
-use stemma_spec::Place;
 use stemma_spec::checked::{
-    Bytes, Comparison, Contract, Load, Loop, Moment, Number, Outcome, Rule, Truth, Value as Expr,
+    Argument, Body, Bytes, Comparison, Contract, Load, Loop, Moment, Number, Outcome, Recursive,
+    Rule, Slot, Truth, Value as Expr,
 };
+use stemma_spec::{Place, limits};
 
 use crate::check::Options;
 use crate::encode::{self, Encoded, Term, bv};
 use crate::memory::{Memory, Own};
 use crate::pointer;
+use crate::recursive::{self, Frame};
 use crate::store::Store;
 use crate::symbols::{Known, Symbols};
 use crate::value::{self, Pointer, Value, signed};
@@ -36,6 +39,9 @@ pub struct Contracts<'a> {
     pub unclear: HashMap<&'a str, &'a str>,
     /// By the program and the loop's ID there.
     pub loops: HashMap<(&'a str, &'a str), &'a Loop>,
+    /// What the rules of the types say about each object of a type. A loop is
+    /// tried with these, and they are proved of it each time.
+    pub objects: HashMap<&'a str, &'a [stemma_spec::checked::Rule]>,
 }
 
 impl<'a> Contracts<'a> {
@@ -54,6 +60,7 @@ impl<'a> Contracts<'a> {
         let mut all = functions.collect::<Contracts>();
         all = all.with_loops(set.loops.iter().map(|(_, l)| l));
         all.valid = set.valid.iter().map(|c| (c.instance.as_str(), c)).collect();
+        all.objects = set.objects.iter().map(|(ty, r)| (ty.as_str(), &r[..])).collect();
         all.unclear = set.unclear.iter().map(|(i, r)| (i.as_str(), r.as_str())).collect();
         all
     }
@@ -101,6 +108,12 @@ pub(crate) struct Scope<'a> {
     places: RefCell<Vec<(u32, Int)>>,
     /// What has to be there for the condition to have a meaning.
     needs: RefCell<Vec<Bool>>,
+    /// The conditions under which what is read now matters.
+    pub path: RefCell<Vec<Bool>>,
+    /// Definitions that use themselves, and that this is inside of.
+    pub frames: RefCell<Vec<Frame>>,
+    /// Where such a one uses itself, if only that is asked for.
+    pub calls: Option<&'a RefCell<Vec<(Bool, Frame)>>>,
 }
 
 /// A number as the solver sees it: with a sign and enough bits for every value
@@ -156,7 +169,9 @@ fn never_negative(n: &Number) -> bool {
         }
         Number::Divide(a, by) => never_negative(a) && by.sign() == Sign::Plus,
         Number::Sum { value, .. } => never_negative(value),
-        Number::Unbounded(_) | Number::Subtract(..) => false,
+        Number::Unbounded(_) | Number::Subtract(..) | Number::Applied(_) | Number::Again(_) => {
+            false
+        }
     }
 }
 
@@ -171,6 +186,9 @@ impl<'a> Scope<'a> {
             after: &symbols.empty,
             places: RefCell::default(),
             needs: RefCell::default(),
+            path: RefCell::default(),
+            frames: RefCell::default(),
+            calls: None,
         }
     }
 
@@ -178,7 +196,7 @@ impl<'a> Scope<'a> {
         Scope { before, after, ..self }
     }
 
-    fn memory(&self, when: Moment) -> &'a Memory {
+    pub fn memory(&self, when: Moment) -> &'a Memory {
         match when {
             Moment::Before => self.before,
             Moment::After => self.after,
@@ -186,7 +204,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Finds something out, and what has to be there for it.
-    fn apart<T>(&self, find: impl FnOnce() -> Encoded<T>) -> Encoded<(T, Bool)> {
+    pub fn apart<T>(&self, find: impl FnOnce() -> Encoded<T>) -> Encoded<(T, Bool)> {
         let outer = self.needs.take();
         let found = find();
         let needs = self.needs.replace(outer);
@@ -212,6 +230,14 @@ impl<'a> Scope<'a> {
         Ok(if needs.as_bool() == Some(true) { same } else { Bool::and(&[&needs, &same]) })
     }
 
+    /// Reads something that only matters under a condition.
+    fn under<T>(&self, condition: Bool, read: impl FnOnce() -> T) -> T {
+        self.path.borrow_mut().push(condition);
+        let found = read();
+        self.path.borrow_mut().pop();
+        found
+    }
+
     /// One of two, of which only that one has to be there.
     fn one_of<T>(
         &self,
@@ -219,7 +245,8 @@ impl<'a> Scope<'a> {
         a: impl FnOnce() -> Encoded<T>,
         b: impl FnOnce() -> Encoded<T>,
     ) -> Encoded<(T, T)> {
-        let ((a, m), (b, n)) = (self.apart(a)?, self.apart(b)?);
+        let (a, m) = self.under(condition.clone(), || self.apart(a))?;
+        let (b, n) = self.under(condition.not(), || self.apart(b))?;
         self.need(if m == n { m } else { condition.ite(&m, &n) });
         Ok((a, b))
     }
@@ -316,10 +343,16 @@ impl<'a> Scope<'a> {
                     self.symbols.sum(&count, &general, depth, never_negative(value), &term)?;
                 Numeral::Unbounded(sum)
             }
+            Number::Applied(it) => {
+                Numeral::Unbounded(self.applied(it)?.as_int().expect("a number"))
+            }
+            Number::Again(args) => {
+                Numeral::Unbounded(self.again(args)?.as_int().expect("a number"))
+            }
         })
     }
 
-    fn integer(&self, n: &Number) -> Encoded<Int> {
+    pub fn integer(&self, n: &Number) -> Encoded<Int> {
         Ok(self.number(n)?.unbounded())
     }
 
@@ -337,6 +370,7 @@ impl<'a> Scope<'a> {
         Ok(match v {
             Expr::Param(i) => self.args[*i].clone(),
             Expr::Result => self.result.expect("resolved").clone(),
+            Expr::Slot(n) => self.frames.borrow().last().expect("resolved").slots[*n].clone(),
             Expr::Local(_) | Expr::Held(..) => self.inside.expect("resolved")(v)?,
             Expr::Element(sequence, place) => {
                 Term::Nat(Nat::new(8, self.element(sequence, place)?))
@@ -395,7 +429,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn holds(&self, t: &Truth) -> Encoded<Bool> {
+    pub fn holds(&self, t: &Truth) -> Encoded<Bool> {
         Ok(match t {
             Truth::Constant(b) => Bool::from_bool(*b),
             Truth::Of(v) => self.value(v)?.bool(),
@@ -403,13 +437,13 @@ impl<'a> Scope<'a> {
             // What comes second only has to be there if it matters.
             Truth::And(a, b) => {
                 let a = self.holds(a)?;
-                let (b, needs) = self.apart(|| self.holds(b))?;
+                let (b, needs) = self.under(a.clone(), || self.apart(|| self.holds(b)))?;
                 self.guarded(&a, needs);
                 Bool::and(&[a, b])
             }
             Truth::Or(a, b) => {
                 let a = self.holds(a)?;
-                let (b, needs) = self.apart(|| self.holds(b))?;
+                let (b, needs) = self.under(a.not(), || self.apart(|| self.holds(b)))?;
                 self.guarded(&a.not(), needs);
                 Bool::or(&[a, b])
             }
@@ -451,6 +485,8 @@ impl<'a> Scope<'a> {
                 let other = p.region().eq(q.region()).not();
                 Bool::or(&[&other, &m.le(0), &n.le(0), &(&x + &m).le(&y), &(&y + &n).le(&x)])
             }
+            Truth::Applied(it) => self.applied(it)?.as_bool().expect("a truth value"),
+            Truth::Again(args) => self.again(args)?.as_bool().expect("a truth value"),
         })
     }
 
@@ -489,8 +525,12 @@ pub(crate) fn arguments<'p>(
             continue;
         }
         let parts = parts(symbols.package, &refers.ty);
-        let known =
-            Known { room: size, align, filled: parts.iter().map(|p| (p.offset, p.size)).collect() };
+        let known = Known {
+            room: size,
+            align,
+            filled: parts.iter().map(|p| (p.offset, p.size)).collect(),
+            ..Known::default()
+        };
         let region = symbols.region_of(name, known);
         for part in parts.iter().filter(|p| p.ty == Type::Bool) {
             let at = region.start.plus(&part.offset.into());
@@ -596,12 +636,19 @@ pub(crate) struct Given<'a> {
     pub before: &'a Store,
     pub after: &'a Store,
     places: RefCell<Vec<(u32, BigInt)>>,
-    /// Terms of sums that may still be added up.
+    /// Terms of sums that may still be added up, and uses of definitions by
+    /// themselves.
     left: Cell<u64>,
+    /// Definitions that use themselves, with what they were given.
+    frames: RefCell<Vec<(Arc<Recursive>, Vec<Value>)>>,
 }
 
 /// Fails if it takes too long, or if something is not there: see [`missing`].
 pub(crate) type Computed<T> = Result<T, String>;
+
+/// How deep definitions that use themselves may get on the way to an answer,
+/// in expressions inside of expressions. Each takes some of the stack.
+pub(crate) const DEEPEST: u32 = 800;
 
 const NO_BYTE: &str = "it is about a byte that is not there";
 const NO_VALUE: &str = "it is about a field without a value";
@@ -616,7 +663,8 @@ impl<'a> Given<'a> {
     pub fn new(args: &'a [Value], before: &'a Store, after: &'a Store) -> Self {
         let left = Cell::new(1 << 20);
         let places = RefCell::default();
-        Given { args, result: None, inside: None, before, after, places, left }
+        let frames = RefCell::default();
+        Given { args, result: None, inside: None, before, after, places, left, frames }
     }
 
     fn store(&self, when: Moment) -> &'a Store {
@@ -673,12 +721,67 @@ impl<'a> Given<'a> {
                 }
                 sum
             }
+            Number::Applied(_) | Number::Again(_) => match self.applied(match n {
+                Number::Applied(it) => Ok((&it.of, &it.args)),
+                Number::Again(args) => Err(&**args),
+                _ => unreachable!("see above"),
+            })? {
+                Value::Int(i) => i,
+                _ => unreachable!("resolved"),
+            },
         })
+    }
+
+    fn given(&self, arg: &Argument) -> Computed<Value> {
+        Ok(match arg {
+            Argument::Number(n) => Value::Int(self.count(n)?),
+            Argument::Truth(t) => Value::Bool(self.holds(t)?),
+            Argument::Value(v) => self.compute(v)?,
+        })
+    }
+
+    /// A definition that uses itself, or the one that is being computed with
+    /// something else.
+    fn applied(
+        &self,
+        it: Result<(&Arc<Recursive>, &Vec<Argument>), &[Argument]>,
+    ) -> Computed<Value> {
+        let args = it.map_or_else(|args| args, |(_, args)| args);
+        let args = args.iter().map(|a| self.given(a)).collect::<Computed<Vec<_>>>()?;
+        let (of, slots) = match it {
+            Ok((of, _)) => (of.clone(), args),
+            Err(_) => {
+                let frames = self.frames.borrow();
+                let (of, old) = frames.last().expect("resolved");
+                let mut args = args.into_iter();
+                let slots = of.slots.iter().zip(old).map(|(slot, old)| match slot {
+                    Slot::Pointer(_) | Slot::Size => old.clone(),
+                    _ => args.next().expect("resolved"),
+                });
+                (of.clone(), slots.collect())
+            }
+        };
+        let deep = self.frames.borrow().iter().map(|(of, _)| of.depth).sum::<u32>();
+        let left = self.left.get().checked_sub(1).filter(|_| deep < DEEPEST);
+        let long = || format!("the definition `{}` uses itself too often to be computed", of.name);
+        self.left.set(left.ok_or_else(long)?);
+        self.frames.borrow_mut().push((of.clone(), slots));
+        let found = match &of.body {
+            Body::Number(n) => self.count(n).map(Value::Int),
+            Body::Truth(t) => self.holds(t).map(Value::Bool),
+        };
+        self.frames.borrow_mut().pop();
+        match found? {
+            // Numbers can grow very fast here.
+            Value::Int(i) if i.bits() > limits::BITS => Err(long()),
+            found => Ok(found),
+        }
     }
 
     pub fn compute(&self, v: &Expr) -> Computed<Value> {
         Ok(match v {
             Expr::Param(i) => self.args[*i].clone(),
+            Expr::Slot(n) => self.frames.borrow().last().expect("resolved").1[*n].clone(),
             Expr::Result => self.result.expect("resolved").clone(),
             Expr::Local(_) | Expr::Held(..) => self.inside.expect("resolved")(v)?,
             Expr::Element(sequence, place) => {
@@ -767,6 +870,8 @@ impl<'a> Given<'a> {
                     || m + p.offset <= q.offset.into()
                     || n + q.offset <= p.offset.into()
             }
+            Truth::Applied(it) => self.applied(Ok((&it.of, &it.args)))? == Value::Bool(true),
+            Truth::Again(args) => self.applied(Err(args))? == Value::Bool(true),
         })
     }
 }
@@ -810,9 +915,14 @@ pub(crate) fn needs_whole<'a>(truths: impl IntoIterator<Item = &'a Truth>) -> bo
         visit(Part::Truth(t), &mut |part| {
             found |= matches!(
                 part,
-                Part::Truth(Truth::Readable(..) | Truth::Apart(..))
+                Part::Truth(Truth::Readable(..) | Truth::Apart(..) | Truth::Applied(_))
                     | Part::Value(Expr::Element(..) | Expr::Load(..) | Expr::Moved(..))
-                    | Part::Number(Number::Divide(..) | Number::Remainder(..) | Number::Sum { .. })
+                    | Part::Number(
+                        Number::Divide(..)
+                            | Number::Remainder(..)
+                            | Number::Sum { .. }
+                            | Number::Applied(_)
+                    )
             );
         });
     }
@@ -844,6 +954,20 @@ enum Part<'a> {
 
 /// Calls `see` with a part of a contract and everything inside it.
 fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
+    fn given(args: &[Argument]) -> impl Iterator<Item = Part<'_>> {
+        args.iter().map(|a| match a {
+            Argument::Number(n) => Part::Number(n),
+            Argument::Truth(t) => Part::Truth(t),
+            Argument::Value(v) => Part::Value(v),
+        })
+    }
+    fn definition(of: &Recursive) -> [Part<'_>; 2] {
+        let body = match &of.body {
+            Body::Number(n) => Part::Number(n),
+            Body::Truth(t) => Part::Truth(t),
+        };
+        [Part::Number(&of.decreases), body]
+    }
     see(part);
     let inside: Vec<Part> = match part {
         Part::Truth(t) => match t {
@@ -860,9 +984,13 @@ fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
                 Part::Value(&b.pointer),
                 Part::Number(&b.size),
             ],
+            Truth::Applied(it) => given(&it.args).chain(definition(&it.of)).collect(),
+            Truth::Again(args) => given(args).collect(),
         },
         Part::Value(v) => match v {
-            Expr::Param(_) | Expr::Result | Expr::Local(_) | Expr::Held(..) => vec![],
+            Expr::Param(_) | Expr::Result | Expr::Local(_) | Expr::Held(..) | Expr::Slot(_) => {
+                vec![]
+            }
             Expr::Element(s, n) => {
                 vec![Part::Value(&s.pointer), Part::Number(&s.size), Part::Number(n)]
             }
@@ -881,9 +1009,29 @@ fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
             Number::Divide(a, _) | Number::Remainder(a, _) => vec![Part::Number(a)],
             Number::If(c, a, b) => vec![Part::Truth(c), Part::Number(a), Part::Number(b)],
             Number::Sum { count, value, .. } => vec![Part::Number(count), Part::Number(value)],
+            Number::Applied(it) => given(&it.args).chain(definition(&it.of)).collect(),
+            Number::Again(args) => given(args).collect(),
         },
     };
     inside.into_iter().for_each(|part| visit(part, see));
+}
+
+/// In how many places a definition uses itself.
+pub(crate) fn again_count(of: &Recursive) -> usize {
+    let mut found = 0;
+    let body = match &of.body {
+        Body::Number(n) => Part::Number(n),
+        Body::Truth(t) => Part::Truth(t),
+    };
+    let mut others = 0;
+    visit(body, &mut |part| match part {
+        Part::Number(Number::Again(_)) | Part::Truth(Truth::Again(_)) => found += 1,
+        // Those inside of it belong to another one.
+        Part::Number(Number::Applied(it)) => others += again_count(&it.of),
+        Part::Truth(Truth::Applied(it)) => others += again_count(&it.of),
+        _ => {}
+    });
+    found - others.min(found)
 }
 
 // The contract itself
@@ -957,6 +1105,9 @@ pub(crate) fn has_pointer(package: &Package, ty: &Type) -> bool {
     }
 }
 
+/// There are values, but no way to show them.
+const UNREADABLE: &str = "the solver's answer could not be read";
+
 /// Asks for values that make all of these true. With pointers and sums, small
 /// ones are easier to read, and only they are sure to be right.
 fn example(
@@ -991,7 +1142,7 @@ fn example(
             return Ok(Some(values));
         }
     }
-    read(&model).map(Some).ok_or_else(|| "the solver's answer could not be read".into())
+    read(&model).map(Some).ok_or_else(|| UNREADABLE.into())
 }
 
 /// Examines a contract without any code.
@@ -1010,6 +1161,12 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
         let all: Vec<&Bool> = requires.iter().chain(conditions.iter().copied()).collect();
         example(&symbols, &all, &args.terms, options)
     };
+    let used = symbols.uses.borrow().definitions();
+    if let Some(Err(why)) =
+        used.iter().map(|d| recursive::ends(package, d, options)).find(Result::is_err)
+    {
+        return vec![Problem { at: c.at, what: Fault::Undecided(why), example: None }];
+    }
     let store = Store::of(package, c);
 
     let mut problems = vec![];
@@ -1021,6 +1178,8 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
             add(c.requires.first().map_or(c.at, |r| r.0), Fault::Impossible, None);
             return problems;
         }
+        // That there are some is enough.
+        Err(reason) if reason == UNREADABLE => {}
         Err(reason) => add(c.at, Fault::Undecided(reason), None),
     }
     // Examples are confirmed by the other reading of the contract.
@@ -1044,6 +1203,7 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
         match possible(&[&cases[i]]) {
             Ok(Some(_)) => {}
             Ok(None) => add(case.at, Fault::Unreachable(i), None),
+            Err(reason) if reason == UNREADABLE => {}
             Err(reason) => add(case.at, Fault::Undecided(reason), None),
         }
         for j in 0..i {
@@ -1065,6 +1225,7 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
     match possible(&[&encode::any(&says_something)]) {
         Ok(Some(_)) => {}
         // One may well assume of something only that it returns.
+        Err(reason) if reason == UNREADABLE => {}
         Ok(None) if c.assumed.is_some() => {}
         Ok(None) => add(c.at, Fault::Trivial, None),
         Err(reason) => add(c.at, Fault::Undecided(reason), None),
@@ -1469,6 +1630,75 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// The same for a definition that uses itself.
+        #[test]
+        fn definitions_that_use_themselves_agree(
+            bytes in proptest::collection::vec(prop_oneof![0u8..4, any::<u8>()], 0..6),
+        ) {
+            let package =
+                stemma_core::read_text(include_str!("../../../tests/core/loops.core")).unwrap();
+            let text = "
+                define step(data: sequence of uint8, at: int) = if data[at] == 0 then 1 else data[at]
+                define odd(data: sequence of uint8, at: int) =
+                  if at >= size(data) then false else not odd(data, at + step(data, at))
+                  decreases size(data) - at
+                define total(data: sequence of uint8, at: int, twice: bool) =
+                  if at >= size(data) then 0
+                  else (if twice and odd(data, at) then 2 * data[at] else data[at])
+                    + total(data, at + step(data, at), not twice)
+                  decreases size(data) - at
+                contract fixed.total(p: const uint8_t*, n: uint64)
+                  let data = memory(p, n)
+                  returns uint32(total(data, 0, true))";
+            let items = stemma_spec::parse(text, Place { line: 1, column: 1 }).unwrap();
+            let items: Vec<_> = items.into_iter().map(|item| ((), item)).collect();
+            let set = stemma_spec::set::Set::new(&items, &package).unwrap();
+            let Outcome::Returns(Expr::Wrap(_, total)) = &set.contracts[0].1.cases[0].outcome
+            else { panic!("{set:?}") };
+
+            // The meaning, written once more.
+            let steps = |at: usize| at + usize::from(bytes[at].max(1));
+            let odd = |mut at: usize| {
+                let mut odd = false;
+                while at < bytes.len() {
+                    (at, odd) = (steps(at), !odd);
+                }
+                odd
+            };
+            let (mut at, mut twice, mut sum) = (0, true, 0u64);
+            while at < bytes.len() {
+                sum += u64::from(bytes[at]) * if twice && odd(at) { 2 } else { 1 };
+                (at, twice) = (steps(at), !twice);
+            }
+
+            let size = Value::bv(64, bytes.len() as u64);
+            let args = [Value::Ptr(Pointer::to_bytes(1, &bytes)), size];
+            let store = Store::new(&package);
+            prop_assert_eq!(Given::new(&args, &store, &store).count(total), Ok(sum.into()));
+
+            let mut symbols = Symbols::new(&package, true);
+            symbols.unfold = 9;
+            let pointer = crate::pointer::Pointer::fresh("p", &symbols);
+            let region = symbols.regions.borrow()[0].clone();
+            let zero = Int::from_i64(0);
+            let mut known = vec![pointer.region().ne(&zero), region.start.value.eq(&zero)];
+            for (i, b) in bytes.iter().enumerate() {
+                let place = Int::from_u64(i as u64);
+                known.push(symbols.byte(&region, &place).eq(Int::from_u64((*b).into())));
+            }
+            let terms = [Term::Ptr(pointer), symbols.bits(64, &bytes.len().into())];
+            let scope = Scope::new(&symbols, &terms);
+            let equal = Truth::Compare(
+                Comparison::Equal, total.clone(), Number::Constant(sum.into()));
+            let equal = scope.truth(&equal).unwrap();
+            let ask = |last: &Bool| {
+                let facts = symbols.facts();
+                Query::new(facts.iter().chain(&known).chain([last])).ask(Default::default())
+            };
+            prop_assert!(matches!(ask(&equal), Answer::Satisfiable(_)));
+            prop_assert!(matches!(ask(&equal.not()), Answer::Unsatisfiable));
+        }
 
         /// Sums and bytes are described by facts, so here the solver has to find
         /// the value, and no other one.

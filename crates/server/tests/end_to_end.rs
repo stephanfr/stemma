@@ -272,7 +272,7 @@ async fn loops_are_proved_and_not_approved(pool: PgPool) {
     let items = status["items"].as_array().unwrap();
     let claims: Vec<_> =
         items.iter().filter(|i| i["name"].as_str().unwrap().starts_with("loop 1 of ")).collect();
-    assert_eq!(claims.len(), 8);
+    assert_eq!(claims.len(), 10);
     for item in items.iter().filter(|i| !i["verdict"].is_null()) {
         let name = item["name"].as_str().unwrap();
         let wanted = match name.trim_start_matches("loop 1 of ") {

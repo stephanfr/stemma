@@ -78,6 +78,28 @@ contract fixed.plus(p: const uint8_t*, n: uint64)
   returns p + n
 ```
 
+Two references can lead to the same object too, unless the contract says that they are apart. Both programs are the wrong one from above, that writes to `a` before it reads `b`.
+
+```stemma
+contract broken.separate(a: Loose&, b: const Loose&)
+  changes a
+  leaves uint32(a.low) == 0 and a.high == old b.low
+contract fixed.separate(a: Loose&, b: const Loose&)
+  requires apart(a, b)
+  changes a
+  leaves uint32(a.low) == 0 and a.high == old b.low
+```
+
+Who calls it has to show that. `broken.together` passes on two references that it knows nothing about.
+
+```stemma
+contract broken.together(a: Loose&, b: const Loose&)
+  changes a
+  leaves uint32(a.low) == 0
+contract fixed.together(b: const Loose&)
+  returns 0
+```
+
 Copying or clearing only half of an object.
 
 ```stemma

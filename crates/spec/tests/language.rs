@@ -3,7 +3,7 @@
 
 use stemma_core::ast::Package;
 use stemma_spec::resolve::{Definitions, contract, definition, loops, type_rules};
-use stemma_spec::syntax::{ExprKind, Item, Outcome};
+use stemma_spec::syntax::{ExprKind, Item, Met, Outcome};
 use stemma_spec::{Place, chapter, english, parse};
 
 const START: Place = Place { line: 1, column: 1 };
@@ -31,6 +31,7 @@ fn error_in(package: &Package, text: &str) -> Option<String> {
                 Item::Contract(c) => drop(contract(c, &definitions, package)?),
                 Item::Loop(l) => drop(loops(l, &definitions, package)?),
                 Item::Type(t) => drop(type_rules(t, &definitions, package)?),
+                Item::Requirement(_) => {}
             }
         }
         Ok::<_, stemma_spec::Error>(())
@@ -42,7 +43,10 @@ fn error_in(package: &Package, text: &str) -> Option<String> {
 fn errors_say_what_is_wrong() {
     let cases = [
         // Form
-        ("hello", "1:1: expected `define`, `contract`, `loop` or `type`, not `hello`"),
+        (
+            "hello",
+            "1:1: expected `define`, `contract`, `loop`, `type` or `requirement`, not `hello`",
+        ),
         ("define a = b = 1", "1:14: `=` defines a name; to compare, write `==`"),
         (
             "define a = 1 < 2 > 1",
@@ -68,7 +72,28 @@ fn errors_say_what_is_wrong() {
         ),
         (
             "contract doubled(n: uint32) returns 1 assumed because \"  \"",
-            "1:55: a contract is only assumed for a reason",
+            "1:55: expected a reason between the quotes",
+        ),
+        // Requirements
+        ("requirement A says \"x\"", "1:13: expected where the requirement is from in quotes"),
+        ("requirement \"A\" says \"\"", "1:22: expected what it says between the quotes"),
+        (
+            "requirement \"A\" says \"x\" define a = 1",
+            "1:26: expected `met by` or `not met because`, not `define`",
+        ),
+        ("requirement \"A\" says \"x\" met by", "1:32: expected the name of a function"),
+        ("requirement \"A\" says \"x\" met by f, g, f", "1:39: `f` is here twice"),
+        (
+            "requirement \"A\" says \"x\" not met",
+            "1:33: expected `because`, not the end of the block",
+        ),
+        (
+            "requirement \"A\" says \"x\" not met because \"y\" met by f",
+            "1:46: nothing can follow here, not even `met`",
+        ),
+        (
+            "requirement \"A\" says \"x\" met by f\nrequirement \"A\" says \"y\" met by g",
+            "2:13: \"A\" is here twice",
         ),
         // Names
         ("define a = b", "1:12: nothing here is called `b`"),
@@ -77,6 +102,42 @@ fn errors_say_what_is_wrong() {
         (
             "define a = b define b = a",
             "1:12: in the definition of `b`, the definition of `a` leads back to itself",
+        ),
+        (
+            "define a(n: int) = a(n - 1)",
+            "1:20: the definition of `a` leads back to itself; if it gets closer to an end each time, say how with `decreases …`",
+        ),
+        (
+            "define a(n: int) = if n < 1 then 0 else b(n) decreases n define b(n: int) = if n < 1 then 0 else a(n) decreases n",
+            "1:41: in the definition of `b`, the definition of `a` leads back to itself",
+        ),
+        (
+            "define a(n: int) = n decreases n",
+            "1:8: `a` does not use itself, so nothing `decreases`",
+        ),
+        (
+            "define a(n: int) = if n < 1 then 0 else a(n - 1) decreases a(n)",
+            "1:60: `decreases` cannot use the definition itself",
+        ),
+        (
+            "define a(n: int) = if n < 1 then 0 else sum of a(k) for 0 <= k < n decreases n",
+            "1:48: `a` cannot use itself in a sum yet",
+        ),
+        (
+            "define a(p: pointer, n: int) = if n < 1 then 0 else a(p, n - 1) decreases n",
+            "1:10: `a` uses itself, so it can only be given numbers, truth values and sequences",
+        ),
+        (
+            "define a(p: sequence of uint8, q: sequence of uint8, n: int) = n < 1 or a(q, p, n - 1) decreases n",
+            "1:75: where `a` uses itself, it has to pass on `p` as it is",
+        ),
+        (
+            "define a(n: int) = n < 1 or a(n - 1) decreases n define b = a(1) + 1",
+            "1:61: this has to be a number, but is a truth value",
+        ),
+        (
+            "define a(n: int) = n < 1 or a(n - 1) decreases n == 1",
+            "1:48: this has to be a number, but is a truth value",
         ),
         ("contract tripled(n: uint32) returns 1", "1:10: the code has no function `tripled`"),
         (
@@ -319,6 +380,45 @@ fn a_block_is_split_without_loss() {
 }
 
 #[test]
+fn requirements_name_functions() {
+    let text = "requirement \"A 1, B\" # why
+          says \"It has to
+                stop\"
+          met by a::f, m<int, 2>::g,  # both
+            a::operator<,
+            h(int, int)
+        requirement \"A 2\" says \"It never stops.\" not met because \"it has to\"
+        contract doubled(n: uint32) returns 1";
+    let items = parse(text, START).unwrap();
+    let [Item::Requirement(a), Item::Requirement(b), Item::Contract(_)] = &items[..] else {
+        panic!("{items:?}")
+    };
+    let names = ["a::f", "m<int, 2>::g", "a::operator<", "h(int, int)"];
+    assert_eq!(a.met, Met::By(names.map(String::from).to_vec()));
+    assert_eq!(b.met, Met::Not("it has to".into()));
+    assert!(a.names("a::f") && !a.names("f") && !b.names("a::f"));
+    // Its fixed form means the same.
+    for item in &items[..2] {
+        let again = parse(&english::canonical(item), START).unwrap();
+        assert_eq!(english::canonical(&again[0]), english::canonical(item));
+    }
+    assert_eq!(
+        english::requirement(a).contract,
+        [
+            "A 1, B asks for this: It has to stop.",
+            "The contracts of `a::f` and `m<int, 2>::g` and `a::operator<` and `h(int, int)` together say this.",
+        ]
+    );
+    assert_eq!(
+        english::requirement(b).contract,
+        [
+            "A 2 asks for this: It never stops.",
+            "The code does not do this. The reason given: it has to",
+        ]
+    );
+}
+
+#[test]
 fn errors_about_memory_and_loops_say_what_is_wrong() {
     let package = with_loops();
     let f = "contract fixed.total(p: const uint8_t*, n: uint64)";
@@ -543,8 +643,18 @@ fn errors_about_objects_say_what_is_wrong() {
             "1:61: a pointer cannot be compared with `uint64`",
         ),
         (
-            format!("{p} requires apart(p, n) unspecified"),
-            "1:60: `apart` takes two pairs of a pointer and a number of bytes",
+            format!("{p} requires apart(p, n, p) unspecified"),
+            "1:60: `apart` takes two objects, or two pairs of a pointer and a number of bytes",
+        ),
+        (
+            format!("{p} requires apart(p, p) unspecified"),
+            "1:66: this is a pointer: `apart` also needs to know how many bytes there are, as in \
+             `apart(p, m, q, n)`",
+        ),
+        (
+            format!("{f} requires apart(a, b.low) unspecified"),
+            "1:64: this has to be an object, but is an integer of 32 bits without a sign \
+             (`uint32(…)` and `int32(…)` give it one)",
         ),
         (
             format!("{p} requires apart(n, p, p, n) unspecified"),
@@ -572,6 +682,7 @@ fn texts_about_objects_are_accepted() {
         "contract fixed.places(this, n: uint32) changes this leaves uint32(this.low) == n".into(),
         "contract fixed.view(v: const View&, i: uint64) requires uint64(v.length) > i unspecified".into(),
         format!("{p} requires apart(p, n, p + n, n) returns p + n"),
+        format!("{f} requires apart(a, b) changes a unspecified"),
         format!("{p} when n == 0: returns p otherwise: returns p + 1"),
         "define next(p: pointer) = p + 1".into(),
     ] {
@@ -593,7 +704,7 @@ fn objects_read_as_english() {
           changes this
           leaves uint32(this.low) + uint32(this.high) == n
         contract fixed.alias(a: Loose&, b: const Loose&)
-          requires a.low != b.low
+          requires a.low != b.low and apart(a, b)
           changes a
           when uint32(a.low) == 0:  leaves a == old b
           otherwise:                leaves a.high == old a.high
@@ -617,7 +728,7 @@ fn objects_read_as_english() {
             "For every `View` that a function is given or returns, the `length` bytes at `data` exist and have been written.",
             "It may change `this`, and nothing else.",
             "Always, once it is done, `uint32(this.low) + uint32(this.high)` equals `n`.",
-            "Whoever calls it must make sure that `a.low` differs from `b.low`.",
+            "Whoever calls it must make sure that `a.low` differs from `b.low` and `a` and `b` have no bytes in common.",
             "It may change `a`, and nothing else.",
             "If `uint32(a.low)` equals 0, once it is done, `a` equals `old b`.",
             "In all other cases, once it is done, `a.high` equals `old a.high`.",

@@ -97,7 +97,7 @@ def record(scratch):
     directory = CORPUS.parent / "contracts"
     _, _, package = ingest(scratch / "record", {"record.cpp": (directory / "record.cpp").read_text()})
     chapter = directory / "record.md"
-    check = [STEMMA, "check", package, "::", "--all", "--cross-check", "--spec"]
+    check = [STEMMA, "check", package, "--all", "--cross-check", "--spec"]
     result = run(*check, chapter, ok=False)
     found = verdicts(result)
     names = ["parse", "count"]
@@ -110,6 +110,60 @@ def record(scratch):
     result = run(*check, changed, ok=False)
     expect(verdicts(result).get("fixed::parse") == "refuted", result.stdout)
     print(f"record: {len(names)} broken functions refuted, their twins proved for every valid object")
+
+
+def options(scratch):
+    """A list that only a definition by itself describes, and a function without a body."""
+    directory = CORPUS.parent / "contracts"
+    _, _, package = ingest(scratch / "options", {"options.cpp": (directory / "options.cpp").read_text()})
+    chapter = directory / "options.md"
+    check = [STEMMA, "check", package, "--all", "--cross-check", "--spec"]
+    result = run(*check, chapter, ok=False)
+    found = verdicts(result)
+    names = ["read", "pick"]
+    for name in names:
+        expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
+        expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
+    # A proof names what it takes on trust.
+    proof = result.stdout.split("fixed::pick\n", 1)[1]
+    trusts = proof.startswith("    takes on trust: ") and "every source has to keep below the limit" in proof.split("\n", 1)[0]
+    expect(trusts, result.stdout)
+    # So does a requirement, and it is met only if all its contracts are.
+    trust = "    takes on trust: shared::Source::next, because every source has to keep below the limit\n"
+    for wanted in [
+        f"Rule 1: proved\n{trust}",
+        f"Rule 2: not proved\n    broken::pick is refuted\n{trust}",
+        f"Rule 3: assumed, not proved\n{trust}",
+        "Rule 4: not proved\n    shared::Source::close has no contract that applies\n",
+        "Rule 5: not met because a source does not say what it gave before\n",
+        "requirements: 1 proved, 1 assumed, 1 not met on purpose, 2 not proved\n",
+    ]:
+        expect(wanted in result.stdout, f"{wanted}\n{result.stdout}")
+    # Which function a virtual call reaches is not known without its contract.
+    text = chapter.read_text()
+    begin = text.index("contract shared::Source::next")
+    changed = scratch / "options.md"
+    changed.write_text(text[:begin] + text[text.index("contract broken::pick"):])
+    result = run(*check, changed, ok=False)
+    expect(verdicts(result).get("fixed::pick") == "unsupported", result.stdout)
+    print(f"options: {len(names)} broken functions refuted, their twins proved, one with an assumption")
+
+
+def lists(scratch):
+    """Loops over short lists inside of objects, and changes of a part of an object."""
+    directory = CORPUS.parent / "contracts"
+    _, _, package = ingest(scratch / "lists", {"lists.cpp": (directory / "lists.cpp").read_text()})
+    result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "lists.md", ok=False)
+    found = verdicts(result)
+    names = ["restart", "choose", "replace", "count", "without", "filled", "read", "rounds", "forget"]
+    for name in names:
+        expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
+        expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
+    # The caller of a wrong function is right only on paper.
+    expect("broken::open\n    counts only if _ZN6broken7restart" in result.stdout, result.stdout)
+    expect(found.get("fixed::open") == "proved", result.stdout)
+    expect(found.get("unsupported::remove") == "unsupported", result.stdout)
+    print(f"lists: {len(names)} broken functions refuted, their twins proved")
 
 
 def contracts(scratch):
@@ -147,6 +201,8 @@ def main(scratch):
     contracts(scratch)
     checksum(scratch)
     record(scratch)
+    options(scratch)
+    lists(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 
@@ -165,9 +221,11 @@ def main(scratch):
     with ThreadPoolExecutor() as pool:
         trapped = sum(pool.map(lambda test: replayed(test, project), written))
     # Compiled code notices no reads of what has no value, no pointers to the wrong place and no overlap.
-    unnoticed = len(re.findall(r"^check cpp\.(uninitialized-read|out-of-bounds|lifetime|pointer-range|overlapping-copy) ",
-                               (CORPUS / "cases").read_text(), re.MULTILINE))
-    expect(len(written) > 30 and trapped >= len(written) - unnoticed, f"{trapped} of {len(written)} tests trap")
+    # Whatever has a trap must reach it: only a check the compiled code cannot make may be missed.
+    silent = [test for test in written if re.search(
+        r"fails the check cpp\.(uninitialized-read|out-of-bounds|lifetime|pointer-range|overlapping-copy)\.",
+        test.read_text())]
+    expect(len(written) > 30 and trapped >= len(written) - len(silent), f"{trapped} of {len(written)} tests trap")
     print(f"{len(written)} tests written in C++: {trapped} trap, as they should")
 
     # Only a full proof counts as success.

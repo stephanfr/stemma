@@ -108,7 +108,7 @@ impl Export {
         // proved about it.
         let specs = Specs::read(&self.specs, &package)?;
         let options = Options { cross_check: self.cross_check, ..Options::default() };
-        if !specs.examine(&package, &options) {
+        if !specs.examine(&package, &options, None, None) {
             println!("nothing is proved with contracts that are wrong themselves");
             return Ok(false);
         }

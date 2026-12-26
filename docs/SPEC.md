@@ -1,6 +1,6 @@
 # The spec language
 
-Contracts and definitions stand in the chapters of a document, in code blocks marked `stemma`. The text around them is ordinary Markdown. `docs/chapters/sequence-numbers.md` is an example, `docs/chapters/internet-checksum.md` one with loops and memory, and `docs/chapters/ipv4-header.md` one with objects and rules for types.
+Contracts and definitions stand in the chapters of a document, in code blocks marked `stemma`. The text around them is ordinary Markdown. `docs/chapters/sequence-numbers.md` is an example, `docs/chapters/internet-checksum.md` one with loops and memory, `docs/chapters/ipv4-header.md` one with objects and rules for types, and `docs/chapters/tcp-requirements.md` one with numbered requirements.
 
 ```text
 stemma check PACKAGE --spec CHAPTER.md [--spec OTHER.md] [FUNCTION | --contracts]
@@ -15,7 +15,18 @@ define distance(a: uint32, b: uint32) = uint32(b - a)
 define half = 2^31
 ```
 
-A definition can use others, in any order, but never itself. Names are shared by all chapters.
+A definition can use others, in any order. Names are shared by all chapters.
+
+It can use itself only if it says what gets smaller each time:
+
+```text
+define options_fit(data: sequence of uint8, at: int, stop: int) =
+  at >= stop or
+  (option_fits(data, at, stop) and options_fit(data, at + option_size(data, at, stop), stop))
+  decreases stop - at
+```
+
+The tool proves that this number is never negative where the definition uses itself, and that it really gets smaller. Otherwise nothing is proved with the definition. Two definitions cannot use each other. A sequence has to be passed on as it is.
 
 ## Contracts
 
@@ -91,8 +102,9 @@ contract minimaltcpip::internet_checksum(bytes: byte_view)
 | `data[i]` | The byte at `i`, counted from 0. **It is 0 if `i` is outside of the sequence** |
 | `readable(p, n)` | There are `n` bytes at `p`, they still exist, and all have been written. If `n` is 0, `p` can be anything. Stands only after `requires` or `always`, by itself or joined to others with `and` |
 | `apart(p, m, q, n)` | The `m` bytes at `p` and the `n` bytes at `q` have none in common |
+| `apart(a, b)` | The same for two objects in memory: they do not overlap |
 
-Two pointers can lead to the same bytes unless the contract says `apart`.
+Two pointers or references can lead to the same bytes unless the contract says `apart`. It is a condition like any other: the function can rely on it, and every caller has to prove it.
 
 A function that is given a pointer needs a contract, or a rule for the type that holds the pointer, since nothing else says what is there. The number of bytes may be a field without a sign, which is read as unsigned.
 
@@ -133,6 +145,8 @@ A function that takes only numbers, references, and types whose pointers have a 
 
 If such a function is refuted, that is often no bug: it may count on something that is written nowhere, for example that an index is small enough. A contract or a rule for the type says it.
 
+The tool spends no more than about 10 seconds on such a function. What is open by then is not proved. With a contract, each question gets 10 seconds of its own.
+
 ## Loops
 
 ```text
@@ -147,9 +161,34 @@ loop 1 of minimaltcpip::checksum_finish(sum: uint32)
 - `let` works as in a contract, and stands before `keeps`.
 - Simple facts need not be written: that a counter stays within its bounds, or remains even.
 
-A loop that writes to memory which the function was given is *unsupported* so far.
+- A name can also stand for an object of the function's own, and for its fields, such as `found.value_`.
+
+Some loops need no claim:
+
+- A loop that always ends within 8 rounds is followed step by step.
+- For other loops, the tool guesses some simple facts, such as that a list is filled up to the counter. A guess is only used after it is proved like a claim.
+
+A loop may write to memory that the function was given. It is *unsupported* if the place in that memory changes from round to round.
 
 A claim about a loop is a step of a proof, not a promise. Nobody approves it, and callers never see it. A wrong one is refuted, and one that is too weak leaves the function *unknown*. Without any claim, a function that needs one is *unsupported*.
+
+## Requirements
+
+```text
+requirement "RFC 9293 MUST-1"
+  says "The window size MUST be treated as an unsigned number"
+  met by minimaltcpip::tcp_segment::parse
+
+requirement "RFC 9293 MUST-23"
+  says "…"
+  not met because "…"
+```
+
+A requirement links a rule from another document to the contracts that meet it.
+
+- The tool reports it as *proved* only if every contract it names is proved. If one of them is proved with something taken on trust, the report names that too.
+- The tool cannot judge whether the contracts really say what the rule asks for. Whoever approves the requirement does, so each has an approval of its own. It lapses when the requirement or a contract it names changes.
+- `not met because` is for rules that nothing covers yet. They are listed in each report with their reason.
 
 ## What is reported about a contract itself
 

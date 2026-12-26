@@ -46,7 +46,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = match &args.answer {
-        Some(package) => answer(package),
+        Some(package) => std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(stemma_engine::STACK);
+            let thread = thread.spawn_scoped(scope, || answer(package).map_err(|e| e.to_string()));
+            thread?.join().expect("answering does not panic").map_err(Into::into)
+        }),
         None => work(&args),
     };
     match result {

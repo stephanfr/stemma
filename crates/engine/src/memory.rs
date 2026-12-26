@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use num_bigint::BigUint;
 use stemma_core::ast::{ByteOrder, Type};
-use stemma_solver::z3::ast::{Bool, Int};
+use stemma_solver::z3::ast::{Ast, Bool, Int};
 
 use crate::encode::{Encoded, Term, all};
 use crate::pointer::{Base, Pointer, Way, aligned, within};
@@ -53,6 +53,12 @@ pub enum Content {
     Kept(Source),
     /// One or the other, starting so many bytes after their start.
     Either(Bool, Rc<Cells>, Rc<Cells>, u64),
+}
+
+impl Content {
+    fn zeros() -> Content {
+        Content::Filled(Nat::constant(8, &BigUint::ZERO))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +215,9 @@ impl Found {
     }
 }
 
+/// Up to so many bytes are looked at one by one.
+const SMALL: u64 = 16;
+
 /// How far into something a place is.
 #[derive(Clone)]
 enum Skip {
@@ -239,7 +248,7 @@ impl Skip {
     }
 }
 
-fn overlapping(cells: &Cells, start: u64, bytes: u64) -> Vec<(u64, &Cell)> {
+pub(crate) fn overlapping(cells: &Cells, start: u64, bytes: u64) -> Vec<(u64, &Cell)> {
     let near = cells.range(..start.saturating_add(bytes));
     near.filter(|(at, cell)| *at + cell.bytes > start).map(|(at, cell)| (*at, cell)).collect()
 }
@@ -338,6 +347,19 @@ impl Cell {
 
     /// Whether so many bytes, that many after its start, have been written.
     fn written(&self, skip: &Skip, count: &Int, symbols: &Symbols) -> Bool {
+        if let (Skip::Some(at), Some(1)) = (skip, count.as_u64())
+            && self.bytes <= SMALL
+            && matches!(self.content, Content::Kept(_) | Content::Either(..))
+        {
+            // One by one, so that this only ever asks about the same few places.
+            let each = |i| (i, self.written(&Skip::Constant(i), count, symbols));
+            let each: Vec<(u64, Bool)> = (0..self.bytes).map(each).collect();
+            if each.iter().all(|(_, b)| b == &each[0].1) {
+                return each[0].1.clone();
+            }
+            let here = |(i, b): &(u64, Bool)| both(&at.eq(Int::from_u64(*i)), b);
+            return Bool::or(&each.iter().map(here).collect::<Vec<_>>());
+        }
         let there = match &self.content {
             Content::Value(..) | Content::Filled(_) => yes(),
             Content::Kept(s) => written(&s.region, &skip.after(&s.offset), count, &s.log, symbols),
@@ -353,11 +375,16 @@ impl Cell {
 /// A value among cells.
 fn search(cells: &Cells, at: &Skip, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
     let bytes = size_of(ty, symbols)?;
+    let size = Int::from_u64(bytes);
     match at {
         Skip::Constant(at) => match overlapping(cells, *at, bytes)[..] {
             [] => Found::nothing(ty),
             [(start, cell)] if start <= *at && at + bytes <= start + cell.bytes => {
                 cell.load(&Skip::Constant(at - start), ty, symbols)
+            }
+            // Some of these bytes were never written.
+            _ if never(&cells_written(cells, &Skip::Constant(*at), &size, symbols)) => {
+                Found::nothing(ty)
             }
             _ => Found::odd(ty, symbols),
         },
@@ -390,6 +417,15 @@ fn cells_written(cells: &Cells, from: &Skip, count: &Int, symbols: &Symbols) -> 
         });
         let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
         return if each.iter().any(never) { no() } else { all(&each) };
+    }
+    if let (Skip::Some(at), Some(1)) = (from, count.as_u64()) {
+        let each = cells.iter().map(|(start, cell)| {
+            let far = (at - Int::from_u64(*start)).simplify();
+            let here = Bool::and(&[far.ge(0), far.lt(Int::from_u64(cell.bytes))]);
+            both(&here, &cell.written(&Skip::Some(far), count, symbols))
+        });
+        let each: Vec<Bool> = each.filter(|b| !never(b)).collect();
+        return Bool::or(&each);
     }
     // Every byte is either not one of these, or in a cell and written there.
     let (from, end) = (from.value(), from.value() + count);
@@ -432,7 +468,13 @@ enum Relation {
     Open,
 }
 
-fn relation(write: &Write, offset: &Nat, count: u64) -> Relation {
+fn relation(write: &Write, region: &Region, offset: &Nat, count: u64) -> Relation {
+    if region.is_apart(&write.region)
+        && region.is_in_object(offset, count)
+        && write.region.is_in_object(&write.offset, write.cell.bytes)
+    {
+        return Relation::Apart;
+    }
     // They are both inside of their regions, so nothing wraps around.
     let Some(far) = write.offset.distance(offset) else { return Relation::Open };
     let around = (BigUint::from(1u8) << 64) - &far;
@@ -453,6 +495,38 @@ fn hits(write: &Write, region: &Region) -> Bool {
     }
 }
 
+/// What of a log matters for these bytes. What is copied keeps its log, so with
+/// all of it the logs inside of logs would double with every copy.
+fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
+    let mut writes = vec![];
+    // The log from the last write on that is left out.
+    let mut kept = log;
+    let mut from = 0;
+    let mut next = log;
+    while let Some(write) = next {
+        next = &write.earlier;
+        let hit = hits(write, region);
+        match relation(write, region, offset, count) {
+            Relation::Apart => (kept, from) = (next, writes.len()),
+            _ if never(&hit) => (kept, from) = (next, writes.len()),
+            Relation::Inside(_) if certain(&hit) => {
+                // Nothing that was there before is left.
+                writes.push(write);
+                (kept, from) = (&None, writes.len());
+                break;
+            }
+            _ => writes.push(write),
+        }
+    }
+    // Whatever nothing is missing from stays the same log.
+    writes[..from].iter().rev().fold(kept.clone(), |earlier, write| {
+        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+        let (when, region) = (write.when.clone(), write.region.clone());
+        let (offset, cell) = (write.offset.clone(), write.cell.clone());
+        Some(Rc::new(Write { earlier, when, region, offset, cell, length }))
+    })
+}
+
 /// A value in memory that the function was given.
 fn given(region: &Region, offset: &Nat, ty: &Type, log: &Log, symbols: &Symbols) -> Encoded<Found> {
     let count = size_of(ty, symbols)?;
@@ -463,7 +537,7 @@ fn given(region: &Region, offset: &Nat, ty: &Type, log: &Log, symbols: &Symbols)
         let Some(write) = next else { break original(region, offset, ty, symbols)? };
         next = &write.earlier;
         let hit = hits(write, region);
-        match relation(write, offset, count) {
+        match relation(write, region, offset, count) {
             _ if never(&hit) => {}
             Relation::Apart => {}
             Relation::Inside(skip) => {
@@ -505,13 +579,20 @@ fn original(region: &Region, offset: &Nat, ty: &Type, symbols: &Symbols) -> Enco
     let written = written(region, offset, &Int::from_u64(count), &None, symbols);
     let value = match ty {
         Type::Ptr => Term::Ptr(symbols.pointer(region, &offset.value)),
+        Type::Bv(width) if let Some(bytes) = symbols.constant(region, offset, count) => {
+            let value = match symbols.package.header.byte_order {
+                ByteOrder::Little => BigUint::from_bytes_le(bytes),
+                ByteOrder::Big => BigUint::from_bytes_be(bytes),
+            };
+            Term::Nat(Nat::constant(*width, &value))
+        }
         Type::Bv(width) => {
             let each = (0..count).map(|i| {
                 let lower = match symbols.package.header.byte_order {
                     ByteOrder::Little => i,
                     ByteOrder::Big => count - 1 - i,
                 };
-                let byte = symbols.byte(region, &(&offset.value + i));
+                let byte = symbols.byte(region, &offset.further(i));
                 if lower == 0 { byte } else { byte * weight(lower) }
             });
             Term::Nat(Nat::new(*width, each.reduce(|a, b| a + b).expect("at least one byte")))
@@ -529,11 +610,21 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
     }
     // Writes that these bytes have nothing to do with are left out.
     let mut log = log;
-    while let (Some(write), Some(count)) = (log, known) {
+    while let Some(write) = log {
+        if region.is_outside(&from.value, count, &write.region)
+            && write.region.is_in_object(&write.offset, write.cell.bytes)
+        {
+            log = &write.earlier;
+            continue;
+        }
+        let Some(most) = symbols.most(count) else { break };
         let hit = hits(write, region);
-        match relation(write, from, count) {
+        match relation(write, region, from, most) {
             Relation::Apart => {}
-            Relation::Inside(skip) if certain(&hit) => {
+            Relation::Inside(skip)
+                if certain(&hit)
+                    && let Some(count) = known =>
+            {
                 let skip = Skip::Constant(skip);
                 return write.cell.written(&skip, &Int::from_u64(count), symbols);
             }
@@ -542,13 +633,31 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
         }
         log = &write.earlier;
     }
+    // What was copied there as a whole is as written as what it was copied from.
+    if known.is_none()
+        && let Some(write) = log
+        && write.cell.bytes > SMALL
+        && matches!(write.cell.content, Content::Kept(_))
+        && let Relation::Inside(skip) = relation(write, region, from, 1)
+    {
+        let hit = hits(write, region);
+        let inside = count.le(Int::from_u64(write.cell.bytes - skip));
+        let copied = write.cell.written(&Skip::Constant(skip), count, symbols);
+        // Of more bytes than were copied, nothing is said.
+        symbols.approximate.set(true);
+        let copied = inside.ite(&copied, &Bool::fresh_const("written"));
+        return match certain(&hit) {
+            true => copied,
+            false => pick(&hit, &copied, &written(region, from, count, &write.earlier, symbols)),
+        };
+    }
     if let Some(claimed) = symbols.claimed(region, &from.value, count, log) {
         return claimed;
     }
     match known {
         Some(count) if log.is_none() && region.is_filled(from, count) => yes(),
         Some(count) if count <= 16 => {
-            let each = (0..count).map(|i| written_at(region, &(&from.value + i), log, symbols));
+            let each = (0..count).map(|i| byte_written(region, from, i, log, symbols));
             let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
             all(&each)
         }
@@ -556,25 +665,117 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
     }
 }
 
-/// The same for one byte.
-pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bool {
+/// The same for the byte that is so much further.
+fn byte_written(region: &Region, from: &Nat, by: u64, log: &Log, symbols: &Symbols) -> Bool {
+    let place = from.plus(&by.into());
+    let at = from.further(by);
     let mut later = vec![];
+    let mut next = log;
+    let first = loop {
+        let Some(write) = next else {
+            break if region.is_filled(&place, 1) { yes() } else { symbols.written(region, &at) };
+        };
+        next = &write.earlier;
+        let hit = hits(write, region);
+        let one = Int::from_i64(1);
+        match relation(write, region, &place, 1) {
+            _ if never(&hit) => {}
+            Relation::Apart => {}
+            Relation::Inside(skip) => {
+                let written = write.cell.written(&Skip::Constant(skip), &one, symbols);
+                if certain(&hit) {
+                    break written;
+                }
+                later.push((hit, written));
+            }
+            Relation::Open => {
+                let far = &at - &write.offset.value;
+                let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
+                later.push((
+                    both(&hit, &inside),
+                    write.cell.written(&Skip::Some(far), &one, symbols),
+                ));
+            }
+        }
+    };
+    later.into_iter().rev().fold(first, |rest, (hit, written)| pick(&hit, &written, &rest))
+}
+
+/// The same for one byte anywhere.
+pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bool {
+    let chosen = |rest: Bool, (hit, written): (Bool, Bool)| pick(&hit, &written, &rest);
+    let mut later: Vec<(Bool, Bool)> = vec![];
     let mut next = log;
     while let Some(write) = next {
         next = &write.earlier;
-        let far = at - &write.offset.value;
-        let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
+        let hit = hits(write, region);
+        if never(&hit) {
+            continue;
+        }
         let one = Int::from_i64(1);
+        // Mostly a constant, and then there is no need to ask where it is.
+        let far = (at - &write.offset.value).simplify();
+        if let Some(far) = far.as_i64() {
+            let Some(far) = u64::try_from(far).ok().filter(|far| *far < write.cell.bytes) else {
+                continue;
+            };
+            let written = write.cell.written(&Skip::Constant(far), &one, symbols);
+            if certain(&hit) {
+                return later.into_iter().rev().fold(written, chosen);
+            }
+            later.push((hit, written));
+            continue;
+        }
+        let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
         let written = write.cell.written(&Skip::Some(far), &one, symbols);
-        later.push((both(&hits(write, region), &inside), written));
+        later.push((both(&hit, &inside), written));
     }
     let first = symbols.written(region, at);
-    later.into_iter().rev().fold(first, |rest, (hit, written)| pick(&hit, &written, &rest))
+    later.into_iter().rev().fold(first, chosen)
 }
 
 impl Own {
     pub fn new(size: u64, align: u64) -> Own {
         Own { size, align, live: yes(), cells: Cells::new() }
+    }
+
+    /// The same bytes in the way that given memory is kept: as what was there at
+    /// first, which is nothing, and what was written to it. Only so can one read
+    /// and write at a place that is not constant, such as an element of an array.
+    fn as_given(&self, owns: Vec<usize>, symbols: &Symbols) -> Source {
+        if let Some(Cell { bytes, content: Content::Kept(source), written }) = self.cells.get(&0)
+            && *bytes == self.size
+            && certain(written)
+        {
+            return source.clone();
+        }
+        let region = symbols.nothing(self.size, owns);
+        let mut memory = Memory::default();
+        for (at, cell) in &self.cells {
+            memory.note(yes(), region.clone(), Nat::constant(64, &(*at).into()), cell.clone());
+        }
+        Source { offset: region.start.clone(), region, log: memory.log }
+    }
+
+    /// Writes to a place that is not constant.
+    fn put_somewhere(
+        &mut self,
+        way: &Way,
+        cells: &[(u64, Cell)],
+        bytes: u64,
+        owns: Vec<usize>,
+        symbols: &Symbols,
+    ) {
+        let Source { region, offset: start, log } = self.as_given(owns, symbols);
+        let mut memory = Memory { log, ..Memory::default() };
+        let count = Int::from_u64(bytes);
+        let inside = within(&way.offset, &count, &Int::from_u64(self.size));
+        let when = both(&way.when, &inside);
+        for (more, cell) in cells {
+            let offset = sum(&start, &way.offset.plus(&(*more).into()));
+            memory.note(when.clone(), region.clone(), offset, cell.clone());
+        }
+        self.cells = Cells::from([(0, Cell::kept(self.size, region, start, memory.log))]);
     }
 
     /// Puts something into it, if the condition holds.
@@ -602,6 +803,14 @@ impl Own {
         let new = if certain(when) { cell } else { either(when, cell, replaced) };
         self.cells.insert(at, new);
         Ok(())
+    }
+}
+
+/// A place in an object that starts somewhere in its region.
+fn sum(start: &Nat, offset: &Nat) -> Nat {
+    match &start.known {
+        Some(n) => offset.plus(n),
+        None => Nat::new(64, &start.value + &offset.value),
     }
 }
 
@@ -656,11 +865,20 @@ impl Memory {
                     (Ok(at), skip) => skip.add(at),
                     (Err(_), _) => Skip::Some(&way.offset.value + skip.value()),
                 };
-                let found = search(&own.cells, &at, ty, symbols)?;
+                let found = match &at {
+                    Skip::Some(at) if size_of(ty, symbols)? > 1 => {
+                        let owns = self.own.keys().copied().collect();
+                        let Source { region, offset, log } = own.as_given(owns, symbols);
+                        let offset = sum(&offset, &Nat::new(64, at.clone()));
+                        given(&region, &offset, ty, &log, symbols)?
+                    }
+                    _ => search(&own.cells, &at, ty, symbols)?,
+                };
                 let open = found.open && certain(&own.live);
                 Ok(Found { written: both(&own.live, &found.written), open, ..found })
             }
         };
+        let pointer = pointer.spread();
         let (last, others) = pointer.ways.split_last().expect("at least one");
         others.iter().try_fold(one(last)?, |rest, way| Ok(one(way)?.choose(&way.when, rest)))
     }
@@ -675,7 +893,8 @@ impl Memory {
         surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
         let bytes = size_of(ty, symbols)?;
-        self.put(pointer, &[(0, Cell::value(ty, bytes, value.clone()))], bytes, surely)
+        let cell = Cell::value(ty, bytes, value.clone());
+        self.put(pointer, &[(0, cell)], bytes, symbols, surely)
     }
 
     /// Writes one after the other, all inside of so many bytes.
@@ -684,6 +903,7 @@ impl Memory {
         pointer: &Pointer,
         cells: &[(u64, Cell)],
         bytes: u64,
+        symbols: &Symbols,
         surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
         if bytes == 0 {
@@ -692,6 +912,7 @@ impl Memory {
         let count = Nat::constant(64, &bytes.into());
         let there = [self.live(pointer), self.in_bounds(pointer, &count)];
         let sure = there.iter().all(|b| certain(b) || surely(b));
+        let pointer = pointer.spread();
         for way in &pointer.ways {
             match &way.base {
                 // Nothing is stored there.
@@ -708,8 +929,12 @@ impl Memory {
                     }
                 }
                 Base::Own(n) => {
-                    let at = place(way)?;
+                    let owns = self.own.keys().copied().collect();
                     let own = self.own.get_mut(n).expect("made before");
+                    let Ok(at) = place(way) else {
+                        own.put_somewhere(way, cells, bytes, owns, symbols);
+                        continue;
+                    };
                     if at.checked_add(bytes).is_none_or(|end| end > own.size) {
                         continue;
                     }
@@ -729,29 +954,57 @@ impl Memory {
     }
 
     /// What is in so many bytes, as cells that cover all of them.
-    fn pieces(&self, from: &Pointer, count: u64) -> Encoded<Vec<(u64, Cell)>> {
-        let way = match &from.ways[..] {
-            [only] => only,
-            _ => return Err("a copy from one of several places".into()),
+    fn pieces(&self, from: &Pointer, count: u64, symbols: &Symbols) -> Encoded<Vec<(u64, Cell)>> {
+        let from = from.spread();
+        let (last, others) = from.ways.split_last().expect("at least one");
+        if others.is_empty() {
+            return self.pieces_of(last, count, symbols);
+        }
+        // There is nothing at null, which is checked where a pointer is used.
+        let nothing = Cell { bytes: count, content: Content::zeros(), written: no() };
+        let of = |way: &Way| match &way.base {
+            Base::Null => Ok(vec![(0, nothing.clone())]),
+            _ => self.pieces_of(way, count, symbols),
         };
+        others.iter().try_fold(of(last)?, |rest, way| {
+            let these = of(way)?;
+            let alike = these.len() == rest.len()
+                && these.iter().zip(&rest).all(|(a, b)| (a.0, a.1.bytes) == (b.0, b.1.bytes));
+            if alike {
+                let each = these.into_iter().zip(rest);
+                let each =
+                    each.map(|((at, a), (_, b))| (at, either(&way.when, a, Cells::from([(0, b)]))));
+                return Ok(each.collect());
+            }
+            let (a, b) = (Rc::new(Cells::from_iter(these)), Rc::new(Cells::from_iter(rest)));
+            let content = Content::Either(way.when.clone(), a, b, 0);
+            Ok(vec![(0, Cell { bytes: count, content, written: yes() })])
+        })
+    }
+
+    fn pieces_of(&self, way: &Way, count: u64, symbols: &Symbols) -> Encoded<Vec<(u64, Cell)>> {
         match &way.base {
             Base::Null => Err("a copy from a null pointer".into()),
             Base::Given(region) => {
-                let cell = Cell::kept(count, region.clone(), way.offset.clone(), self.log.clone());
+                let log = touching(region, &way.offset, count, &self.log);
+                let cell = Cell::kept(count, region.clone(), way.offset.clone(), log);
                 Ok(vec![(0, cell)])
             }
             Base::Own(n) => {
-                let (own, at) = (&self.own[n], place(way)?);
+                let own = &self.own[n];
+                let Ok(at) = place(way) else {
+                    let owns = self.own.keys().copied().collect();
+                    let Source { region, offset, log } = own.as_given(owns, symbols);
+                    let offset = sum(&offset, &way.offset);
+                    let log = touching(&region, &offset, count, &log);
+                    return Ok(vec![(0, Cell::kept(count, region, offset, log))]);
+                };
                 if at.checked_add(count).is_none_or(|end| end > own.size) {
                     return Err("a copy past the end of a local variable".into());
                 }
                 let mut pieces = vec![];
                 let mut done = at;
-                let nothing = |bytes| Cell {
-                    bytes,
-                    content: Content::Filled(Nat::constant(8, &BigUint::ZERO)),
-                    written: no(),
-                };
+                let nothing = |bytes| Cell { bytes, content: Content::zeros(), written: no() };
                 for (start, cell) in overlapping(&own.cells, at, count) {
                     let (first, last) = (start.max(at), (start + cell.bytes).min(at + count));
                     if done < first {
@@ -774,14 +1027,15 @@ impl Memory {
         to: &Pointer,
         from: &Pointer,
         count: &Nat,
+        symbols: &Symbols,
         surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
         let count = known(count, "a number of bytes to copy")?;
         if count == 0 {
             return Ok(());
         }
-        let pieces = self.pieces(from, count)?;
-        self.put(to, &pieces, count, surely)
+        let pieces = self.pieces(from, count, symbols)?;
+        self.put(to, &pieces, count, symbols, surely)
     }
 
     pub fn fill(
@@ -789,11 +1043,12 @@ impl Memory {
         to: &Pointer,
         byte: &Nat,
         count: &Nat,
+        symbols: &Symbols,
         surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
         let bytes = known(count, "a number of bytes to fill")?;
         let cell = Cell { bytes, content: Content::Filled(byte.clone()), written: yes() };
-        self.put(to, &[(0, cell)], bytes, surely)
+        self.put(to, &[(0, cell)], bytes, symbols, surely)
     }
 
     pub fn free(&mut self, pointer: &Pointer) -> Encoded<()> {
@@ -849,6 +1104,10 @@ impl Memory {
                 let by = known(by, "an alignment")?;
                 match (by != 0 && self.own[n].align.is_multiple_of(by), place(way)) {
                     (true, Ok(at)) => Ok(Bool::from_bool(at % by == 0)),
+                    (true, Err(_)) => {
+                        let by = Int::from_u64(by);
+                        Ok(way.offset.value.modulo(&by).eq(Int::from_i64(0)))
+                    }
                     _ if pointer.ways.len() > 1 => {
                         symbols.approximate.set(true);
                         Ok(Bool::fresh_const("aligned"))
@@ -977,12 +1236,11 @@ fn chosen(condition: &Bool, a: Log, b: Log) -> Log {
     merged.log
 }
 
-fn together(condition: &Bool, a: Own, b: Own) -> Own {
-    let mut cells = Cells::new();
+/// Where cells of the two are, with those that overlap taken together.
+pub(crate) fn groups(a: &Cells, b: &Cells) -> Vec<(u64, u64)> {
     let mut waiting: Vec<(u64, u64)> =
-        a.cells.iter().chain(&b.cells).map(|(at, c)| (*at, *at + c.bytes)).collect();
+        a.iter().chain(b).map(|(at, c)| (*at, *at + c.bytes)).collect();
     waiting.sort_unstable();
-    // Cells that overlap on the two sides are looked at together.
     let mut groups: Vec<(u64, u64)> = vec![];
     for (start, end) in waiting {
         match groups.last_mut() {
@@ -990,7 +1248,12 @@ fn together(condition: &Bool, a: Own, b: Own) -> Own {
             _ => groups.push((start, end)),
         }
     }
-    for (start, end) in groups {
+    groups
+}
+
+fn together(condition: &Bool, a: Own, b: Own) -> Own {
+    let mut cells = Cells::new();
+    for (start, end) in groups(&a.cells, &b.cells) {
         let these = |own: &Own| -> Cells {
             let found = own.cells.range(start..end);
             found.map(|(at, c)| (at - start, c.clone())).collect()

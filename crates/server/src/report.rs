@@ -1,13 +1,13 @@
 //! What is known about a project, in words. Nothing counts as proved unless
 //! everything beneath it does.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value as Json, json};
 use stemma_core::ast::{Package, Program, Referred, Symbol, SymbolKind};
 use stemma_engine::places;
 use stemma_spec::checked::{Contract, Outcome, Rule};
-use stemma_spec::syntax::Item;
+use stemma_spec::syntax::{Item, Met, Requirement};
 use stemma_store::items::Formal;
 use stemma_store::proofs::{Approvals, Job, Proof, Status, Stored};
 use stemma_store::{Hash, hex};
@@ -21,8 +21,12 @@ pub enum Verdict {
     /// The contract contradicts itself, or does not fit the code.
     Faulty,
     Refuted,
+    /// A requirement names a function without a contract.
+    Missing,
     Unknown,
     Unsupported,
+    /// The code does not do it, and the chapter says why.
+    Unmet,
     /// Nobody has asked yet.
     Unchecked,
     /// In the queue.
@@ -38,8 +42,10 @@ impl Verdict {
         match self {
             Verdict::Faulty => "faulty",
             Verdict::Refuted => "refuted",
+            Verdict::Missing => "missing",
             Verdict::Unknown => "unknown",
             Verdict::Unsupported => "unsupported",
+            Verdict::Unmet => "unmet",
             Verdict::Unchecked => "unchecked",
             Verdict::Waiting => "waiting",
             Verdict::Open => "open",
@@ -81,12 +87,15 @@ pub struct Function {
     pub contract: Option<Uuid>,
     pub verdict: Verdict,
     pub lines: Vec<String>,
+    pub trusted: BTreeSet<String>,
 }
 
 /// What is known about a contract, over all functions it is about.
 pub struct ItemReport {
     pub verdict: Verdict,
     pub lines: Vec<String>,
+    /// Everything that is taken on trust beneath it, all the way down.
+    pub trusted: BTreeSet<String>,
     /// The functions.
     pub code: Vec<Code>,
     /// From the examination of the contract: its samples.
@@ -129,7 +138,7 @@ impl Report {
         }
         for f in &project.formals {
             // These are not about code, only what is about code uses them.
-            if !matches!(f.item, Item::Define(_) | Item::Type(_)) {
+            if !matches!(f.item, Item::Define(_) | Item::Type(_) | Item::Requirement(_)) {
                 report.contracts.entry(f.id).or_insert_with(|| ItemReport {
                     verdict: Verdict::Unchecked,
                     lines: vec!["There is no code to check it against.".into()],
@@ -137,7 +146,48 @@ impl Report {
                 });
             }
         }
+        for f in &project.formals {
+            if let Item::Requirement(r) = &f.item {
+                let known = report.requirement(project, r);
+                report.contracts.insert(f.id, known);
+            }
+        }
         report
+    }
+
+    /// A requirement is met as far as the contracts are kept that it names.
+    fn requirement(&self, project: &Project, r: &Requirement) -> ItemReport {
+        let mut entry = empty();
+        let names = match &r.met {
+            Met::By(names) => names,
+            Met::Not(reason) => {
+                entry.verdict = Verdict::Unmet;
+                entry.lines.push(format!("not met because {reason}"));
+                return entry;
+            }
+        };
+        for name in names {
+            let about = |f: &&Formal| matches!(&f.item, Item::Contract(c) if c.function == *name);
+            let mut contracts = project.formals.iter().filter(about).peekable();
+            if contracts.peek().is_none() {
+                entry.verdict = entry.verdict.min(Verdict::Missing);
+                entry.lines.push(format!("{name} has no contract"));
+            }
+            for known in contracts.filter_map(|f| self.contracts.get(&f.id)) {
+                entry.verdict = entry.verdict.min(known.verdict);
+                if known.verdict != Verdict::Proved {
+                    let how = match known.verdict {
+                        Verdict::Open => "rests on something that is not proved".into(),
+                        other => format!("is {}", other.name()),
+                    };
+                    entry.lines.push(format!("the contract of {name} {how}"));
+                }
+                entry.trusted.extend(known.trusted.iter().cloned());
+                entry.code.extend(known.code.iter().cloned());
+            }
+        }
+        entry.lines.extend(entry.trusted.iter().map(|t| format!("takes on trust: {t}")));
+        entry
     }
 
     pub fn json(&self, project: &Project, approvals: &Approvals) -> Json {
@@ -170,6 +220,7 @@ impl Report {
                 "closure": hex(&project.closures[&f.id].hash),
                 "verdict": known.map(|k| k.verdict.name()),
                 "lines": known.map(|k| &k.lines),
+                "trusted": known.map(|k| &k.trusted),
                 "approvals": own,
                 "lapsed": approvals.lapsed.contains(&f.id),
                 "reworded": approvals.reworded.contains(&f.id),
@@ -207,6 +258,7 @@ fn empty() -> ItemReport {
     ItemReport {
         verdict: Verdict::Proved,
         lines: vec![],
+        trusted: BTreeSet::new(),
         code: vec![],
         samples: Json::Null,
         params: vec![],
@@ -270,10 +322,8 @@ impl View<'_> {
                 verdict = Verdict::Open;
                 lines.push("counts only if its own contract makes sense".into());
             }
-            let trusted = self.trusted(relies, &own);
-            if !trusted.is_empty() {
-                lines.push(format!("takes on trust: {}", trusted.join("; ")));
-            }
+            let trusted = self.trusted(&program.instance, &own);
+            lines.extend(trusted.iter().map(|t| format!("takes on trust: {t}")));
             let (name, code) = self.symbol(&program.symbol, &program.instance);
             report.functions.push(Function {
                 repo: self.unit.stored.repo.clone(),
@@ -283,6 +333,7 @@ impl View<'_> {
                 contract: self.unit.item(&program.instance),
                 verdict,
                 lines,
+                trusted,
             });
         }
         // A function can have several reasons for not being translated.
@@ -301,6 +352,7 @@ impl View<'_> {
                 contract: None,
                 verdict: Verdict::Unsupported,
                 lines,
+                trusted: BTreeSet::new(),
             });
         }
 
@@ -329,9 +381,11 @@ impl View<'_> {
             for f in about {
                 verdict = verdict.min(f.verdict);
                 entry.lines.extend(f.lines.clone());
+                entry.trusted.extend(f.trusted.iter().cloned());
                 entry.code.push(f.code.clone());
             }
             if let Some(reason) = &contract.assumed {
+                entry.trusted.insert(format!("{}, because {reason}", contract.function));
                 entry.lines.push(format!("nothing is proved; it is assumed because: {reason}"));
             }
             if !contract.types().is_empty() {
@@ -415,31 +469,40 @@ impl View<'_> {
         }
     }
 
-    /// Why each assumed contract is assumed that a proof rests on, all the way
-    /// down.
+    /// What the proof of a function rests on without a proof, all the way down:
+    /// assumed contracts, and what the code itself says to assume.
     fn trusted(
         &self,
-        relies: &[String],
+        instance: &str,
         own: &[(Verdict, Vec<String>, Vec<String>)],
-    ) -> Vec<String> {
+    ) -> BTreeSet<String> {
+        let package = self.unit.package();
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut waiting: Vec<&str> = relies.iter().map(String::as_str).collect();
-        let mut found = vec![];
+        let mut waiting = vec![instance];
+        let mut found = BTreeSet::new();
         while let Some(name) = waiting.pop() {
             if !seen.insert(name) {
                 continue;
             }
             let contract = self.unit.set.contracts.iter().find(|(_, c)| c.instance == name);
-            if let Some(reason) = contract.and_then(|(_, c)| c.assumed.as_ref()) {
-                found.push(format!("{name}, because {reason}"));
+            if let Some((_, c)) = contract
+                && let Some(reason) = &c.assumed
+                && name != instance
+            {
+                found.insert(format!("{}, because {reason}", c.function));
             }
-            for (p, (_, _, relies)) in self.unit.package().programs.iter().zip(own) {
-                if p.instance == name {
-                    waiting.extend(relies.iter().map(String::as_str));
+            for (i, p) in package.programs.iter().enumerate().filter(|(_, p)| p.instance == name) {
+                waiting.extend(own[i].2.iter().map(String::as_str));
+                let Task::Prove(job) = &self.unit.programs[i] else { continue };
+                let Some(proof) = self.answers.proofs.get(&job.key) else { continue };
+                for one in proof.detail["assumptions"].as_array().into_iter().flatten() {
+                    let at = one[1][0].as_str().zip(one[1][1].as_u64());
+                    let at = at.and_then(|(i, n)| places::source(package, p.view, i, n as usize));
+                    let at = at.map_or("an unknown place".into(), |s| located(package, s));
+                    found.insert(format!("{} at {at}", one[0].as_str().unwrap_or("?")));
                 }
             }
         }
-        found.sort();
         found
     }
 

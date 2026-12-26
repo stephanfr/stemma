@@ -195,7 +195,7 @@ The engine handles a call in the first way that applies:
 
 An adapter never inlines. It writes every call as a call, and the engine decides. The query key includes the Core hash of each inlined body and the limits.
 
-A call through a function pointer, or a virtual call, is written `call indirect e(args)`. It is *unsupported* until it can be given a contract.
+A call through a function pointer is written `call indirect e(args)` and is *unsupported*. A virtual call of a function without a body is an ordinary call of a program that has parameters but no body. It can only be proved with a contract, and that contract can only be assumed. Any other virtual call stays *unsupported*.
 
 ## Packages
 
@@ -273,6 +273,9 @@ The text form shown above holds everything the binary form does, and tests are w
 - Any other variable becomes a region, which `alloc` makes where the variable's life begins and `free` ends where that ends.
 - Each read and write through a pointer asserts that the pointer is not null, that the region is live, that the bytes are inside, that the address is aligned, and for a read that they were written. Moving a pointer asserts that it stays inside the region or right behind it.
 - A function that is given a reference, or `this`, asserts at its start that it refers to something, and the parameter carries a note on what that is. C++ asks for this where the reference is made. A result that is written to memory the caller provides is a parameter with the note `result`.
+- A small class that holds other small classes becomes one local, or one parameter, for each field inside. A class that is passed or returned as raw bytes is put together from its fields, or is a gap.
+- The address of a constant is a region of its own with the constant's bytes. That a program changes a constant through a cast is not noticed there. Other global variables are gaps.
+- Clang makes the elements of an array in a loop that is not in the source. If it runs a constant number of times, it is written out.
 - Copying an object asserts that the source and the target are the same or have no bytes in common.
 - The captures of a lambda are the fields of its class, named after what they capture.
 - A loop made with `goto` is a gap. Every other loop gets the ID of its statement.

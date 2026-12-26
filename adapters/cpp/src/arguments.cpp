@@ -57,23 +57,37 @@ std::optional<Buffer> read_buffer(llvm::StringRef text) {
 }
 
 std::optional<std::vector<llvm::StringRef>> read_fields(llvm::StringRef text) {
-  if (!text.consume_front("{") || !text.consume_back("}"))
+  if (!text.starts_with("{") || !text.ends_with("}"))
     return std::nullopt;
   std::vector<llvm::StringRef> fields;
   size_t start = 0;
+  unsigned open = 0;
   bool inside = false;
+  const auto end = [&](size_t at) {
+    if (at > start)
+      fields.push_back(text.slice(start, at));
+    start = at + 1;
+  };
   for (size_t i = 0; i < text.size(); ++i) {
-    if (text[i] == '[')
-      inside = true;
-    else if (text[i] == ']')
-      inside = false;
-    else if (text[i] == ',' && !inside) {
-      fields.push_back(text.slice(start, i));
+    if (text[i] == '[' || text[i] == ']') {
+      inside = text[i] == '[';
+    } else if (inside) {
+      continue;
+    } else if (text[i] == '{') {
+      // Something stands in front of it, or it is a second one.
+      if (start != i || (!open && i))
+        return std::nullopt;
+      ++open;
       start = i + 1;
+    } else if (text[i] == '}') {
+      end(i);
+      if (!open--)
+        return std::nullopt;
+    } else if (text[i] == ',') {
+      end(i);
     }
   }
-  fields.push_back(text.substr(start));
-  return fields;
+  return open ? std::nullopt : std::optional(fields);
 }
 
 } // namespace stemma

@@ -199,6 +199,22 @@ symbol "unsupported.pointer/0" loop "for" in "unsupported.pointer"
   signature "for"
   at "x" 29:3-29:9
   hash "0000000000000000000000000000000000000000000000000000000000000081"
+symbol "broken.records" function "broken.records"
+  signature "broken.records(const uint8_t*, size_t)"
+  at "x" 90:1-90:2
+  hash "00000000000000000000000000000000000000000000000000000000000000dd"
+symbol "fixed.records" function "fixed.records"
+  signature "fixed.records(const uint8_t*, size_t)"
+  at "x" 91:1-91:2
+  hash "00000000000000000000000000000000000000000000000000000000000000df"
+symbol "broken.records/0" loop "while" in "broken.records"
+  signature "while"
+  at "x" 90:3-90:9
+  hash "00000000000000000000000000000000000000000000000000000000000000de"
+symbol "fixed.records/0" loop "while" in "fixed.records"
+  signature "while"
+  at "x" 91:3-91:9
+  hash "00000000000000000000000000000000000000000000000000000000000000e0"
 
 source 1 "x" 1:1-1:2
 source 2 "x" 2:1-2:2
@@ -730,4 +746,50 @@ program "unsupported.write" symbol "unsupported.write" {
     goto done  @1
   block done:
     return {}  @1
+}
+program "broken.records" symbol "broken.records" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "broken.records/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, 1:bv32)  @3
+    i := bvadd(i, bvadd(zext<64>(b), 1:bv64))  @3
+    goto head  @3
+  block done:
+    return s  @4
+}
+program "fixed.records" symbol "fixed.records" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv64 as "i", s: bv32 as "s", q: ptr, b: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.records/0":
+    if ult(i, n) then body else done  @2
+  block body:
+    q := ptr_add(p, i)  @3
+    assert live(q)  check live  @3
+    assert in_bounds(q, 1:bv64)  check bounds  @3
+    assert initialized(q, 1:bv64)  check written  @3
+    b := load bv8, q  @3
+    s := bvadd(s, 1:bv32)  @3
+    i := bvadd(i, ite(b == 0:bv8, 1:bv64, zext<64>(b)))  @3
+    goto head  @3
+  block done:
+    return s  @4
 }

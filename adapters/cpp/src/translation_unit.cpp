@@ -16,6 +16,7 @@
 
 #include "apply.h"
 #include "code_hash.h"
+#include "made_loops.h"
 
 namespace stemma {
 
@@ -75,7 +76,11 @@ public:
   // Symbols, in the order they are written.
 
   bool VisitFunctionDecl(clang::FunctionDecl *f) {
-    if (!f->isThisDeclarationADefinition() || is_lambda_call(*f))
+    // Calls name a virtual function that has no body anywhere.
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(f);
+    const bool named = method && method->isPureVirtual() && !f->hasBody() &&
+                       !llvm::isa<clang::CXXDestructorDecl>(method);
+    if ((!f->isThisDeclarationADefinition() && !named) || is_lambda_call(*f))
       return true;
     const clang::FunctionTemplateDecl *described =
         f->getDescribedFunctionTemplate();
@@ -174,6 +179,32 @@ public:
     return found == ids.end() ? "" : found->second;
   }
 
+  /// The symbol of a member function that the compiler wrote, made here if the
+  /// class is part of the project. It is at the class, and changes with it.
+  std::string implicit(const clang::FunctionDecl &f) {
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&f);
+    if (!method || !f.isImplicit() || is_lambda(method->getParent()))
+      return "";
+    if (const std::string known = symbol_id(&f); !known.empty())
+      return known;
+    const clang::CXXRecordDecl *made_for = method->getParent();
+    if (const auto *pattern = made_for->getTemplateInstantiationPattern())
+      made_for = pattern;
+    if (const auto *definition = made_for->getDefinition())
+      made_for = definition;
+    core::Symbol *symbol =
+        add(f, made_for->getSourceRange(), core::SYMBOL_KIND_FUNCTION);
+    if (!symbol)
+      return "";
+    llvm::raw_string_ostream signature(*symbol->mutable_signature());
+    f.print(signature, policy);
+    TokenHash hash(sources, context.getLangOpts());
+    hash.add(symbol->signature());
+    add_fields(hash, *made_for);
+    symbol->set_source_hash(hash.finish());
+    return symbol->id();
+  }
+
   /// The loops written in a function.
   std::vector<FunctionInfo::Loop> loops_of(const std::string &function) const {
     std::vector<FunctionInfo::Loop> all;
@@ -191,10 +222,17 @@ public:
   /// A small class with its record type, which this adds to the package.
   std::optional<SmallClass> small(clang::QualType type) {
     auto found = small_class(type, context);
-    if (found)
-      found->type = record_type(
-          *type.getCanonicalType()->getAsCXXRecordDecl()->getDefinition());
-    return found && !found->type.empty() ? found : std::nullopt;
+    if (!found)
+      return std::nullopt;
+    found->type = record_type(
+        *type.getCanonicalType()->getAsCXXRecordDecl()->getDefinition());
+    bool complete = !found->type.empty();
+    for (SmallClass::Field &field : found->fields)
+      for (SmallClass::Within &within : field.within) {
+        within.type = record_type(*within.declared);
+        complete &= !within.type.empty();
+      }
+    return complete ? found : std::nullopt;
   }
 
   /// The type as memory holds it, or nothing if it is too large.
@@ -707,6 +745,8 @@ FunctionInfo describe(const clang::FunctionDecl *decl,
   if (source->hasBody(definition))
     source = definition;
   info.symbol = reader.symbol_id(source);
+  if (info.symbol.empty() && definition)
+    info.symbol = reader.implicit(*source);
   // Its definition may be in another file of the project, which is known once
   // all of them are read.
   if (info.symbol.empty() && !definition)
@@ -729,12 +769,21 @@ FunctionInfo describe(const clang::FunctionDecl *decl,
       refers.set_what(p.what == What::Object  ? core::REFERRED_OBJECT
                       : p.what == What::Place ? core::REFERRED_PLACE
                                               : core::REFERRED_RESULT);
+      if (p.carried)
+        one.carried = size_of(*p.object, context);
     }
     info.parameters.push_back(std::move(one));
   }
   info.loops = reader.loops_of(info.symbol);
   if (passed.result)
     info.small_result = reader.small(*passed.result);
+  if (passed.carried_result)
+    if (auto type = reader.held(*passed.carried_result)) {
+      FunctionInfo::Carried &result = info.carried_result.emplace();
+      *result.refers.mutable_type() = std::move(*type);
+      result.refers.set_what(core::REFERRED_RESULT);
+      result.size = size_of(*passed.carried_result, context);
+    }
   info.unchecked = decl->hasAttr<clang::NoSanitizeAttr>() ||
                    source->hasAttr<clang::NoSanitizeAttr>();
   info.has_open_enum =
@@ -752,6 +801,13 @@ void translate_all(llvm::Module &module, const FunctionInfos &infos,
   FileNames files(context.getSourceManager(), roots);
   SourceMap sources(context.getSourceManager(), context.getLangOpts(), files,
                     out.source_map);
+  // The code of a release build stays as it is, since facts are about that.
+  if (view == core::VIEW_SAFETY)
+    for (const llvm::Function *f :
+         name_virtual_calls(module, infos.virtual_calls))
+      if (const auto info = infos.find(f->getName().str());
+          info != infos.end() && !info->second.symbol.empty())
+        out.translated.push_back(translate(*f, infos, sources, view));
   std::vector<llvm::Function *> wanted;
   for (llvm::Function &f : module) {
     const auto info = infos.find(f.getName().str());
@@ -762,6 +818,8 @@ void translate_all(llvm::Module &module, const FunctionInfos &infos,
   }
   CodeHasher hasher(module);
   for (llvm::Function *f : wanted) {
+    if (view == core::VIEW_SAFETY)
+      write_out_made_loops(*f);
     TranslatedFunction made = translate(*f, infos, sources, view);
     if (view == core::VIEW_CONTRACT)
       if (const auto hash = hasher.hash(*f))
@@ -873,6 +931,7 @@ TranslationUnit read_translation_unit(const CompileCommand &command,
 
         const std::string main_file =
             files.name(context.getSourceManager().getMainFileID());
+        infos.exceptions = context.getLangOpts().CXXExceptions;
         Lister lister(module, files, out);
         clang::PrintingPolicy policy = context.getPrintingPolicy();
         policy.TerseOutput = true;
@@ -891,6 +950,22 @@ TranslationUnit read_translation_unit(const CompileCommand &command,
           result.set_name(info.name.empty() ? mangled : info.name);
           result.set_symbol(info.symbol);
           out.functions.push_back(std::move(result));
+        }
+        std::map<std::string, const clang::CXXMethodDecl *> named;
+        infos.virtual_calls = find_virtual_calls(context, named);
+        for (const auto &[call, mangled] :
+             match_virtual_calls(module, infos.virtual_calls)) {
+          if (infos.contains(mangled))
+            continue;
+          // Only to look at: the code itself stays as it is.
+          llvm::Function *seen = declared_by(*call, mangled, nullptr);
+          const clang::CXXMethodDecl *method = named.at(mangled);
+          FunctionInfo info = describe(method, *seen, reader, policy, files);
+          info.instance = method->isExternallyVisible()
+                              ? mangled
+                              : mangled + " in " + main_file;
+          infos[mangled] = std::move(info);
+          delete seen;
         }
         // Last, since it can lay out types the code generator never needed.
         reader.types();

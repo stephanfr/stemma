@@ -15,6 +15,7 @@
 #include <llvm/IR/Operator.h>
 
 #include "checks.h"
+#include "made_loops.h"
 
 namespace stemma {
 
@@ -127,8 +128,10 @@ class Translator {
 public:
   Translator(const llvm::Function &function, const FunctionInfos &infos,
              SourceMap &sources)
-      : function(function), infos(infos), sources(sources),
-        dominators(const_cast<llvm::Function &>(function)) {}
+      : function(function), infos(infos), sources(sources), dominators() {
+    if (!function.isDeclaration())
+      dominators.recalculate(const_cast<llvm::Function &>(function));
+  }
 
   TranslatedFunction run(const FunctionInfo &info, ir::View view) {
     result.info = info;
@@ -149,6 +152,13 @@ public:
           start());
     names();
     signature();
+    if (function.isDeclaration()) {
+      gap("cpp.indirect-call",
+          "it is virtual, and which function a call reaches is only known "
+          "when the program runs",
+          start());
+      return std::move(result);
+    }
     find_blocks();
     find_tests();
     find_variables();
@@ -181,6 +191,7 @@ public:
       program.clear_blocks();
       program.clear_locals();
       result.callees.clear();
+      result.globals.clear();
     }
     return std::move(result);
   }
@@ -224,7 +235,9 @@ private:
 
   /// A name for something that a value needs beside itself.
   std::string beside(const llvm::Value &value, const char *what) {
-    std::string name = name_of(value) + "." + what;
+    const auto known = value_names.find(&value);
+    std::string name =
+        (known == value_names.end() ? "call" : known->second) + "." + what;
     while (!taken.insert(name).second)
       name += "'";
     return name;
@@ -356,7 +369,8 @@ private:
       const bool in_memory =
           a.hasStructRetAttr()
               ? !known || !known->refers
-              : a.hasByValAttr() || (known && known->in_memory);
+              : a.hasByValAttr() ||
+                    (known && known->in_memory && !known->refers);
       if (in_memory) {
         gap("cpp.class-value",
             a.hasStructRetAttr() ? whose + "the result is a class in memory"
@@ -369,6 +383,8 @@ private:
         complete = false;
       } else if (const SmallClass *small = small_parameter(about, a.getArgNo()))
         *d.add_params() = record(*small);
+      else if (known && known->carried)
+        d.add_params()->mutable_ptr();
       else if (a.hasStructRetAttr())
         // Clang does not mark it, but it always has a value.
         d.add_params()->mutable_ptr();
@@ -379,13 +395,17 @@ private:
       else
         complete = false;
     }
-    if (about.small_result)
+    if (about.small_result) {
       *d.mutable_returns() = record(*about.small_result);
-    else if (const auto t =
-                 passed(*f.getReturnType(),
-                        f.hasRetAttribute(llvm::Attribute::NoUndef) ||
-                            !about.returns_class,
-                        whose + "result", where))
+    } else if (about.carried_result) {
+      // Behind the others, so that those keep their places.
+      d.add_params()->mutable_ptr();
+      d.mutable_returns()->mutable_unit();
+    } else if (const auto t =
+                   passed(*f.getReturnType(),
+                          f.hasRetAttribute(llvm::Attribute::NoUndef) ||
+                              !about.returns_class,
+                          whose + "result", where))
       *d.mutable_returns() = *t;
     else
       complete = false;
@@ -393,7 +413,7 @@ private:
       gap("cpp.unsupported", whose + "number of parameters varies", where);
       complete = false;
     }
-    if (!f.doesNotThrow()) {
+    if (!f.doesNotThrow() && infos.exceptions) {
       ir::Raise &raise = *d.add_raises();
       raise.set_kind(exception);
       raise.mutable_payload()->mutable_unit();
@@ -419,6 +439,19 @@ private:
                                                           : a.getName().str());
       if (small)
         parts[&a] = parts_of(name_of(a), *small);
+      if (known && known->carried) {
+        carried[&a] = {variable(name_of(a)), known->carried->data};
+        param.set_source_name(known->name);
+      }
+    }
+    if (const auto &made = result.info.carried_result) {
+      ir::Variable &param = *result.program.add_params();
+      while (!taken.insert(result_name).second)
+        result_name += "'";
+      param.set_name(result_name);
+      param.mutable_type()->mutable_ptr();
+      param.set_source_name("(result)");
+      *param.mutable_refers() = made->refers;
     }
     *result.program.mutable_returns() = found->returns();
     *result.program.mutable_raises() = found->raises();
@@ -487,10 +520,12 @@ private:
     const uint32_t where = source(jump);
     if (!dominators.dominates(&head, &from))
       return gap("cpp.loop", "it has a loop with more than one way in", where);
-    const llvm::MDNode *about = jump.getMetadata(llvm::LLVMContext::MD_loop);
-    const llvm::DILocation *written = nullptr;
-    for (unsigned n = 1; about && !written && n < about->getNumOperands(); ++n)
-      written = llvm::dyn_cast<llvm::DILocation>(about->getOperand(n));
+    // A `continue` that ends the life of a variable has no note of its own, but
+    // the other jumps to the same place have.
+    const llvm::DILocation *written = noted_loop(jump);
+    for (const llvm::BasicBlock *other : llvm::predecessors(&head))
+      if (!written && dominators.dominates(&head, other))
+        written = noted_loop(*other->getTerminator());
     if (!written)
       return gap("cpp.loop", "it has a loop made with `goto`", where);
     std::vector<std::string> found;
@@ -565,10 +600,19 @@ private:
       }
       cases.set_else_(name_of(*choice->getDefaultDest()));
     } else if (const auto *back = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
+      if (const auto &made = result.info.carried_result) {
+        const llvm::Value &value = *back->getReturnValue();
+        const auto from = carrier(value, i);
+        if (!from)
+          return gap("cpp.class-value", "it returns the bytes of a class",
+                     where);
+        copy_class(variable(result_name), *from, made->size.data, where);
+      }
       // The result is in a local by now, so nothing below reads this memory.
       for (const llvm::AllocaInst *a : until_return)
         *statement(where).mutable_free() = variable(name_of(*a));
-      if (const llvm::Value *value = back->getReturnValue())
+      if (const llvm::Value *value = back->getReturnValue();
+          value && !result.info.carried_result)
         *end.mutable_return_() =
             result.info.small_result
                 ? whole(*value, *result.info.small_result, i)
@@ -693,6 +737,10 @@ private:
           source(user));
       return {};
     }
+    if (carried.contains(&value)) {
+      gap("cpp.class-value", "it uses the bytes of a class", source(user));
+      return {};
+    }
     if (const llvm::ConstantInt *known = constant(&value))
       return value.getType()->isIntegerTy(1) ? boolean(known->isOne())
                                              : bits(known->getValue());
@@ -704,13 +752,127 @@ private:
       return null;
     }
     if (value.getType()->isPointerTy()) {
-      gap("cpp.memory", "it uses the address of a global variable or function",
+      const auto [global, offset] = global_of(value);
+      if (const std::string name = global ? use(*global) : ""; !name.empty()) {
+        ir::Expr address;
+        address.set_op(ir::OP_GLOBAL);
+        address.set_name(name);
+        return offset ? apply(ir::OP_PTR_ADD,
+                              {std::move(address), bits(64, offset)})
+                      : address;
+      }
+      gap("cpp.memory",
+          "it uses the address of a function, or of a global variable that is "
+          "not a plain constant",
           source(user));
       return {};
     }
     if (type(*value.getType(), "a value", source(user)))
       unsupported(user);
     return {};
+  }
+
+  // Constants. Only those are known to hold the same bytes at any time.
+
+  /// The global variable that an address is in, and how far.
+  std::pair<const llvm::GlobalVariable *, uint64_t>
+  global_of(const llvm::Value &pointer) const {
+    if (!pointer.getType()->isPointerTy() ||
+        !llvm::isa<llvm::Constant>(pointer))
+      return {nullptr, 0};
+    llvm::APInt offset(64, 0);
+    const auto *found = llvm::dyn_cast<llvm::GlobalVariable>(
+        pointer.stripAndAccumulateInBoundsConstantOffsets(
+            function.getDataLayout(), offset));
+    return {offset.isNegative() ? nullptr : found, offset.getZExtValue()};
+  }
+
+  /// Adds a constant to the package and returns its name, or an empty string if
+  /// it is not one, or not all of its bytes are known.
+  std::string use(const llvm::GlobalVariable &g) {
+    if (!g.isConstant() || !g.hasDefinitiveInitializer() || g.isThreadLocal() ||
+        g.isExternallyInitialized() || g.getAddressSpace())
+      return "";
+    if (const auto known = constants.find(&g); known != constants.end())
+      return known->second;
+    // Without a name that the linker knows, it is one for each function: an
+    // inline function in two files would otherwise use two.
+    const char *kind =
+        result.program.view() == ir::VIEW_SAFETY ? "/constant " : "/released ";
+    const std::string name =
+        g.hasLocalLinkage()
+            ? result.info.instance + kind + std::to_string(constants.size() + 1)
+            : g.getName().str();
+    const llvm::DataLayout &layout = function.getDataLayout();
+    const uint64_t size =
+        layout.getTypeAllocSize(g.getValueType()).getFixedValue();
+    if (!size || size > widest)
+      return "";
+    std::vector<std::optional<uint8_t>> bytes(size);
+    if (!add_bytes(*g.getInitializer(), 0, bytes) ||
+        !llvm::all_of(bytes, [](const auto &byte) { return byte.has_value(); }))
+      return "";
+    ir::Global made;
+    made.set_name(name);
+    llvm::raw_string_ostream type(*made.mutable_source_type());
+    g.getValueType()->print(type, false, true);
+    made.set_size(size);
+    made.set_align(layout.getPreferredAlign(&g).value());
+    if (g.getAlign())
+      made.set_align(g.getAlign()->value());
+    std::string all;
+    for (const auto &byte : bytes)
+      all += static_cast<char>(*byte);
+    made.set_constant(all);
+    result.globals.emplace(name, std::move(made));
+    constants.emplace(&g, name);
+    return name;
+  }
+
+  /// Returns false for anything but numbers and null pointers. Bytes between
+  /// fields are left without a value.
+  bool add_bytes(const llvm::Constant &c, uint64_t at,
+                 std::vector<std::optional<uint8_t>> &bytes) const {
+    const llvm::DataLayout &layout = function.getDataLayout();
+    const uint64_t size = layout.getTypeStoreSize(c.getType()).getFixedValue();
+    if (llvm::isa<llvm::ConstantAggregateZero, llvm::ConstantPointerNull>(c)) {
+      for (uint64_t i = 0; i < size; ++i)
+        bytes.at(at + i) = 0;
+      return true;
+    }
+    if (const auto *number = llvm::dyn_cast<llvm::ConstantInt>(&c)) {
+      const llvm::APInt &value = number->getValue();
+      if (value.getBitWidth() % 8)
+        return false;
+      for (uint64_t i = 0; i < size; ++i)
+        bytes.at(at + (layout.isLittleEndian() ? i : size - 1 - i)) =
+            static_cast<uint8_t>(
+                value.extractBitsAsZExtValue(8, static_cast<unsigned>(8 * i)));
+      return true;
+    }
+    if (!llvm::isa<llvm::ConstantStruct, llvm::ConstantArray,
+                   llvm::ConstantDataArray>(c))
+      return false;
+    auto *type = llvm::dyn_cast<llvm::StructType>(c.getType());
+    for (unsigned i = 0; const llvm::Constant *part = c.getAggregateElement(i);
+         ++i) {
+      const uint64_t offset =
+          type ? layout.getStructLayout(type)
+                     ->getElementOffset(i)
+                     .getFixedValue()
+               : i * layout.getTypeAllocSize(part->getType()).getFixedValue();
+      if (!add_bytes(*part, at + offset, bytes))
+        return false;
+    }
+    return true;
+  }
+
+  /// Writing to a constant is undefined, however the pointer was made.
+  bool writes_constant(const llvm::Value &pointer, uint32_t where) {
+    if (!global_of(pointer).first)
+      return false;
+    gap("cpp.memory", "it writes to a global variable", where);
+    return true;
   }
 
   // Instructions
@@ -1075,6 +1237,8 @@ private:
   }
 
   void load(const llvm::LoadInst &i) {
+    if (only_carried(i))
+      return; // whoever takes the class copies it from memory
     if (const auto at = place_of(i.getPointerOperand()))
       return load_fields(i, *at);
     const auto *a = llvm::dyn_cast<llvm::AllocaInst>(i.getPointerOperand());
@@ -1282,6 +1446,7 @@ private:
           pointers.push_back(user);
         } else if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
           if (!load->isSimple() || !load->getType()->isIntegerTy() ||
+              only_carried(*load) ||
               load->hasMetadata(llvm::LLVMContext::MD_range) ||
               !range(offset, load->getType()->getIntegerBitWidth(),
                      &Accesses::loads, *load))
@@ -1289,7 +1454,7 @@ private:
         } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
           const llvm::Type &type = *store->getValueOperand()->getType();
           if (!store->isSimple() || store->getValueOperand() == pointer ||
-              !type.isIntegerTy() ||
+              is_carried(*store->getValueOperand()) || !type.isIntegerTy() ||
               !range(offset, type.getIntegerBitWidth(), &Accesses::stores,
                      *store))
             return false;
@@ -1419,8 +1584,17 @@ private:
                                     const SmallClass &small) {
     std::vector<Part> all;
     for (const SmallClass::Field &field : small.fields) {
-      ir::Expr value = apply(ir::OP_FIELD, {variable(name)});
-      value.set_name(field.name);
+      ir::Expr value = variable(name);
+      const auto part = [&](const std::string &of) {
+        value = apply(ir::OP_FIELD, {std::move(value)});
+        value.set_name(of);
+      };
+      for (const SmallClass::Within &within : field.within)
+        part(within.name);
+      part(field.name);
+      if (field.truth)
+        value = apply(ir::OP_ITE, {std::move(value), bits(field.width, 1),
+                                   bits(field.width, 0)});
       all.push_back(
           {field.offset, field.width, field.pointer, std::move(value)});
     }
@@ -1456,13 +1630,45 @@ private:
   /// A class as Core's record, from the integer that Clang passes.
   ir::Expr whole(const llvm::Value &value, const SmallClass &small,
                  const llvm::Instruction &user) {
+    size_t next = 0;
+    return whole(value, small, small.type, 0, next, user);
+  }
+
+  /// The same for one that is so many classes deep inside of it, and whose
+  /// first field is the next one.
+  ir::Expr whole(const llvm::Value &value, const SmallClass &small,
+                 const std::string &type, size_t depth, size_t &next,
+                 const llvm::Instruction &user) {
     ir::Expr made;
     made.set_op(ir::OP_RECORD);
-    made.set_name(small.type);
-    for (const SmallClass::Field &field : small.fields) {
-      made.add_fields(field.name);
-      *made.add_args() =
+    made.set_name(type);
+    const std::vector<SmallClass::Within> path = small.fields[next].within;
+    const auto here = [&](const SmallClass::Field &field) {
+      return field.within.size() >= depth &&
+             std::equal(path.begin(), path.begin() + static_cast<long>(depth),
+                        field.within.begin(), [](const auto &a, const auto &b) {
+                          return a.name == b.name;
+                        });
+    };
+    while (next < small.fields.size() && here(small.fields[next])) {
+      const SmallClass::Field &field = small.fields[next];
+      if (field.within.size() > depth) {
+        made.add_fields(field.within[depth].name);
+        *made.add_args() = whole(value, small, field.within[depth].type,
+                                 depth + 1, next, user);
+        continue;
+      }
+      ++next;
+      ir::Expr held =
           bits_of(value, field.offset, field.width, field.pointer, user);
+      if (field.truth) {
+        // Clang only tests this where the field is used as a `bool`.
+        check(apply(ir::OP_ULE, {held, bits(field.width, 1)}),
+              "cpp.invalid-value", source(user));
+        held = apply(ir::OP_NE, {std::move(held), bits(field.width, 0)});
+      }
+      made.add_fields(field.name);
+      *made.add_args() = std::move(held);
     }
     return made;
   }
@@ -1572,6 +1778,16 @@ private:
   /// A conversion that keeps the fields: Clang's way from the width of a class
   /// to that of a register, and back.
   bool resized(const llvm::CastInst &i) {
+    if (llvm::isa<llvm::TruncInst, llvm::ZExtInst>(i)) {
+      if (only_carried(i))
+        return true; // whoever takes the class copies it from memory
+      if (const auto known = carried.find(i.getOperand(0));
+          known != carried.end() &&
+          known->second.second * 8 <= i.getType()->getIntegerBitWidth()) {
+        carried[&i] = known->second;
+        return true;
+      }
+    }
     const auto known = parts.find(i.getOperand(0));
     if (known == parts.end() || !llvm::isa<llvm::TruncInst, llvm::ZExtInst>(i))
       return false;
@@ -1582,6 +1798,98 @@ private:
         kept.push_back(part);
     parts[&i] = std::move(kept);
     return true;
+  }
+
+  // Classes in registers that are more than their fields. Clang moves them
+  // there from memory just before a call or `return`, and back right behind it.
+  // Core passes a pointer to the memory instead, so nothing looks at the bytes.
+
+  /// Whether a value is only read to pass such a class on.
+  bool only_carried(const llvm::Value &value) const {
+    if (!llvm::isa<llvm::LoadInst, llvm::TruncInst, llvm::ZExtInst>(value) ||
+        value.use_empty())
+      return false;
+    if (const auto *cast = llvm::dyn_cast<llvm::CastInst>(&value);
+        cast && !llvm::isa<llvm::LoadInst>(cast->getOperand(0)))
+      return false;
+    return llvm::all_of(value.uses(), [&](const llvm::Use &use) {
+      const llvm::User *user = use.getUser();
+      if (llvm::isa<llvm::ReturnInst>(user))
+        return result.info.carried_result.has_value();
+      if (llvm::isa<llvm::TruncInst, llvm::ZExtInst>(user))
+        return only_carried(*user);
+      const auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+      if (!call || !call->isArgOperand(&use) || !call->getCalledFunction())
+        return false;
+      const auto info = infos.find(call->getCalledFunction()->getName().str());
+      const unsigned n = call->getArgOperandNo(&use);
+      return info != infos.end() && n < info->second.parameters.size() &&
+             info->second.parameters[n].carried;
+    });
+  }
+
+  /// Whether such a class was just given to this function.
+  bool is_carried(const llvm::Value &value) const {
+    if (const auto *a = llvm::dyn_cast<llvm::Argument>(&value))
+      return a->getArgNo() < result.info.parameters.size() &&
+             result.info.parameters[a->getArgNo()].carried;
+    if (const auto *cast = llvm::dyn_cast<llvm::CastInst>(&value))
+      return is_carried(*cast->getOperand(0));
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&value);
+    const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+    const auto info =
+        callee ? infos.find(callee->getName().str()) : infos.end();
+    return info != infos.end() && info->second.carried_result;
+  }
+
+  /// The memory that holds the class which a value was read from.
+  std::optional<ir::Expr> carrier(const llvm::Value &value,
+                                  const llvm::Instruction &user) {
+    if (const auto known = carried.find(&value); known != carried.end())
+      return known->second.first;
+    const llvm::Value *from = &value;
+    while (const auto *cast = llvm::dyn_cast<llvm::CastInst>(from))
+      from = cast->getOperand(0);
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(from);
+    if (!load || !load->isSimple() || !only_carried(*load) ||
+        load->getParent() != user.getParent())
+      return std::nullopt;
+    // It has to be the same by then.
+    for (const llvm::Instruction *i = load->getNextNode(); i && i != &user;
+         i = i->getNextNode())
+      if (const auto *life = llvm::dyn_cast<llvm::LifetimeIntrinsic>(i);
+          i->mayWriteToMemory() &&
+          (!life ||
+           base_of(load->getPointerOperand()).first == life->getArgOperand(0)))
+        return std::nullopt;
+    const uint32_t where = source(*load);
+    check_access(*load->getPointerOperand(), 1, load->getAlign().value(), *load,
+                 where);
+    return operand(*load->getPointerOperand(), *load);
+  }
+
+  void copy_class(ir::Expr to, ir::Expr from, uint64_t bytes, uint32_t where) {
+    for (const ir::Expr *p : {&to, &from})
+      check(apply(ir::OP_IN_BOUNDS, {*p, bits(64, bytes)}), "cpp.out-of-bounds",
+            where);
+    ir::Copy &made = *statement(where).mutable_copy();
+    *made.mutable_destination() = std::move(to);
+    *made.mutable_source() = std::move(from);
+    *made.mutable_count() = bits(64, bytes);
+  }
+
+  /// Memory for a class that has no variable in the source.
+  ir::Expr room(const std::string &name, const ClassSize &size,
+                uint32_t where) {
+    ir::Type pointer;
+    pointer.mutable_ptr();
+    declare(name, pointer);
+    ir::Alloc &made = *statement(where).mutable_alloc();
+    made.set_target(name);
+    *made.mutable_size() = bits(64, size.size);
+    made.set_align(size.align);
+    made.set_kind(ir::REGION_KIND_STACK);
+    return variable(name);
   }
 
   // Memory. A variable whose address is used becomes memory of its own.
@@ -1744,7 +2052,7 @@ private:
       const auto *masked = llvm::dyn_cast<llvm::BinaryOperator>(&left);
       const auto *number =
           masked && masked->getOpcode() == llvm::Instruction::And
-              ? llvm::dyn_cast<llvm::PtrToIntInst>(masked->getOperand(0))
+              ? llvm::dyn_cast<llvm::PtrToIntOperator>(masked->getOperand(0))
               : nullptr;
       const llvm::ConstantInt *mask =
           number ? constant(masked->getOperand(1)) : nullptr;
@@ -1936,12 +2244,21 @@ private:
     const uint64_t bytes = function.getDataLayout()
                                .getTypeStoreSize(value.getType())
                                .getFixedValue();
+    if (writes_constant(pointer, where))
+      return;
     const auto store = [&](ir::Expr to, ir::Type t, ir::Expr what) {
       ir::Store &s = *statement(where).mutable_store();
       *s.mutable_type() = std::move(t);
       *s.mutable_pointer() = std::move(to);
       *s.mutable_value() = std::move(what);
     };
+    if (const auto known = carried.find(&value); known != carried.end()) {
+      const auto &[from, size] = known->second;
+      if (size > bytes)
+        return gap("cpp.class-value", "it stores a part of a class", where);
+      check_access(pointer, size, i.getAlign().value(), i, where);
+      return copy_class(operand(pointer, i), from, size, where);
+    }
     if (const auto known = parts.find(&value); known != parts.end()) {
       check_access(pointer, bytes, i.getAlign().value(), i, where);
       for (const Part &part : known->second) {
@@ -1998,7 +2315,7 @@ private:
                  where);
     const uint64_t bytes = length->getZExtValue();
     const llvm::Value &to = *i.getRawDest(), &from = *i.getRawSource();
-    if (!bytes)
+    if (!bytes || writes_constant(to, where))
       return;
     check_access(to, bytes, i.getDestAlign().valueOrOne().value(), i, where);
     check_access(from, bytes, i.getSourceAlign().valueOrOne().value(), i,
@@ -2019,7 +2336,7 @@ private:
       return gap("cpp.memory", "it fills a number of bytes that varies", where);
     const uint64_t bytes = length->getZExtValue();
     const llvm::Value &to = *i.getRawDest();
-    if (!bytes)
+    if (!bytes || writes_constant(to, where))
       return;
     check_access(to, bytes, i.getDestAlign().valueOrOne().value(), i, where);
     ir::Fill &made = *statement(where).mutable_fill();
@@ -2058,7 +2375,7 @@ private:
                     "`" + info->second.name + "`, which it calls: ", where);
     if (!signature)
       return;
-    if (!callee->doesNotThrow() && function.doesNotThrow())
+    if (!callee->doesNotThrow() && function.doesNotThrow() && infos.exceptions)
       return gap("cpp.exception",
                  "it calls `" + info->second.name +
                      "`, which may throw, but may not throw itself",
@@ -2071,9 +2388,29 @@ private:
     for (unsigned n = 0; n < i.arg_size(); ++n) {
       const llvm::Value &arg = *i.getArgOperand(n);
       const SmallClass *small = small_parameter(info->second, n);
+      if (const auto size = n < info->second.parameters.size()
+                                ? info->second.parameters[n].carried
+                                : std::nullopt) {
+        const auto from = carrier(arg, i);
+        if (!from)
+          return gap("cpp.class-value", "it passes on the bytes of a class",
+                     where);
+        // As in C++, the function gets an object of its own.
+        const ir::Expr copy =
+            room(beside(i, ("copy" + std::to_string(n)).c_str()), *size, where);
+        copy_class(copy, *from, size->data, where);
+        args.push_back(copy);
+        continue;
+      }
       args.push_back(small ? whole(arg, *small, i) : operand(arg, i));
     }
-    const bool has_result = !i.getType()->isVoidTy();
+    const auto &made_class = info->second.carried_result;
+    if (made_class) {
+      const ir::Expr there = room(beside(i, "result"), made_class->size, where);
+      carried[&i] = {there, made_class->size.data};
+      args.push_back(there);
+    }
+    const bool has_result = !i.getType()->isVoidTy() && !made_class;
     if (const auto &small = info->second.small_result) {
       declare(name_of(i), record(*small));
       parts[&i] = parts_of(name_of(i), *small);
@@ -2222,6 +2559,12 @@ private:
   /// The fields inside an integer that carries a class. Its other bits have no
   /// defined value.
   std::map<const llvm::Value *, std::vector<Part>> parts;
+  /// The memory and size of a class that is more than its fields.
+  std::map<const llvm::Value *, std::pair<ir::Expr, uint64_t>> carried;
+  /// The constants that it uses, with their names in the package.
+  std::map<const llvm::GlobalVariable *, std::string> constants;
+  /// The parameter for a result of that kind.
+  std::string result_name = "result";
 };
 
 } // namespace

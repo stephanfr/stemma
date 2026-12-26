@@ -56,6 +56,15 @@ check cpp.overlapping-copy broken::slide fixed::slide
 check cpp.signed-overflow broken::count_to fixed::count_to
 check cpp.signed-overflow broken::nested fixed::nested
 check cpp.division-by-zero broken::share_of fixed::share_of
+check cpp.signed-overflow broken::length_of fixed::length_of
+check cpp.signed-overflow broken::through_choice fixed::through_choice
+check cpp.signed-overflow broken::looked_up fixed::looked_up
+check cpp.division-by-zero broken::constant_share fixed::constant_share
+check cpp.uninitialized-read broken::through_maybe fixed::through_maybe
+check cpp.division-by-zero broken::made_by_compiler fixed::made_by_compiler
+check cpp.signed-overflow broken::through_row fixed::through_row
+check cpp.signed-overflow broken::one_by_one fixed::one_by_one
+check cpp.signed-overflow broken::skipping fixed::skipping
 
 gap cpp.loop unsupported::jumps_back
 gap cpp.memory unsupported::array
@@ -72,8 +81,10 @@ gap cpp.unsupported unsupported::other
 gap cpp.unsupported unsupported::unchecked
 gap cpp.unsupported unsupported::replaceable
 gap cpp.not-compiled unsupported::never_used
+gap cpp.indirect-call Source::next
 
 unsupported unsupported::loop
 unsupported unsupported::pointer
 unsupported unsupported::through
 unsupported unsupported::recursive
+unsupported unsupported::asks

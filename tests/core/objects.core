@@ -27,6 +27,7 @@ record View "View" size 16 align 8 {
   data: ptr offset 0
   length: bv64 offset 8
 }
+global table "const char[4]" size 4 align 1 constant "0201ff7f"
 
 symbol "broken.changes" function "broken.changes"
   signature "broken.changes(Range&, Range&)"
@@ -144,10 +145,34 @@ symbol "broken.view" function "broken.view"
   signature "broken.view(const View&, size_t)"
   at "x" 29:1-29:2
   hash "000000000000000000000000000000000000000000000000000000000000001d"
+symbol "broken.table" function "broken.table"
+  signature "broken.table(const View&, size_t)"
+  at "x" 29:1-29:2
+  hash "000000000000000000000000000000000000000000000000000000000000001d"
 symbol "fixed.view" function "fixed.view"
   signature "fixed.view(const View&, size_t)"
   at "x" 30:1-30:2
   hash "000000000000000000000000000000000000000000000000000000000000001e"
+symbol "fixed.table" function "fixed.table"
+  signature "fixed.table(const View&, size_t)"
+  at "x" 30:1-30:2
+  hash "000000000000000000000000000000000000000000000000000000000000001e"
+symbol "broken.separate" function "broken.separate"
+  signature "broken.separate(Loose&, const Loose&)"
+  at "x" 31:1-31:2
+  hash "000000000000000000000000000000000000000000000000000000000000001f"
+symbol "fixed.separate" function "fixed.separate"
+  signature "fixed.separate(Loose&, const Loose&)"
+  at "x" 32:1-32:2
+  hash "0000000000000000000000000000000000000000000000000000000000000020"
+symbol "broken.together" function "broken.together"
+  signature "broken.together(Loose&, const Loose&)"
+  at "x" 33:1-33:2
+  hash "0000000000000000000000000000000000000000000000000000000000000021"
+symbol "fixed.together" function "fixed.together"
+  signature "fixed.together(const Loose&)"
+  at "x" 34:1-34:2
+  hash "0000000000000000000000000000000000000000000000000000000000000022"
 
 source 1 "x" 1:1-1:2
 source 2 "x" 2:1-2:2
@@ -508,4 +533,67 @@ program "fixed.view" symbol "fixed.view" {
     return x  @2
   block beyond:
     return 0:bv8  @3
+}
+program "broken.separate" symbol "broken.separate" {
+  params  a: ptr as "a" to rec Loose, b: ptr as "b" to rec Loose
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    store bv32, a, 0:bv32  @1
+    x := load bv32, b  @1
+    store bv32, ptr_add(a, 4:bv64), x  @1
+    return {}  @3
+}
+program "fixed.separate" symbol "fixed.separate" {
+  params  a: ptr as "a" to rec Loose, b: ptr as "b" to rec Loose
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    store bv32, a, 0:bv32  @1
+    x := load bv32, b  @1
+    store bv32, ptr_add(a, 4:bv64), x  @1
+    return {}  @3
+}
+program "broken.together" symbol "broken.together" {
+  params  a: ptr as "a" to rec Loose, b: ptr as "b" to rec Loose
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    call "fixed.separate"(a, b)  @1
+    return {}  @3
+}
+program "fixed.together" symbol "fixed.together" {
+  params  b: ptr as "b" to rec Loose
+  returns bv32
+  raises  none
+  locals  r: ptr, x: bv32
+  block entry:
+    r := alloc 8:bv64, 4, stack  @1
+    store bv32, r, 1:bv32  @1
+    store bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    call "fixed.separate"(r, b)  @2
+    x := load bv32, r  @3
+    free r  @4
+    return x  @4
+}
+program "broken.table" symbol "broken.table" {
+  returns {}
+  raises  none
+  locals  x: bv16
+  block entry:
+    x := load bv16, ptr_add(global(table), 2:bv64)  @1
+    assert x == 65407:bv16  check order  @1
+    return {}  @3
+}
+program "fixed.table" symbol "fixed.table" {
+  returns {}
+  raises  none
+  locals  x: bv16
+  block entry:
+    x := load bv16, ptr_add(global(table), 2:bv64)  @1
+    assert x == 32767:bv16  check order  @1
+    return {}  @3
 }

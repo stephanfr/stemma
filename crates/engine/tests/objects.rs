@@ -52,6 +52,8 @@ fn broken_programs_are_refuted() {
         ("broken.valid", vec![check("order")]),
         ("broken.alias", vec![What::Case(0)]),
         ("broken.apart", vec![check("order")]),
+        ("broken.separate", vec![What::Case(0)]),
+        ("broken.together", vec![What::Requires { callee: "fixed.separate".into(), condition: 0 }]),
         ("broken.plus", vec![What::Case(0)]),
         ("broken.copy", vec![What::Case(0)]),
         ("broken.fill", vec![What::Case(0)]),
@@ -61,6 +63,8 @@ fn broken_programs_are_refuted() {
         ("broken.rule", vec![What::Rule { callee: callee(), rule: 0 }]),
         ("broken.after", vec![check("order")]),
         ("broken.view", vec![check("bounds"), check("written")]),
+        // The bytes of a constant, read in the wrong order.
+        ("broken.table", vec![check("order")]),
     ];
     let broken = package.programs.iter().filter(|p| p.instance.starts_with("broken."));
     assert_eq!(broken.count(), expected.len(), "every broken program is listed here");

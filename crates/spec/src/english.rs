@@ -85,16 +85,41 @@ pub fn a_type(t: &Type, used: &[&Define], definitions: &Definitions) -> Restatem
     }
 }
 
+/// Says what a requirement asks for, and what is claimed about it.
+pub fn requirement(r: &Requirement) -> Restatement {
+    let ending = if r.says.ends_with(['.', '!', '?']) { "" } else { "." };
+    let met = match &r.met {
+        Met::By(functions) => {
+            let all: Vec<_> = functions.iter().map(|f| format!("`{f}`")).collect();
+            let what = if all.len() == 1 { "The contract" } else { "The contracts" };
+            let verb = if all.len() == 1 { "says" } else { "together say" };
+            format!("{what} of {} {verb} this.", all.join(" and "))
+        }
+        Met::Not(reason) => format!("The code does not do this. The reason given: {reason}"),
+    };
+    Restatement {
+        contract: vec![format!("{} asks for this: {}{ending}", r.name, r.says), met],
+        definitions: vec![],
+    }
+}
+
 pub fn definition(d: &Define, definitions: &Definitions) -> String {
     let params: Vec<_> = d.params.iter().map(|p| p.name.as_str()).collect();
     let head = match params.is_empty() {
         true => d.name.clone(),
         false => format!("{}({})", d.name, params.join(", ")),
     };
-    match is_truth(&d.value, definitions) {
+    let mut text = match is_truth(&d.value, definitions) {
         true => format!("`{head}` means that {}.", truth(&d.value)),
         false => format!("`{head}` is {}.", value(&d.value)),
+    };
+    if let Some(e) = &d.decreases {
+        text += &format!(
+            " It uses itself, and each time {} is smaller, but was not below 0.",
+            value(e)
+        );
     }
+    text
 }
 
 /// `4,294,967,296`.
@@ -125,7 +150,11 @@ fn is_truth(e: &Expr, definitions: &Definitions) -> bool {
                 left > 0
                     && definitions.get(name).is_some_and(|d| look(&d.value, definitions, left - 1))
             }
-            ExprKind::If(_, then, _) => look(then, definitions, left),
+            // One of them may be the definition itself, which says nothing.
+            ExprKind::If(_, then, otherwise) => {
+                left > 0
+                    && (look(then, definitions, left / 2) || look(otherwise, definitions, left / 2))
+            }
             _ => false,
         }
     }
@@ -165,6 +194,9 @@ fn truth(e: &Expr) -> String {
             value(&args[3]),
             value(&args[2])
         ),
+        ExprKind::Call(name, args) if name == "apart" && args.len() == 2 => {
+            format!("{} and {} have no bytes in common", value(&args[0]), value(&args[1]))
+        }
         ExprKind::Call(..) => format!("`{}` holds", written(e)),
         _ => format!("`{}` is true", written(e)),
     }
@@ -292,7 +324,12 @@ pub fn canonical(item: &Item) -> String {
     };
     match item {
         Item::Define(d) => {
-            format!("define {}{} = {}\n", d.name, params(&d.params), written(&d.value))
+            let mut text =
+                format!("define {}{} = {}\n", d.name, params(&d.params), written(&d.value));
+            if let Some(e) = &d.decreases {
+                text += &format!("decreases {}\n", written(e));
+            }
+            text
         }
         Item::Contract(c) => {
             let mut text = format!("contract {}{}\n", c.function, params(&c.params));
@@ -334,6 +371,13 @@ pub fn canonical(item: &Item) -> String {
             let mut text = format!("type {}\n", t.name);
             t.always.iter().for_each(|e| text += &format!("always {}\n", written(e)));
             text
+        }
+        Item::Requirement(r) => {
+            let met = match &r.met {
+                Met::By(functions) => format!("met by {}", functions.join(",\n")),
+                Met::Not(reason) => format!("not met because \"{reason}\""),
+            };
+            format!("requirement \"{}\"\nsays \"{}\"\n{met}\n", r.name, r.says)
         }
     }
 }

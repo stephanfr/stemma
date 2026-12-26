@@ -814,15 +814,20 @@ async fn write(
     Ok(id)
 }
 
-/// The definitions that each formal item names itself.
+/// The definitions that each formal item names itself, and the contracts that
+/// a requirement names.
 fn direct_dependencies(state: &State, formals: &[Formal]) -> Vec<(Hash, Uuid)> {
     use stemma_spec::syntax::Item;
     let mut all = vec![];
     for f in formals {
+        if let Item::Requirement(r) = &f.item {
+            let named = |o: &&Formal| matches!(&o.item, Item::Contract(c) if r.names(&c.function));
+            all.extend(formals.iter().filter(named).map(|c| (state[&f.id].hash, c.id)));
+        }
         for (name, arguments) in f.item.uses() {
             let defines = |d: &&Formal| match &d.item {
                 Item::Define(d) => d.name == name && d.params.len() == arguments,
-                Item::Contract(_) | Item::Loop(_) | Item::Type(_) => false,
+                _ => false,
             };
             if let Some(d) = formals.iter().find(defines) {
                 all.push((state[&f.id].hash, d.id));

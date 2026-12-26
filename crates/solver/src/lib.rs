@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use z3;
 use z3::{Model, Params, SatResult, Solver, ast::Bool};
@@ -17,11 +17,23 @@ pub fn z3_version() -> &'static str {
 pub struct Limits {
     pub time: Duration,
     pub memory_megabytes: u32,
+    /// When all questions have to be answered.
+    pub until: Option<Instant>,
+}
+
+impl Limits {
+    /// How long the next question may take, or `None` if there is no time left.
+    pub fn left(&self) -> Option<Duration> {
+        let Some(until) = self.until else { return Some(self.time) };
+        let left = until.saturating_duration_since(Instant::now());
+        // To a solver, 0 means no limit.
+        (left >= Duration::from_millis(1)).then(|| left.min(self.time))
+    }
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { time: Duration::from_secs(10), memory_megabytes: 2048 }
+        Limits { time: Duration::from_secs(10), memory_megabytes: 2048, until: None }
     }
 }
 
@@ -61,8 +73,9 @@ impl Query {
     }
 
     pub fn ask(&self, limits: Limits) -> Answer {
+        let Some(time) = limits.left() else { return Answer::Unknown("timeout".into()) };
         let mut params = Params::new();
-        let time = u32::try_from(limits.time.as_millis()).unwrap_or(u32::MAX - 1);
+        let time = u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1);
         params.set_u32("timeout", time);
         params.set_u32("max_memory", limits.memory_megabytes);
         if let Err(error) = self.solver.set_params(&params) {
@@ -83,9 +96,10 @@ impl Query {
     /// Asks cvc5 the same question, as a separate program. `Some(true)` means
     /// satisfiable, and `None` that it gave no answer.
     pub fn ask_cvc5(&self, limits: Limits) -> std::io::Result<Option<bool>> {
+        let Some(time) = limits.left() else { return Ok(None) };
         let mut child = Command::new("cvc5")
             .args(["--lang=smt2", "--quiet"])
-            .arg(format!("--tlimit={}", limits.time.as_millis()))
+            .arg(format!("--tlimit={}", time.as_millis()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

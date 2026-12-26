@@ -86,12 +86,14 @@ cpp() {
   adapters/cpp-opt/test/facts_test.py target/release/stemma build/cpp "$llvm/clang++"
 }
 
-# Every contract in some chapters about minimaltcpip is proved: so many of them.
+# Every contract in some chapters about minimaltcpip is proved: so many of them,
+# by both solvers or by Z3 alone.
 proved_chapters() {
-  local out=build/targets/minimaltcpip wanted=$1 specs=()
-  shift
+  local out=build/targets/minimaltcpip solvers=$1 wanted=$2 specs=()
+  shift 2
+  if [ "$solvers" = both ]; then specs+=(--cross-check); fi
   for chapter in "$@"; do specs+=(--spec "docs/chapters/$chapter.md"); done
-  { target/release/stemma check --cross-check --contracts "${specs[@]}" \
+  { target/release/stemma check --contracts "${specs[@]}" \
     "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
   [ "$(grep -c '^proved ' "$out/contracts.txt")" = "$wanted" ]
   ! grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"
@@ -105,8 +107,8 @@ wrong_chapter() {
   for other in "$@"; do specs+=(--spec "docs/chapters/$other.md"); done
   sed "$change" "$chapter" >"$out/wrong.md"
   if cmp -s "$chapter" "$out/wrong.md"; then return 1; fi
-  { target/release/stemma check --cross-check --contracts --spec "$out/wrong.md" "${specs[@]}" \
-    "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } >"$out/contracts.txt"
+  { target/release/stemma check --cross-check --spec "$out/wrong.md" "${specs[@]}" \
+    "$out/minimaltcpip.corepkg" "$function" || [ $? = 1 ]; } >"$out/contracts.txt"
   grep "^refuted .*$function" "$out/contracts.txt"
 }
 
@@ -124,20 +126,33 @@ targets() {
     target/release/stemma show --coverage --at-least 95 \
       --package "$out/$name.corepkg" --listing "$out/$name.listing"
     # A function that takes objects is checked for all valid ones, and often
-    # needs a contract to say more. No other may be refuted or unknown.
+    # needs a contract to say more. No other may be refuted or unknown but these:
+    # `after` overflows if the clock is about to, in 292 million years, and
+    # `interface_set::only` needs a number below 32, which its callers give it.
     { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/check.txt"
     tail -1 "$out/check.txt"
-    awk '/^(refuted|unknown) / { getline next_line
+    awk '/^refuted +minimaltcpip::(\(anonymous namespace\)::after|interface_set::only)$/ { next }
+         /^(refuted|unknown) / { getline next_line
            if (next_line !~ /has no contract, so this is about all valid/) { print; bad = 1 } }
          END { exit bad }' "$out/check.txt"
     if [ "$name" = minimaltcpip ]; then
       # The chapters are about this code, so each of their contracts is proved.
-      proved_chapters 5 sequence-numbers
-      proved_chapters 7 ipv4-header internet-checksum
+      proved_chapters both 5 sequence-numbers
+      proved_chapters both 7 ipv4-header internet-checksum
+      # cvc5 cannot answer most of the questions about a whole connection. This
+      # also reports how each requirement of RFC 9293 stands.
+      proved_chapters z3 74 sequence-numbers ipv4-header internet-checksum \
+        tcp-segment tcp-connection tcp-connection-parts tcp-requirements
       # Padding with a one instead of a zero.
       wrong_chapter 's/ else 0)$/ else 1)/' internet-checksum checksum_add
       # The time to live is one byte further on.
       wrong_chapter 's/ttl_) == data\[8\]/ttl_) == data[7]/' ipv4-header ipv4_header::parse internet-checksum
+      # The protocol is missing in the pseudo-header.
+      wrong_chapter 's/ + protocol + length$/ + length/' tcp-segment ip_pseudo_header_sum \
+        ipv4-header internet-checksum
+      # A FIN in FIN-WAIT-1 would end the connection before ours is acknowledged.
+      wrong_chapter 's/fin_wait_1 then closing/fin_wait_1 then time_wait/' tcp-connection close_peers_side \
+        sequence-numbers ipv4-header internet-checksum tcp-connection-parts
     fi
   done
 }

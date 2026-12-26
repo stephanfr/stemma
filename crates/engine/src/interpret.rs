@@ -586,7 +586,16 @@ impl<'a> Interpreter<'a> {
                 }
             }
             Expr::NullPtr => Value::Ptr(Pointer::NULL),
-            Expr::NullRef | Expr::Global(_) | Expr::Seq { .. } => {
+            Expr::Global(name) => {
+                let n = self.package.globals.iter().position(|g| g.name == *name);
+                let n = n.expect("validated");
+                let Some(bytes) = &self.package.globals[n].constant else {
+                    return unsupported("a global that is not constant");
+                };
+                // Far from the numbers that anything else gets.
+                Value::Ptr(Pointer::to_bytes((1 << 40) + n as u64, bytes))
+            }
+            Expr::NullRef | Expr::Seq { .. } => {
                 return unsupported("a pointer or a sequence");
             }
         })

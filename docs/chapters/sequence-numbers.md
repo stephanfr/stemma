@@ -17,11 +17,10 @@ From 1,000 to 2,460 the distance is 1,460, a typical full segment. From 4,294,96
 A short distance means that the second number is ahead. A very long one means that it is really behind. The line between the two lies halfway around, at 2^31.
 
 ```stemma
-define before(a: uint32, b: uint32) = 0 < distance(a, b) < 2^31
-define opposite(a: uint32, b: uint32) = distance(a, b) == 2^31
+define before(a: uint32, b: uint32) = 0 < distance(a, b) <= 2^31
 ```
 
-Two *opposite* numbers are exactly half the space apart. Counting forward from either one takes equally long, so neither is before the other. Valid traffic never leads to such a comparison: a window is less than 2^30 bytes, and its numbers lie within a window of each other. A forged or badly damaged segment can still carry any number at all.
+Two numbers that are exactly half the space apart are *opposite*. Counting forward from either one takes equally long, so here each is before the other. Valid traffic never leads to such a comparison: a window is less than 2^30 bytes, and its numbers lie within a window of each other. A forged or badly damaged segment can still carry any number at all.
 
 ## Less than
 
@@ -31,14 +30,13 @@ The class `tcp_sequence` holds one number, `value_`. Its `<` means “comes befo
 contract minimaltcpip::operator<(first: tcp_sequence, second: tcp_sequence)
   let ahead = distance(first.value_, second.value_)
   when ahead == 0:         returns false
-  when 0 < ahead < 2^31:   returns true
-  when ahead == 2^31:      unspecified
+  when 0 < ahead <= 2^31:  returns true
   when ahead > 2^31:       returns false
 ```
 
 So 4,294,967,000 `<` 1,164 is true: counting forward from the first to the second takes only 1,460 steps.
 
-We leave the case of opposite numbers open on purpose. The code happens to answer true both ways, so `a < b` and `b < a` hold at once. Nobody should rely on that. Code that compares numbers straight from the network must be correct whichever answer it gets, and its own proof will demand that.
+For opposite numbers the answer is true both ways: `a < b` and `b < a` hold at once. That is odd, but it has to be settled. A connection in recovery compares the same two numbers twice, once to end the recovery and once to forget where it was to end. If the two answers could differ, it would later look for something that it has forgotten.
 
 ## The other comparisons
 
@@ -46,17 +44,16 @@ These follow from `<`, and from the words defined above.
 
 ```stemma
 contract minimaltcpip::operator>(first: tcp_sequence, second: tcp_sequence)
-  when opposite(first.value_, second.value_):  unspecified
-  otherwise:  returns before(second.value_, first.value_)
+  returns before(second.value_, first.value_)
 
 contract minimaltcpip::operator<=(first: tcp_sequence, second: tcp_sequence)
-  when opposite(first.value_, second.value_):  unspecified
-  otherwise:  returns first == second or before(first.value_, second.value_)
+  returns not before(second.value_, first.value_)
 
 contract minimaltcpip::operator>=(first: tcp_sequence, second: tcp_sequence)
-  when opposite(first.value_, second.value_):  unspecified
-  otherwise:  returns first == second or before(second.value_, first.value_)
+  returns not before(first.value_, second.value_)
 ```
+
+So of two opposite numbers neither is `<=` the other.
 
 ## What this order cannot do
 
@@ -68,6 +65,5 @@ The receive buffer counts its writes in a number that wraps too, and compares tw
 
 ```stemma
 contract minimaltcpip::tcp_receive_buffer::before(first: uint32, second: uint32)
-  when opposite(first, second):  unspecified
-  otherwise:  returns before(first, second)
+  returns before(first, second)
 ```

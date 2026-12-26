@@ -94,7 +94,7 @@ impl Project {
             project.units.push(unit);
         }
         for f in &project.formals {
-            let is_contract = !matches!(f.item, Item::Define(_));
+            let is_contract = !matches!(f.item, Item::Define(_) | Item::Requirement(_));
             if let Some((times, message)) = failed.remove(&f.id)
                 && (is_contract || times == count)
             {
@@ -136,6 +136,8 @@ impl Project {
                     Item::Loop(l) => knows(package, &l.function),
                     Item::Type(t) => knows_type(package, &t.name),
                     Item::Define(_) => true,
+                    // It stands and falls with the contracts that it names.
+                    Item::Requirement(_) => false,
                 };
                 if relevant {
                     wrong.push((

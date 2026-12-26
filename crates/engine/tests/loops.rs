@@ -50,6 +50,7 @@ fn broken_programs_are_refuted() {
         ("broken.nested", vec![check("order")]),
         ("broken.fold", vec![claim("fold", 0, false)]),
         ("broken.uses", vec![check("order")]),
+        ("broken.records", vec![claim("records", 2, false)]),
         ("broken.passes", vec![What::Requires { callee: "fixed.total".into(), condition: 0 }]),
     ];
     let broken = package.programs.iter().filter(|p| p.instance.starts_with("broken."));
@@ -125,4 +126,79 @@ fn contracts_about_memory_are_examined() {
     assert_eq!(samples.iter().map(|s| s.case).collect::<Vec<_>>(), [0, 0, 1, 1]);
     assert_eq!(samples[0].inputs[0].to_string(), "[0, 1, 242, 3, 244, 245, 246, 247]");
     assert_eq!(samples[0].result, Some(Ok(Value::bv(16, 256u32))));
+}
+
+/// The definition in the chapter, with other text in some places.
+fn with_records(changes: &[(&str, &str)]) -> Report {
+    let package = package();
+    let mut text = include_str!("../../../tests/core/loops.md").to_string();
+    for (old, new) in changes {
+        assert!(text.contains(old), "{old}");
+        text = text.replace(old, new);
+    }
+    let parts = chapter::read(&text).unwrap();
+    let items: Vec<_> = chapter::items(&parts).map(|item| ((), item.clone())).collect();
+    report(&package, &Set::new(&items, &package).unwrap(), "fixed.records")
+}
+
+/// Equations about something that never ends can be contradictions, which
+/// would prove anything.
+#[test]
+fn a_definition_that_does_not_end_proves_nothing() {
+    assert_eq!(with_records(&[]).verdict, Verdict::Proved);
+    let endless = [
+        ("then 1 else data[at]", "then 0 else data[at]"),
+        ("decreases size(data) - at", "decreases at"),
+        ("decreases size(data) - at", "decreases 0 - at"),
+        ("1 + records(data, at + step(data, at))", "1 + records(data, at)"),
+        // Its number would be one larger than itself.
+        (
+            "if at >= size(data) then 0 else 1 + records(data, at + step(data, at))",
+            "if at < 0 then 0 else 1 + records(data, at)",
+        ),
+    ];
+    for change in endless {
+        let report = with_records(&[change]);
+        assert_eq!(report.verdict, Verdict::Unsupported, "{change:?} {report:?}");
+        let said = report.unsupported.expect("a reason").reason;
+        assert!(said.contains("the definition `records` uses itself"), "{said}");
+    }
+}
+
+#[test]
+fn contracts_with_such_definitions_are_examined() {
+    let package = package();
+    let set = set(&package);
+    let find = |name: &str| &set.contracts.iter().find(|(_, c)| c.instance == name).unwrap().1;
+    let options = Options { cross_check: true, ..Options::default() };
+    assert_eq!(examine(&package, find("fixed.records"), &options), []);
+    let samples = samples(&package, find("fixed.records"), &options);
+    assert_eq!(samples[0].inputs[0].to_string(), "[0, 1, 242, 3, 244, 245, 246, 247]");
+    assert_eq!(samples[0].result, None);
+}
+
+/// Computing such a definition uses the stack, which has to be enough.
+#[test]
+fn what_uses_itself_too_often_is_not_computed() {
+    use stemma_engine::interpret::{End, Interpreter};
+    use stemma_engine::value::Pointer;
+    let package = package();
+    let deep = "+ (1 - (1 - (1 - (1 - (1 - (1 - (1 - (1 - (1 - (1 - 1))))))))))";
+    for more in [String::new(), deep.repeat(10)] {
+        let text = include_str!("../../../tests/core/loops.md")
+            .replace("else 1 + records", &format!("else 1 {more} + records"));
+        let parts = chapter::read(&text).unwrap();
+        let items: Vec<_> = chapter::items(&parts).map(|item| ((), item.clone())).collect();
+        let set = Set::new(&items, &package).unwrap();
+        let program = package.programs.iter().find(|p| p.instance == "fixed.records").unwrap();
+        let mut interpreter = Interpreter::new(&package);
+        interpreter.contracts = Contracts::of(&set);
+        interpreter.steps = 1_000_000;
+        let data = vec![0u8; 50_000];
+        let args = vec![Value::Ptr(Pointer::to_bytes(1, &data)), Value::bv(64, data.len() as u64)];
+        let End::Unsupported(why) = interpreter.run(program, args) else {
+            panic!("it was computed")
+        };
+        assert!(why.contains("uses itself too often"), "{why}");
+    }
 }

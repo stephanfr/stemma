@@ -132,6 +132,8 @@ pub enum Value {
     Wrap(u32, Number),
     /// An unbounded integer.
     Whole(Number),
+    /// In a definition that uses itself: what it was given.
+    Slot(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +151,56 @@ pub enum Truth {
     Readable(Arc<Bytes>),
     /// They have no byte in common.
     Apart(Arc<Bytes>, Arc<Bytes>),
+    /// A definition that uses itself.
+    Applied(Arc<Applied>),
+    /// The one that this is in, about the same sequences.
+    Again(Arc<Vec<Argument>>),
+}
+
+/// A definition that uses itself. It cannot be filled in, so it stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recursive {
+    pub name: String,
+    /// `Value::Slot` counts these. A sequence has two: its pointer and its size.
+    pub slots: Vec<Slot>,
+    /// Smaller each time that it is used again, and not negative before.
+    pub decreases: Number,
+    pub body: Body,
+    /// Expressions inside expressions in it, with others filled in.
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    Number,
+    Truth,
+    Fixed(u32),
+    /// Where a sequence starts.
+    Pointer(Moment),
+    /// How long the sequence before it is.
+    Size,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    Number(Number),
+    Truth(Truth),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub of: Arc<Recursive>,
+    pub args: Vec<Argument>,
+}
+
+/// What a slot is given. When a definition uses itself, its sequences stay the
+/// same, so they are left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Argument {
+    Number(Number),
+    Truth(Truth),
+    /// With a fixed width, or a pointer.
+    Value(Value),
 }
 
 /// A place in memory, and the type of what is there.
@@ -162,7 +214,7 @@ pub struct Load {
 }
 
 /// Memory changes, so what is in it depends on when one looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Moment {
     /// When the function is called.
     Before,
@@ -206,4 +258,8 @@ pub enum Number {
         value: Arc<Number>,
     },
     Bound(u32),
+    /// A definition that uses itself.
+    Applied(Arc<Applied>),
+    /// The one that this is in, about the same sequences.
+    Again(Arc<Vec<Argument>>),
 }

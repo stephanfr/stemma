@@ -17,6 +17,7 @@ use crate::check::Options;
 use crate::contract::Contracts;
 use crate::execute::programs_by_view;
 use crate::facts::Fact;
+use crate::loops::objects;
 
 /// The identity of this engine: a hash of its source code.
 pub const ENGINE: &str = env!("STEMMA_ENGINE");
@@ -317,6 +318,7 @@ impl Index {
             let Some(i) = found else { continue };
             all.program(package, i);
             let p = &package.programs[i];
+            tried(&mut all.text, package, contracts, p);
             for block in &p.blocks {
                 let id = block.loop_id.as_deref();
                 if let Some(l) = id.and_then(|id| contracts.loops.get(&(name, id))) {
@@ -398,6 +400,18 @@ fn head(property: &str, package: &Package, options: &Options) -> String {
 }
 
 /// Definitions are filled in already, so all of them count.
+/// Adds the rules that the loops of a program are tried with.
+fn tried(text: &mut String, package: &Package, contracts: &Contracts, program: &Program) {
+    if program.blocks.iter().all(|b| b.loop_id.is_none()) {
+        return;
+    }
+    for (variable, ty) in objects(package, program) {
+        if let Some(rules) = contracts.objects.get(ty.as_str()) {
+            writeln!(text, "tried {variable:?} {rules:?}").unwrap();
+        }
+    }
+}
+
 fn promise(text: &mut String, contract: &Contract) {
     writeln!(text, "{:?}", contract.without_places()).unwrap();
 }
@@ -497,6 +511,7 @@ mod tests {
             gaps.dedup();
             writeln!(text, "gaps {gaps:?}").unwrap();
             let Some(p) = found else { continue };
+            tried(&mut text, package, contracts, p);
             text += &canonical(package, p);
             for block in &p.blocks {
                 let id = block.loop_id.as_deref();

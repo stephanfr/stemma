@@ -49,8 +49,8 @@ inline constexpr GapInfo gap_reasons[] = {
     {"cpp.not-compiled", "No code was made for the function"},
     {"cpp.loop", "Loops made with `goto`"},
     {"cpp.memory",
-     "Global variables, volatile memory, and pointers compared or used as "
-     "numbers"},
+     "Global variables that are not plain constants, volatile memory, and "
+     "pointers compared or used as numbers"},
     {"cpp.class-value",
      "Classes passed or returned by value, unless they are small and hold only "
      "integers and pointers"},
@@ -58,7 +58,8 @@ inline constexpr GapInfo gap_reasons[] = {
     {"cpp.atomic", "Atomic operations"},
     {"cpp.exception", "Throwing and catching"},
     {"cpp.inline-asm", "Inline assembly"},
-    {"cpp.indirect-call", "Calls through pointers, and virtual calls"},
+    {"cpp.indirect-call",
+     "Calls through pointers, and of virtual functions that have a body"},
     {"cpp.undefined-callee", "Calls of functions the project does not define"},
     {"cpp.enum-range",
      "Parameters of enumerations without a fixed type, whose values the "

@@ -293,6 +293,55 @@ class AppTest(unittest.TestCase):
         expect(both.locator(".standing")).to_have_text(re.compile("^proved *approved$"))
         self.picture(ada, "chapter")
 
+    def test_requirements_and_what_is_taken_on_trust(self):
+        """A requirement stands as its contracts do, and has an approval of its own."""
+        rules = fenced(
+            "contract doubled(n: uint32)\n  requires n < 2^31\n  returns uint32(2 * n)\n"
+            '  assumed because "someone said so"\n'
+            'requirement "Rule 1"\n  says "It is never true"\n  met by fixed.both\n'
+            'requirement "Rule 2"\n  says "It doubles"\n  met by doubled\n'
+            'requirement "Rule 3"\n  says "It triples"\n  met by fixed.both, tripled\n'
+            'requirement "Rule 4"\n  says "It is quick"\n  not met because "nobody has measured it"')
+        # Answers are shared, so the other tests must not ask the same.
+        chapter = CHAPTER.replace("  returns", "  requires a < 2^20\n  returns")
+        self.start(chapter + "\n" + rules)
+        self.site.cli("ada", "prove", "-w", self.w)
+        ben = self.person("ben")
+        ben.get_by_role("link", name="Requirements").click()
+        group = lambda name: ben.locator(f'[data-group="{name}"]')
+        expect(group("Proved")).to_contain_text("Rule 1")
+        expect(group("Assumed")).to_contain_text("Rule 2")
+        expect(group("Not proved")).to_contain_text("tripled has no contract")
+        expect(group("Not met, on purpose")).to_contain_text("nobody has measured it")
+        expect(group("Taken on trust")).to_contain_text("doubled, because someone said so")
+        self.picture(ben, "requirements")
+
+        def approve(name):
+            here = self.item(ben, name)
+            here.get_by_role("button", name="Approve…").click()
+            here.get_by_role("button", name="Yes, approve as Ben").click()
+            self.stands(here, "approved")
+
+        ben.get_by_role("link", name="Rule 1").click()
+        rule = self.item(ben, "Rule 1")
+        expect(rule).to_contain_text("Rule 1 asks for this: It is never true.")
+        expect(rule).to_contain_text("Always, it returns false.")
+        approve("Rule 1")
+        approve("fixed.both")
+        # The requirement says something else, and the contract does not.
+        changed = chapter + "\n" + rules.replace("It is never true", "It is always false")
+        self.site.commit(self.w, "ada", changed)
+        ben.reload()
+        self.stands(self.item(ben, "Rule 1"), "approval lapsed")
+        self.stands(self.item(ben, "fixed.both"), "approved")
+        approve("Rule 1")
+        # With another contract it has to be looked at again.
+        changed = changed.replace("  returns false", "  when a == 1:  returns false\n  otherwise:  returns false")
+        self.site.commit(self.w, "ada", changed)
+        ben.reload()
+        self.stands(self.item(ben, "Rule 1"), "approval lapsed")
+        self.stands(self.item(ben, "fixed.both"), "approval lapsed")
+
     def test_viewers_only_read(self):
         self.start()
         vic = self.person("vic")

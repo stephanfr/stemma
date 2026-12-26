@@ -80,6 +80,7 @@ Open the address of the server, such as `http://localhost:7300`, and sign in wit
 
 - It lapses when the contract changes, or a definition it uses, directly or through others.
 - What always holds for a type (`type … always …`) is approved in the same way, by itself. The approval of a contract does not cover the rules of the types it mentions, and does not lapse with them. Its report names them.
+- A requirement is approved in the same way. Its approval also lapses when a contract that it names changes.
 - It survives changes to comments and layout.
 - It survives changes to the prose beside it, but a note then says that the prose was reworded.
 - Someone may approve what they wrote themself. Reports say so.
@@ -90,4 +91,4 @@ A proof is stored under a hash of everything that could change the answer: the c
 
 A worker holds a job for 60 seconds at a time (`--lease`) and renews that while it works. If it falls silent, another worker takes over. After three workers were lost on one job, the result is *unknown*. Each job runs in a process of its own, so that a crash in a solver costs one job.
 
-A function counts as proved only if the contracts it relies on are proved as well, or openly assumed.
+A function counts as proved only if the contracts it relies on are proved as well, or openly assumed. A requirement counts as proved only if every contract it names is.
