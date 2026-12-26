@@ -65,6 +65,13 @@ check cpp.division-by-zero broken::made_by_compiler fixed::made_by_compiler
 check cpp.signed-overflow broken::through_row fixed::through_row
 check cpp.signed-overflow broken::one_by_one fixed::one_by_one
 check cpp.signed-overflow broken::skipping fixed::skipping
+check cpp.signed-overflow broken::tally fixed::tally
+check cpp.signed-overflow broken::claim fixed::claim
+check cpp.signed-overflow broken::flagged fixed::flagged
+check cpp.null-pointer broken::handed_over fixed::handed_over
+check cpp.uninitialized-read broken::not_set fixed::not_set
+check cpp.signed-overflow broken::arrivals fixed::arrivals
+check cpp.signed-overflow broken::next_of fixed::next_of
 
 gap cpp.loop unsupported::jumps_back
 gap cpp.memory unsupported::array
@@ -72,6 +79,9 @@ gap cpp.class-value unsupported::class_value
 gap cpp.class-value unsupported::partly_set
 gap cpp.floating-point unsupported::floating
 gap cpp.atomic unsupported::atomic
+gap cpp.atomic unsupported::fence
+gap cpp.atomic unsupported::weak
+gap cpp.memory unsupported::waiting
 gap cpp.exception unsupported::throws
 gap cpp.inline-asm unsupported::assembly
 gap cpp.indirect-call unsupported::indirect
@@ -88,3 +98,5 @@ unsupported unsupported::pointer
 unsupported unsupported::through
 unsupported unsupported::recursive
 unsupported unsupported::asks
+unsupported unsupported::relaxed
+unknown unsupported::twice

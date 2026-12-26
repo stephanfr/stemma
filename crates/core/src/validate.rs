@@ -596,6 +596,7 @@ impl<'a> Checker<'a> {
                 self.expect(pointer, &Type::Ptr)?;
                 self.expect(value, ty)
             }
+            StatementKind::Atomic(a) => self.atomic(a),
             StatementKind::Alloc { target, size, align, .. } => {
                 alignment(*align)?;
                 self.expect(size, &SIZE)?;
@@ -632,6 +633,45 @@ impl<'a> Checker<'a> {
                     None => Err(format!("there is no gap {gap}")),
                 }
             }
+        }
+    }
+
+    fn atomic(&self, a: &Atomic) -> Check {
+        let Atomic { target, action, order, failure, ty, pointer, args } = a;
+        self.context.ty(ty)?;
+        let calculates = matches!(action, Action::Add | Action::Or | Action::CompareExchange);
+        let fits = match ty {
+            Type::Bv(width) => width % 8 == 0,
+            Type::Ptr => !calculates,
+            _ => false,
+        };
+        ensure(fits, || format!("{ty} cannot be used by an atomic {}", action.text()))?;
+        let reads = matches!(order, Order::Acquire | Order::AcquireRelease);
+        let writes = matches!(order, Order::Release | Order::AcquireRelease);
+        let makes_sense = match action {
+            Action::Load => !writes,
+            Action::Store => !reads,
+            _ => true,
+        };
+        let after_failure = match (action, failure) {
+            (Action::CompareExchange, Some(failure)) => {
+                !matches!(failure, Order::Release | Order::AcquireRelease)
+            }
+            (_, failure) => *action != Action::CompareExchange && failure.is_none(),
+        };
+        ensure(makes_sense && after_failure, || {
+            format!("an atomic {} cannot have this order", action.text())
+        })?;
+        ensure(args.len() == action.args(), || {
+            format!("an atomic {} takes {} values", action.text(), action.args())
+        })?;
+        self.expect(pointer, &Type::Ptr)?;
+        args.iter().try_for_each(|e| self.expect(e, ty))?;
+        match (action, target) {
+            (Action::Store, None) => Ok(()),
+            (Action::Store, Some(_)) => Err("an atomic store gives no value".into()),
+            (_, Some(target)) => self.assign(target, ty),
+            (_, None) => Err(format!("the value of an atomic {} is not assigned", action.text())),
         }
     }
 

@@ -175,7 +175,7 @@ pub(crate) fn whole(package: &Package, program: &Program, contracts: &Contracts)
             return true;
         }
         for s in p.blocks.iter().flat_map(|b| &b.statements) {
-            if matches!(s.kind, StatementKind::Load { .. }) {
+            if matches!(s.kind, StatementKind::Load { .. } | StatementKind::Atomic(_)) {
                 return true; // of a constant
             }
             if let StatementKind::Call { callee: Callee::Direct(name), .. } = &s.kind {
@@ -617,6 +617,9 @@ impl<'a> Task<'a> {
         let mut next = &after.log;
         while let Some(write) = next {
             next = &write.earlier;
+            if write.is_by_others() {
+                continue;
+            }
             let end = &write.offset.value + write.cell.bytes;
             let mut inside = vec![];
             for (place, size) in &allowed {
@@ -727,7 +730,8 @@ impl<'a> Task<'a> {
     /// The counterexample in a model, or a better one.
     fn example(&self, attempt: &Attempt, question: &Question, model: &Model) -> Outcome {
         let options = Options { cross_check: false, ..self.options.clone() };
-        for small in attempt.execution.symbols.small() {
+        for mut small in attempt.execution.symbols.small() {
+            small.extend(self.quietly(&attempt.execution));
             if let Answered::Yes(model) = attempt.ask(question, &small, &options)
                 && let Ok(found) = self.confirmed(attempt, question, &model)
             {
@@ -739,8 +743,17 @@ impl<'a> Task<'a> {
             Err(_) if attempt.execution.symbols.approximate.get() => {
                 Outcome::Unknown("it depends on an operation on bits that is not modeled".into())
             }
+            Err(_) if attempt.execution.symbols.shared.get() => {
+                Outcome::Unknown("it depends on what other tasks do at the same time".into())
+            }
             Err(reason) => Outcome::Unknown(reason),
         }
+    }
+
+    /// An example cannot say what other tasks do, so it is one without them.
+    fn quietly(&self, execution: &Execution) -> Option<Bool> {
+        let symbols = execution.symbols;
+        symbols.shared.get().then(|| symbols.quiet.clone())
     }
 
     /// Tries again with sums that are written out further. A wrong value for the

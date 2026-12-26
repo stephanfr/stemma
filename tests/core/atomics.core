@@ -1,0 +1,339 @@
+// Atomic operations, and what other tasks may do between them. In each pair,
+// `broken.*` is wrong in some way and `fixed.*` is its corrected twin. What
+// `open.*` says is neither proved nor refuted: it depends on other tasks.
+core 1
+adapter "handwritten" "0"
+language "none"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+check order "The numbers are as expected"
+
+record Shared "Shared" size 8 align 4 {
+  flag: bv32 offset 0
+  count: bv32 offset 4
+}
+
+symbol "broken.add" function "broken.add"
+  signature "broken.add()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000001"
+
+symbol "fixed.add" function "fixed.add"
+  signature "fixed.add()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000002"
+
+symbol "broken.or" function "broken.or"
+  signature "broken.or()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000003"
+
+symbol "fixed.or" function "fixed.or"
+  signature "fixed.or()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000004"
+
+symbol "broken.exchange" function "broken.exchange"
+  signature "broken.exchange()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000005"
+
+symbol "fixed.exchange" function "fixed.exchange"
+  signature "fixed.exchange()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000006"
+
+symbol "broken.compare" function "broken.compare"
+  signature "broken.compare()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000007"
+
+symbol "fixed.compare" function "fixed.compare"
+  signature "fixed.compare()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000008"
+
+symbol "broken.given" function "broken.given"
+  signature "broken.given()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000009"
+
+symbol "fixed.given" function "fixed.given"
+  signature "fixed.given()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000a"
+
+symbol "open.twice" function "open.twice"
+  signature "open.twice()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000b"
+
+symbol "open.beside" function "open.beside"
+  signature "open.beside()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000c"
+
+symbol "open.stored" function "open.stored"
+  signature "open.stored()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000d"
+
+symbol "open.called" function "open.called"
+  signature "open.called()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000e"
+
+symbol "fixed.waits" function "fixed.waits"
+  signature "fixed.waits()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000f"
+
+symbol "open.loop" function "open.loop"
+  signature "open.loop()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000010"
+
+symbol "unsupported.relaxed" function "unsupported.relaxed"
+  signature "unsupported.relaxed()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000011"
+
+symbol "fixed.unused_order" function "fixed.unused_order"
+  signature "fixed.unused_order()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000012"
+
+symbol "open.loop/0" loop "for" in "open.loop"
+  signature "for (;;)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000063"
+
+source 1 "x" 1:1-1:2
+
+program "broken.add" symbol "broken.add" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic add seq_cst bv32, p, 1:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert ult(x, y)  check order  @1
+    return {}  @1
+}
+program "fixed.add" symbol "fixed.add" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic add seq_cst bv32, p, 1:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert y == bvadd(x, 1:bv32)  check order  @1
+    return {}  @1
+}
+program "broken.or" symbol "broken.or" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic or seq_cst bv32, p, 2147483648:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert ult(x, y)  check order  @1
+    return {}  @1
+}
+program "fixed.or" symbol "fixed.or" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic or seq_cst bv32, p, 2147483648:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert ule(2147483648:bv32, y) && x == a  check order  @1
+    return {}  @1
+}
+program "broken.exchange" symbol "broken.exchange" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic exchange seq_cst bv32, p, 7:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "fixed.exchange" symbol "fixed.exchange" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic exchange seq_cst bv32, p, 7:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert x == a && y == 7:bv32  check order  @1
+    return {}  @1
+}
+program "broken.compare" symbol "broken.compare" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic compare_exchange seq_cst else seq_cst bv32, p, 3:bv32, 4:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert x == a && y == 4:bv32  check order  @1
+    return {}  @1
+}
+program "fixed.compare" symbol "fixed.compare" {
+  params  a: bv32 as "a"
+  returns {}
+  raises  none
+  locals  p: ptr, x: bv32, y: bv32
+  block entry:
+    p := alloc 4:bv64, 4, stack  @1
+    atomic store seq_cst bv32, p, a  @1
+    x := atomic compare_exchange seq_cst else seq_cst bv32, p, 3:bv32, 4:bv32  @1
+    y := atomic load seq_cst bv32, p  @1
+    assert x == a && ite(a == 3:bv32, y == 4:bv32, y == a)  check order  @1
+    return {}  @1
+}
+program "broken.given" symbol "broken.given" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, s  @1
+    assert x != 5:bv32  check order  @1
+    return {}  @1
+}
+program "fixed.given" symbol "fixed.given" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, s  @1
+    y := load bv32, s  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "open.twice" symbol "open.twice" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, s  @1
+    y := atomic load seq_cst bv32, s  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "open.beside" symbol "open.beside" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32, z: bv32
+  block entry:
+    x := load bv32, ptr_add(s, 4:bv64)  @1
+    z := atomic load seq_cst bv32, s  @1
+    y := load bv32, ptr_add(s, 4:bv64)  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "open.stored" symbol "open.stored" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    atomic store seq_cst bv32, s, 1:bv32  @1
+    x := atomic load seq_cst bv32, s  @1
+    assert x == 1:bv32  check order  @1
+    return {}  @1
+}
+program "open.called" symbol "open.called" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := load bv32, s  @1
+    call "fixed.waits"(s)  @1
+    y := load bv32, s  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "fixed.waits" symbol "fixed.waits" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic load seq_cst bv32, s  @1
+    return {}  @1
+}
+program "open.loop" symbol "open.loop" {
+  params  s: ptr as "s" to rec Shared, n: bv32 as "n"
+  returns {}
+  raises  none
+  locals  i: bv32, x: bv32, y: bv32
+  block entry:
+    x := load bv32, s  @1
+    i := 0:bv32  @1
+    goto head  @1
+  block head loop "open.loop/0":
+    if ult(i, n) then again else after  @1
+  block again:
+    y := atomic load seq_cst bv32, s  @1
+    i := bvadd(i, 1:bv32)  @1
+    goto head  @1
+  block after:
+    y := load bv32, s  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "unsupported.relaxed" symbol "unsupported.relaxed" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic load relaxed bv32, s  @1
+    return {}  @1
+}
+program "fixed.unused_order" symbol "fixed.unused_order" {
+  params  s: ptr as "s" to rec Shared
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    if true then strong else weak  @1
+  block strong:
+    x := atomic load seq_cst bv32, s  @1
+    assert ule(x, 4294967295:bv32)  check order  @1
+    return {}  @1
+  block weak:
+    x := atomic load relaxed bv32, s  @1
+    return {}  @1
+}

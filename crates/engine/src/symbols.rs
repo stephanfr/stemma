@@ -53,6 +53,10 @@ pub struct Symbols<'a> {
     pub calling: Cell<bool>,
     /// Set if some value was made arbitrary because it could not be encoded.
     pub approximate: Cell<bool>,
+    /// Set once a value depends on what other tasks do.
+    pub shared: Cell<bool>,
+    /// That they do nothing, which is never known. It helps to find examples.
+    pub quiet: Bool,
     /// For conditions that are about no memory.
     pub empty: Memory,
     next: Cell<u32>,
@@ -156,6 +160,8 @@ impl<'a> Symbols<'a> {
             uses: RefCell::default(),
             calling: Cell::new(false),
             approximate: Cell::new(false),
+            shared: Cell::new(false),
+            quiet: Bool::fresh_const("quiet"),
             empty: Memory::default(),
             next: Cell::new(0),
         }
@@ -625,6 +631,11 @@ impl<'a> Symbols<'a> {
 }
 
 impl Region {
+    /// Nobody can change it.
+    pub fn is_constant(&self) -> bool {
+        !self.constant.is_empty()
+    }
+
     /// Whether the objects that both were made for have no byte in common.
     pub fn is_apart(&self, other: &Region) -> bool {
         self.apart.borrow().iter().any(|r| std::ptr::eq(*r, other))

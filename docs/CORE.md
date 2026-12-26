@@ -64,6 +64,7 @@ program "_Z3addii" symbol "c:@F@add#I#I#" {
 | `x := call f(args)` | Call `f`. Both exits can be handled, as shown under *Exits* |
 | `x := load T, p` | Read `T` from byte memory |
 | `store T, p, e` | Write `T` to byte memory |
+| `x := atomic A order T, p, …` | Read and change `T` in one step, as described under *Atomic operations* |
 | `x := alloc size, align, kind` | Create a region. `kind` is `stack`, `heap` or `global` |
 | `copy dst, src, n` | Copy `n` bytes of byte memory, with their flags and pointers. The adapter asserts that the ranges do not overlap where its language needs that |
 | `fill dst, b, n` | Set `n` bytes to `b` |
@@ -168,6 +169,30 @@ A load outside a live region gives an arbitrary value, and such a store changes 
 Pointer parameters may alias unless a contract says otherwise. If two of them lead to the same bytes, what is written through one is read through the other.
 
 The engine does not support everything that the format can say. A function is *unsupported* if a loop in it writes to memory that it was given, if it copies a number of bytes that is not constant, or if it copies from one of several places.
+
+### Atomic operations
+
+| Statement | Writes |
+| --- | --- |
+| `x := atomic load seq_cst T, p` | Nothing |
+| `atomic store seq_cst T, p, e` | `e` |
+| `x := atomic exchange seq_cst T, p, e` | `e` |
+| `x := atomic add seq_cst T, p, e` | The old value plus `e`, wrapping |
+| `x := atomic or seq_cst T, p, e` | The old value with the bits of `e` set |
+| `x := atomic compare_exchange seq_cst else acquire T, p, old, new` | `new`, if the value was `old` |
+
+`x` is always the value from before. A `compare_exchange` therefore wrote exactly if `x == old`, and never fails for another reason. `T` is a fixed-width integer of whole bytes, or `ptr` where nothing is calculated or compared. The orders are `relaxed`, `acquire`, `release`, `acq_rel` and `seq_cst`; the one after `else` applies when the comparison fails. As for `load` and `store`, the adapter asserts first what its language requires.
+
+The engine only supports `seq_cst`. A function is *unsupported* if it can get to an operation with another order. One that is there but never reached does no harm.
+
+An atomic operation is a moment at which other tasks may have run:
+
+- Memory that the function was given, and global variables, then hold unknown values. Constants stay, regions stay live, and what was written stays written.
+- Memory that the program allocated itself stays as it was.
+- The same happens at a call of a function with a proved contract, if its code can get to an atomic operation. An assumed contract is taken at its word.
+- So a result can depend on what the others do. If a check fails only because of them, it is *unknown* and not *refuted*, since nothing says yet what they do.
+
+Between two such moments, the engine takes it that no other task changes what the function uses. That is right only if there is no data race. **Nothing proves this yet**: a proof about a function that shares memory rests on it.
 
 ### References
 
@@ -276,6 +301,7 @@ The text form shown above holds everything the binary form does, and tests are w
 - A small class that holds other small classes becomes one local, or one parameter, for each field inside. A class that is passed or returned as raw bytes is put together from its fields, or is a gap.
 - The address of a constant is a region of its own with the constant's bytes. That a program changes a constant through a cast is not noticed there. Other global variables are gaps.
 - Clang makes the elements of an array in a loop that is not in the source. If it runs a constant number of times, it is written out.
+- An atomic operation is checked like a read or write, and the read that an exchange or comparison makes counts too. Gaps are fences, volatile ones, comparisons that may fail for no reason (*weak*), comparisons of pointers, and any change other than an exchange, adding, or setting bits.
 - Copying an object asserts that the source and the target are the same or have no bytes in common.
 - The captures of a lambda are the fields of its class, named after what they capture.
 - A loop made with `goto` is a gap. Every other loop gets the ID of its statement.

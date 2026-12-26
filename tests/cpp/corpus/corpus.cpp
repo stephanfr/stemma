@@ -421,6 +421,55 @@ i32 skipping(u8 n) {
   return last;
 }
 
+// Atomic operations, on memory of its own and on memory that it is given.
+i32 tally(i32 a) {
+  i32 count = a;
+  __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST);
+  return __atomic_load_n(&count, __ATOMIC_SEQ_CST) + 1;
+}
+
+i32 claim(u8 a) {
+  i32 owner = a, expected = 7;
+  if (__atomic_compare_exchange_n(&owner, &expected, 2147483647, false,
+                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    return owner + expected;
+  return expected - owner;
+}
+
+i32 flagged(i32 a) {
+  i32 flags = a;
+  const i32 before = __atomic_fetch_or(&flags, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&flags, flags & 1, __ATOMIC_SEQ_CST);
+  return (before & 1) + 2147483647 + (flags - 1);
+}
+
+i32 handed_over(i32 a) {
+  i32 value = a;
+  i32 *slot = &value;
+  i32 *old = __atomic_exchange_n(&slot, nullptr, __ATOMIC_SEQ_CST);
+  return *slot + (old == nullptr);
+}
+
+i32 not_set(bool set) {
+  i32 value;
+  if (set)
+    value = 2;
+  return __atomic_load_n(&value, __ATOMIC_SEQ_CST);
+}
+
+i32 arrivals(i32 &count) {
+  const i32 before = __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST);
+  return before + 1;
+}
+
+i32 load(const i32 &value, int order) { return __atomic_load_n(&value, order); }
+
+// Only one of the orders is ever used.
+i32 next_of(const i32 &count) {
+  const i32 now = load(count, __ATOMIC_SEQ_CST);
+  return now + 1;
+}
+
 } // namespace broken
 
 namespace fixed {
@@ -772,6 +821,56 @@ i32 skipping(u8 n) {
   return last;
 }
 
+// Atomic operations, on memory of its own and on memory that it is given.
+i32 tally(i32 a) {
+  i32 count = a > 1000 ? 1000 : a;
+  __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST);
+  return __atomic_load_n(&count, __ATOMIC_SEQ_CST) + 1;
+}
+
+i32 claim(u8 a) {
+  i32 owner = a, expected = 7;
+  if (__atomic_compare_exchange_n(&owner, &expected, 2147483647, false,
+                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    return owner - expected;
+  return expected - owner;
+}
+
+i32 flagged(i32 a) {
+  i32 flags = a;
+  const i32 before = __atomic_fetch_or(&flags, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&flags, flags & 1, __ATOMIC_SEQ_CST);
+  return (before & 1) + 2147483646 + (flags - 1);
+}
+
+i32 handed_over(i32 a) {
+  i32 value = a;
+  i32 *slot = &value;
+  i32 *old = __atomic_exchange_n(&slot, nullptr, __ATOMIC_SEQ_CST);
+  return *old;
+}
+
+i32 not_set(bool set) {
+  i32 value;
+  value = 1;
+  if (set)
+    value = 2;
+  return __atomic_load_n(&value, __ATOMIC_SEQ_CST);
+}
+
+i32 arrivals(i32 &count) {
+  const i32 before = __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST);
+  return before == 2147483647 ? before : before + 1;
+}
+
+i32 load(const i32 &value, int order) { return __atomic_load_n(&value, order); }
+
+// Only one of the orders is ever used.
+i32 next_of(const i32 &count) {
+  const i32 now = load(count, __ATOMIC_SEQ_CST);
+  return now == 2147483647 ? now : now + 1;
+}
+
 } // namespace fixed
 
 // Code that is right but uses what the translation does not cover. It must be
@@ -815,7 +914,29 @@ Range partly_set(i32 a) {
 i32 floating(i32 a) { return static_cast<i32>(a * 0.5); }
 
 i32 counter;
-i32 atomic() { return __atomic_load_n(&counter, __ATOMIC_ACQUIRE); }
+i32 waiting() { return __atomic_load_n(&counter, __ATOMIC_SEQ_CST); }
+
+i32 atomic(i32 a) { return __atomic_fetch_and(&a, 1, __ATOMIC_SEQ_CST); }
+
+i32 fence(i32 a) {
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  return a;
+}
+
+i32 weak(i32 a) {
+  i32 expected = a;
+  __atomic_compare_exchange_n(&a, &expected, 1, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return a;
+}
+
+// Tasks may see these in another order than they happened.
+i32 relaxed(i32 a) { return __atomic_load_n(&a, __ATOMIC_RELAXED); }
+
+// This is right only if nobody else changes the count.
+i32 twice(i32 &count) {
+  const i32 first = __atomic_load_n(&count, __ATOMIC_SEQ_CST);
+  return __atomic_load_n(&count, __ATOMIC_SEQ_CST) == first ? 1 : 2147483647 + first / first;
+}
 
 i32 throws(i32 a) {
   try {

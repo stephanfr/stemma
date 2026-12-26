@@ -86,6 +86,12 @@ program "statements" symbol "c:@F@all" {
     m := load mem16, "x.addr"  @1
     copy "x.addr", p, n  @1
     fill "x.addr", 0:bv8, 16:bv64  @1
+    x := atomic load acquire bv32, p  @1
+    atomic store release bv32, p, x  @1
+    x := atomic exchange acq_rel bv32, p, a  @1
+    x := atomic add relaxed bv32, p, 1:bv32  @1
+    x := atomic or seq_cst bv32, p, a  @1
+    x := atomic compare_exchange seq_cst else acquire bv32, p, x, a  @1
     free "x.addr"  @1
     r := new Node  @1
     set r.offset in Node := i + 1  @1

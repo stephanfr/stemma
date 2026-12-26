@@ -10,6 +10,7 @@ pub(crate) const RESERVED: &[&str] = &[
     "alloc",
     "assert",
     "assume",
+    "atomic",
     "block",
     "call",
     "check",
@@ -448,6 +449,14 @@ fn write_statement(out: &mut String, s: &StatementKind) -> fmt::Result {
         }
         StatementKind::New { object, .. } => write!(out, "new {}", Name(object)),
         StatementKind::Gap { gap } => write!(out, "gap {gap}"),
+        StatementKind::Atomic(a) => {
+            write!(out, "atomic {} {}", a.action.text(), a.order.text())?;
+            if let Some(failure) = a.failure {
+                write!(out, " else {}", failure.text())?;
+            }
+            write!(out, " {}, {}", a.ty, a.pointer)?;
+            a.args.iter().try_for_each(|e| write!(out, ", {e}"))
+        }
     }
 }
 

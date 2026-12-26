@@ -140,6 +140,30 @@ fn statement() -> impl Strategy<Value = StatementKind> {
         }),
         (name(), name()).prop_map(|(target, object)| StatementKind::New { target, object }),
         any::<u32>().prop_map(|gap| StatementKind::Gap { gap }),
+        (
+            option::of(name()),
+            proptest::sample::select(&Action::ALL[..]),
+            proptest::sample::select(&Order::ALL[..]),
+            option::of(proptest::sample::select(&Order::ALL[..])),
+            ty(),
+            e(),
+            vec(e(), 2)
+        )
+            .prop_map(
+                |(target, (_, action), (_, order), failure, ty, pointer, mut args)| {
+                    args.truncate(action.args());
+                    let failure = failure.map(|(_, order)| order);
+                    StatementKind::Atomic(Box::new(Atomic {
+                        target,
+                        action,
+                        order,
+                        failure,
+                        ty,
+                        pointer,
+                        args,
+                    }))
+                }
+            ),
     ]
 }
 

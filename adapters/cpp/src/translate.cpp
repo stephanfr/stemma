@@ -889,7 +889,7 @@ private:
     if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
       return this->call(*call);
     if (i.isAtomic())
-      return gap("cpp.atomic", "it uses an atomic operation", source(i));
+      return atomic(i);
     if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&i))
       return this->load(*load);
     if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&i))
@@ -2276,6 +2276,135 @@ private:
       return;
     check_access(pointer, bytes, i.getAlign().value(), i, where);
     store(operand(pointer, i), *t, operand(value, i));
+  }
+
+  static std::optional<ir::Order> order_of(llvm::AtomicOrdering order) {
+    switch (order) {
+    case llvm::AtomicOrdering::Monotonic:
+      return ir::ORDER_RELAXED;
+    case llvm::AtomicOrdering::Acquire:
+      return ir::ORDER_ACQUIRE;
+    case llvm::AtomicOrdering::Release:
+      return ir::ORDER_RELEASE;
+    case llvm::AtomicOrdering::AcquireRelease:
+      return ir::ORDER_ACQ_REL;
+    case llvm::AtomicOrdering::SequentiallyConsistent:
+      return ir::ORDER_SEQ_CST;
+    default:
+      return std::nullopt;
+    }
+  }
+
+  /// Reads or writes in one step. The engine decides which orders it can prove
+  /// something about, since the order can depend on how a function is called.
+  void atomic(const llvm::Instruction &i) {
+    const uint32_t where = source(i);
+    const auto no = [&](const char *what) { gap("cpp.atomic", what, where); };
+    const auto *load = llvm::dyn_cast<llvm::LoadInst>(&i);
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(&i);
+    const auto *change = llvm::dyn_cast<llvm::AtomicRMWInst>(&i);
+    const auto *compare = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&i);
+    if (!load && !store && !change && !compare)
+      return no("it uses a fence");
+    if (i.isVolatile())
+      return gap("cpp.memory", "it uses volatile memory", where);
+    if (llvm::getAtomicSyncScopeID(&i) != llvm::SyncScope::System)
+      return no("it uses an atomic operation that not all tasks can see");
+    if (i.hasMetadata(llvm::LLVMContext::MD_range))
+      return unsupported(i);
+
+    const llvm::Value &pointer = load     ? *load->getPointerOperand()
+                                 : store  ? *store->getPointerOperand()
+                                 : change ? *change->getPointerOperand()
+                                          : *compare->getPointerOperand();
+    ir::Atomic made;
+    std::vector<const llvm::Value *> args;
+    llvm::Type *kind = i.getType();
+    std::optional<ir::Order> order;
+    uint64_t align = 0;
+    if (load) {
+      made.set_action(ir::ACTION_LOAD);
+      order = order_of(load->getOrdering());
+      align = load->getAlign().value();
+    } else if (store) {
+      made.set_action(ir::ACTION_STORE);
+      order = order_of(store->getOrdering());
+      align = store->getAlign().value();
+      args = {store->getValueOperand()};
+      kind = args[0]->getType();
+    } else if (change) {
+      switch (change->getOperation()) {
+      case llvm::AtomicRMWInst::Xchg:
+        made.set_action(ir::ACTION_EXCHANGE);
+        break;
+      case llvm::AtomicRMWInst::Add:
+        made.set_action(ir::ACTION_ADD);
+        break;
+      case llvm::AtomicRMWInst::Or:
+        made.set_action(ir::ACTION_OR);
+        break;
+      default:
+        return no("it uses an atomic operation other than to load, store, "
+                  "exchange, compare, add or set bits");
+      }
+      order = order_of(change->getOrdering());
+      align = change->getAlign().value();
+      args = {change->getValOperand()};
+    } else {
+      if (compare->isWeak())
+        return no("it uses a comparison that can fail for no reason");
+      made.set_action(ir::ACTION_COMPARE_EXCHANGE);
+      order = order_of(compare->getSuccessOrdering());
+      const auto failure = order_of(compare->getFailureOrdering());
+      if (!failure)
+        return unsupported(i);
+      made.set_failure(*failure);
+      align = compare->getAlign().value();
+      args = {compare->getCompareOperand(), compare->getNewValOperand()};
+      kind = args[0]->getType();
+    }
+    if (!order)
+      return unsupported(i);
+    if (compare && kind->isPointerTy())
+      return no("it compares a pointer in an atomic operation");
+    for (const llvm::Value *arg : args)
+      if (carried.contains(arg) || parts.contains(arg))
+        return no("it uses a class in an atomic operation");
+    if (!kind->isIntegerTy() && !kind->isPointerTy())
+      return no("it uses an atomic operation on something other than a number "
+                "or pointer");
+    const auto t = held(*kind, i);
+    if (!t || (!load && writes_constant(pointer, where)))
+      return;
+
+    const uint64_t bytes =
+        function.getDataLayout().getTypeStoreSize(kind).getFixedValue();
+    check_access(pointer, bytes, align, i, where);
+    if (!store)
+      check(apply(ir::OP_INITIALIZED, {operand(pointer, i), bits(64, bytes)}),
+            "cpp.uninitialized-read", where);
+    made.set_order(*order);
+    *made.mutable_type() = *t;
+    *made.mutable_pointer() = operand(pointer, i);
+    for (const llvm::Value *arg : args)
+      *made.add_args() = operand(*arg, i);
+    Overflow both;
+    if (compare)
+      both = {beside(i, "value"), beside(i, "overflow")};
+    if (!store) {
+      made.set_target(compare ? both.value : name_of(i));
+      declare(made.target(), *t);
+    }
+    const ir::Expr expected = compare ? made.args(0) : ir::Expr();
+    *statement(where).mutable_atomic() = std::move(made);
+    if (compare) {
+      ir::Type truth;
+      truth.mutable_bool_();
+      declare(both.overflow, truth);
+      assign(both.overflow, apply(ir::OP_EQ, {variable(both.value), expected}),
+             where);
+      overflows[&i] = both;
+    }
   }
 
   /// What is copied to itself stays as it is, but a copy to a place that it

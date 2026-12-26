@@ -265,6 +265,82 @@ pub enum StatementKind {
     Set { reference: Expr, object: String, field: String, value: Expr },
     New { target: String, object: String },
     Gap { gap: u32 },
+    Atomic(Box<Atomic>),
+}
+
+/// Reads or writes byte memory in one step, as other tasks see it. What was
+/// there before is assigned to the target. Only a `Store` has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Atomic {
+    pub target: Option<String>,
+    pub action: Action,
+    pub order: Order,
+    /// Of a `CompareExchange` that finds something else.
+    pub failure: Option<Order>,
+    pub ty: Type,
+    pub pointer: Expr,
+    /// As many as the action takes.
+    pub args: Vec<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Load,
+    Store,
+    Exchange,
+    /// Adds a number, and wraps around.
+    Add,
+    /// Sets the bits that are set in a number.
+    Or,
+    /// Writes its second value if the first is there.
+    CompareExchange,
+}
+
+impl Action {
+    pub const ALL: [(&str, Action); 6] = [
+        ("load", Action::Load),
+        ("store", Action::Store),
+        ("exchange", Action::Exchange),
+        ("add", Action::Add),
+        ("or", Action::Or),
+        ("compare_exchange", Action::CompareExchange),
+    ];
+
+    pub fn args(self) -> usize {
+        match self {
+            Action::Load => 0,
+            Action::Store | Action::Exchange | Action::Add | Action::Or => 1,
+            Action::CompareExchange => 2,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        Action::ALL.iter().find(|(_, a)| *a == self).expect("all are there").0
+    }
+}
+
+/// What an atomic operation says about the order of others, as in C++.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Relaxed,
+    Acquire,
+    Release,
+    AcquireRelease,
+    SequentiallyConsistent,
+}
+
+impl Order {
+    pub const ALL: [(&str, Order); 5] = [
+        ("relaxed", Order::Relaxed),
+        ("acquire", Order::Acquire),
+        ("release", Order::Release),
+        ("acq_rel", Order::AcquireRelease),
+        ("seq_cst", Order::SequentiallyConsistent),
+    ];
+
+    pub fn text(self) -> &'static str {
+        Order::ALL.iter().find(|(_, o)| *o == self).expect("all are there").0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +472,7 @@ impl StatementKind {
             | StatementKind::Get { target, .. }
             | StatementKind::New { target, .. } => Some(target),
             StatementKind::Call { target, .. } => target.as_deref(),
+            StatementKind::Atomic(a) => a.target.as_deref(),
             StatementKind::Assert { .. }
             | StatementKind::Assume { .. }
             | StatementKind::Store { .. }
@@ -424,6 +501,7 @@ impl StatementKind {
             StatementKind::Load { pointer, .. } | StatementKind::Free { pointer } => vec![pointer],
             StatementKind::Store { pointer, value, .. } => vec![pointer, value],
             StatementKind::Alloc { size, .. } => vec![size],
+            StatementKind::Atomic(a) => [&a.pointer].into_iter().chain(&a.args).collect(),
             StatementKind::Copy { destination, source, count } => vec![destination, source, count],
             StatementKind::Fill { destination, byte, count } => vec![destination, byte, count],
             StatementKind::Get { reference, .. } => vec![reference],

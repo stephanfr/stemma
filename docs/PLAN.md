@@ -495,7 +495,7 @@ Core is deliberately close to Boogie’s language, so the back end can be replac
 
 - Fixed-width integers are bit-vectors. Mathematical integers are unbounded.
 - A call that has no contract and cannot be inlined makes the result *unsupported*. Its effects are never guessed.
-- Anything in a package’s list of gaps makes the function *unsupported*, unless it carries an assumed contract. For C++ that includes atomics, volatile access and inline assembly.
+- Anything in a package’s list of gaps makes the function *unsupported*, unless it carries an assumed contract. For C++ that includes fences, volatile access and inline assembly. Atomic operations of an order other than sequentially consistent are *unsupported* too.
 - An exceptional exit the contract does not allow is a failure.
 - A contract is shown as *proved* only if the function’s built-in safety checks, such as UB in C++, are proved too. Contract proofs may use a view that has already lost some UB.
 - Byte memory starts as one array per allocation region. Possible aliasing between pointer parameters is assumed unless a contract excludes it.
@@ -698,7 +698,23 @@ The proofs in the chapters about a connection are by Z3 alone. cvc5 did not fini
 - [ ] Prove that delivered bytes are always a prefix of the bytes sent
 - [ ] Connect lock-free assumptions and “eventually” properties to Concord
 
-Plan this one in detail after M7.
+Steps:
+
+- [x] Atomic operations in Core, the engine and the C++ adapter, and what another task may do in between
+- [ ] The byte ring, both TCP buffers and the wake flag proved, in place of the 8 assumed contracts
+- [ ] The connection: each segment sent carries the right part of the stream, and each one received is stored in the right place
+- [ ] Both ends together: what is read is always a prefix of what was written
+- [ ] Tasks and properties exported to Concord, with its results in the reports
+
+Decided on 2026-12-26:
+
+- Core gets atomic load, store, exchange, compare-and-exchange, and fetch-or and fetch-add. Only sequentially consistent ones are supported at first.
+- A contract can name a whole stream of bytes and a position in it, and a type can say which task may change which field. The owner sees the exact syntax before it is built. `apart(this, p, n)` says that bytes lie outside of an object.
+- Taken on trust: hardware and compiler keep sequential consistency where there is no data race, and the tool proves that there is none; one task writes to a buffer and one reads from it, and the lock of the stack works; the network may lose, repeat and reorder segments, but does not forge them, damage them unnoticed, or deliver one so late that its sequence number is in use again.
+- “Eventually” is proved as: no wake-up is missed. That a task which was woken runs at some time is up to the scheduler, and assumed.
+- What Concord or GenMC finds is reported as *checked up to a limit*, never as *proved*.
+
+**Accept when** the prefix property is proved for every size of buffer, the 8 assumed contracts are gone, and a broken twin of each part is refuted.
 
 ### M9: Rust adapter
 

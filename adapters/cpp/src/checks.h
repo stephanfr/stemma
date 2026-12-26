@@ -55,7 +55,7 @@ inline constexpr GapInfo gap_reasons[] = {
      "Classes passed or returned by value, unless they are small and hold only "
      "integers and pointers"},
     {"cpp.floating-point", "Floating-point numbers"},
-    {"cpp.atomic", "Atomic operations"},
+    {"cpp.atomic", "Fences and unusual atomic operations"},
     {"cpp.exception", "Throwing and catching"},
     {"cpp.inline-asm", "Inline assembly"},
     {"cpp.indirect-call",

@@ -199,6 +199,7 @@ message Statement {
     Set set = 14;
     New new = 15;
     uint32 gap = 16;
+    Atomic atomic = 17;
   }
 }
 
@@ -250,6 +251,33 @@ enum RegionKind {
   REGION_KIND_STACK = 1;
   REGION_KIND_HEAP = 2;
   REGION_KIND_GLOBAL = 3;
+}
+// Reads or writes in one step, as other tasks see it.
+message Atomic {
+  string target = 1;  // empty for a store
+  Action action = 2;
+  Order order = 3;
+  Order failure = 4;  // only for ACTION_COMPARE_EXCHANGE
+  Type type = 5;
+  Expr pointer = 6;
+  repeated Expr args = 7;
+}
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_LOAD = 1;
+  ACTION_STORE = 2;
+  ACTION_EXCHANGE = 3;
+  ACTION_ADD = 4;
+  ACTION_OR = 5;
+  ACTION_COMPARE_EXCHANGE = 6;
+}
+enum Order {
+  ORDER_UNSPECIFIED = 0;
+  ORDER_RELAXED = 1;
+  ORDER_ACQUIRE = 2;
+  ORDER_RELEASE = 3;
+  ORDER_ACQ_REL = 4;
+  ORDER_SEQ_CST = 5;
 }
 message Copy {
   Expr destination = 1;

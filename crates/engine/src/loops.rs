@@ -48,6 +48,8 @@ pub(crate) struct Learned {
     /// What was true of it when the loop was reached. This has to be shown
     /// again each time that it is reached.
     met: BTreeSet<Hope>,
+    /// Other tasks may run in each iteration.
+    shared: bool,
     /// How far pointers and numbers move in each iteration.
     paces: BTreeMap<Moving, u64>,
 }
@@ -294,6 +296,9 @@ impl Learned {
 
     /// Notes a write to given memory, and says whether that is new.
     fn writes(&mut self, write: &Write, known: &[Rc<Region>]) -> Encoded<bool> {
+        if write.is_by_others() {
+            return Ok(!std::mem::replace(&mut self.shared, true));
+        }
         let (region, offset, bytes) = (&write.region, &write.offset, write.cell.bytes);
         // Others might be different ones in each iteration.
         if !known.iter().any(|r| Rc::ptr_eq(r, region)) || !region.is_in_object(offset, bytes) {
@@ -907,6 +912,9 @@ impl<'a> Execution<'a> {
             let cell = anything(*bytes, &owns, self.symbols);
             // It is a part of an object.
             state.memory.put(&place, &[(0, cell)], *bytes, self.symbols, &|_| true)?;
+        }
+        if learned.shared {
+            state.memory.others_run(self.symbols);
         }
         for ((n, from), (to, layouts)) in &learned.written {
             let own = state.memory.own.get_mut(n).expect("made before the loop");

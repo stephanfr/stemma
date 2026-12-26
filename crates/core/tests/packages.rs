@@ -44,7 +44,7 @@ fn sample_uses_every_construct() {
         assert!(ops.contains(op), "the sample does not use `{}`", op.text());
     }
     let count = |prefix: &str| kinds.iter().filter(|k| k.starts_with(prefix)).count();
-    assert_eq!((count("statement"), count("ending"), count("expr")), (15, 6, 15));
+    assert_eq!((count("statement"), count("ending"), count("expr")), (16, 6, 15));
 }
 
 /// Changes one place in the sample and returns the error.
@@ -107,6 +107,19 @@ fn invalid_packages_are_rejected() {
         ("load mem16,", "load bool,", "cannot be loaded"),
         ("7: never", "0: never", "appears twice"),
         ("7: never", "4294967296: never", "does not fit"),
+        // Atomic operations
+        ("atomic load acquire", "atomic load release", "cannot have this order"),
+        ("atomic store release", "atomic store acquire", "cannot have this order"),
+        ("else acquire", "else release", "cannot have this order"),
+        ("else acquire ", "", "cannot have this order"),
+        ("atomic or seq_cst", "atomic or seq_cst else relaxed", "cannot have this order"),
+        ("x := atomic load acquire", "atomic load acquire", "is not assigned"),
+        ("atomic store release", "x := atomic store release", "gives no value"),
+        ("atomic exchange acq_rel bv32, p, a", "atomic exchange acq_rel bv32, p", "expected `,`"),
+        ("atomic exchange acq_rel bv32, p, a", "atomic exchange acq_rel bv32, p, n", "not bv32"),
+        ("atomic add relaxed bv32", "atomic add relaxed ptr", "cannot be used by an atomic"),
+        ("atomic load acquire bv32", "atomic load acquire bool", "cannot be used by an atomic"),
+        ("atomic or seq_cst", "atomic nand seq_cst", "expected `load`"),
         // Exits
         (
             "bv32\n  raises  cpp.exception(int), rust.panic",
@@ -288,6 +301,9 @@ fn hash_notices_every_change_of_meaning() {
         ("view    safety", "view    contract"),
         ("block head loop \"c:@F@all/0\"", "block head loop \"c:@F@all/1\""),
         ("store bv32, \"x.addr\", x", "store bv32, p, x"),
+        ("atomic load acquire", "atomic load seq_cst"),
+        ("atomic or seq_cst", "atomic add seq_cst"),
+        ("else acquire", "else relaxed"),
     ] {
         assert_eq!(SAMPLE.matches(from).count(), 1, "{from}");
         assert_ne!(hash_of(&SAMPLE.replace(from, to)), original, "{to}");

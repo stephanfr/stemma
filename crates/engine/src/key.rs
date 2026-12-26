@@ -15,7 +15,7 @@ use stemma_spec::checked::Contract;
 
 use crate::check::Options;
 use crate::contract::Contracts;
-use crate::execute::programs_by_view;
+use crate::execute::{may_wait, programs_by_view};
 use crate::facts::Fact;
 use crate::loops::objects;
 
@@ -291,6 +291,9 @@ impl Index {
                     writeln!(text, "{params:?} {:?} {:?}", p.returns, p.raises).unwrap();
                 }
                 if !own {
+                    if may_wait(package, contracts, name) {
+                        writeln!(text, "others may run").unwrap();
+                    }
                     continue;
                 }
             }
@@ -488,6 +491,9 @@ mod tests {
                     writeln!(text, "{params:?} {:?} {:?}", p.returns, p.raises).unwrap();
                 }
                 if !own {
+                    if may_wait(package, contracts, name) {
+                        writeln!(text, "others may run").unwrap();
+                    }
                     continue;
                 }
             }

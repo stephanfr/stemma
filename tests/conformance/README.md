@@ -32,3 +32,4 @@ One case per line. `#` starts a comment. Functions are given by the name of thei
 | `check CHECK BROKEN FIXED` | `CHECK` refutes `BROKEN`, and `FIXED` is proved |
 | `gap REASON FUNCTION` | `FUNCTION` is reported with this gap |
 | `unsupported FUNCTION` | `FUNCTION` is translated, but the engine cannot decide it, for example because of what it calls |
+| `unknown FUNCTION` | `FUNCTION` is neither proved nor refuted, for example because it depends on what other tasks do |

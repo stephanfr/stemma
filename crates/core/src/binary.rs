@@ -278,6 +278,33 @@ fn statement(s: p::Statement) -> Result<Statement> {
             size: some_expr(s.size)?,
             align: s.align,
         },
+        Kind::Atomic(s) => StatementKind::Atomic(Box::new(Atomic {
+            action: match s.action() {
+                p::Action::Load => Action::Load,
+                p::Action::Store => Action::Store,
+                p::Action::Exchange => Action::Exchange,
+                p::Action::Add => Action::Add,
+                p::Action::Or => Action::Or,
+                p::Action::CompareExchange => Action::CompareExchange,
+                p::Action::Unspecified => return bad("missing or unknown atomic action"),
+            },
+            order: match order(s.order()) {
+                Some(order) => order,
+                None => return bad("missing order of an atomic operation"),
+            },
+            // One that is not known must not look like none.
+            failure: match s.failure {
+                0 => None,
+                n => match p::Order::try_from(n) {
+                    Ok(o) => order(o),
+                    Err(_) => return bad("unknown order of an atomic operation"),
+                },
+            },
+            target: optional(s.target),
+            ty: some_ty(s.r#type)?,
+            pointer: some_expr(s.pointer)?,
+            args: all(s.args, |e| expr(e, 0))?,
+        })),
         Kind::Copy(s) => StatementKind::Copy {
             destination: some_expr(s.destination)?,
             source: some_expr(s.source)?,
@@ -631,6 +658,22 @@ fn statement_out(s: &Statement) -> p::Statement {
                 RegionKind::Global => p::RegionKind::Global,
             } as i32,
         }),
+        StatementKind::Atomic(a) => Kind::Atomic(p::Atomic {
+            target: a.target.clone().unwrap_or_default(),
+            action: match a.action {
+                Action::Load => p::Action::Load,
+                Action::Store => p::Action::Store,
+                Action::Exchange => p::Action::Exchange,
+                Action::Add => p::Action::Add,
+                Action::Or => p::Action::Or,
+                Action::CompareExchange => p::Action::CompareExchange,
+            } as i32,
+            order: order_out(a.order) as i32,
+            failure: a.failure.map_or(0, |o| order_out(o) as i32),
+            r#type: Some(ty_out(&a.ty)),
+            pointer: Some(expr_out(&a.pointer)),
+            args: a.args.iter().map(expr_out).collect(),
+        }),
         StatementKind::Copy { destination, source, count } => Kind::Copy(p::Copy {
             destination: Some(expr_out(destination)),
             source: Some(expr_out(source)),
@@ -746,4 +789,25 @@ fn expr_out(e: &Expr) -> p::Expr {
     };
     m.op = op as i32;
     m
+}
+
+fn order(o: p::Order) -> Option<Order> {
+    Some(match o {
+        p::Order::Unspecified => return None,
+        p::Order::Relaxed => Order::Relaxed,
+        p::Order::Acquire => Order::Acquire,
+        p::Order::Release => Order::Release,
+        p::Order::AcqRel => Order::AcquireRelease,
+        p::Order::SeqCst => Order::SequentiallyConsistent,
+    })
+}
+
+fn order_out(o: Order) -> p::Order {
+    match o {
+        Order::Relaxed => p::Order::Relaxed,
+        Order::Acquire => p::Order::Acquire,
+        Order::Release => p::Order::Release,
+        Order::AcquireRelease => p::Order::AcqRel,
+        Order::SequentiallyConsistent => p::Order::SeqCst,
+    }
 }

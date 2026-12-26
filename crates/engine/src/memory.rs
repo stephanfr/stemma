@@ -6,6 +6,7 @@
 //! writes to it are kept in a log, and a load looks through it for the last one
 //! that hits.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -79,8 +80,36 @@ pub struct Write {
     pub region: Rc<Region>,
     pub offset: Nat,
     pub cell: Cell,
+    /// If this is no write, but a moment when other tasks may have run.
+    others: Option<Rc<Others>>,
     /// How many there are, with this one.
     length: usize,
+}
+
+impl Write {
+    /// Whether this stands for whatever other tasks did. They can have changed
+    /// all memory that the function was given, but they end no object's life,
+    /// and what had a value still has one.
+    pub fn is_by_others(&self) -> bool {
+        self.others.is_some()
+    }
+}
+
+/// What is in the regions after other tasks have run.
+#[derive(Debug, Default)]
+struct Others(RefCell<Vec<(Rc<Region>, Rc<Region>)>>);
+
+impl Others {
+    /// What stands for the new contents of a region.
+    fn contents(&self, region: &Rc<Region>, symbols: &Symbols) -> Rc<Region> {
+        let mut known = self.0.borrow_mut();
+        if let Some((_, new)) = known.iter().find(|(old, _)| Rc::ptr_eq(old, region)) {
+            return new.clone();
+        }
+        let new = symbols.contents("shared", 0, vec![]);
+        known.push((region.clone(), new.clone()));
+        new
+    }
 }
 
 pub fn same_log(a: &Log, b: &Log) -> bool {
@@ -505,6 +534,10 @@ fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
     let mut next = log;
     while let Some(write) = next {
         next = &write.earlier;
+        if write.is_by_others() {
+            writes.push(write);
+            continue;
+        }
         let hit = hits(write, region);
         match relation(write, region, offset, count) {
             Relation::Apart => (kept, from) = (next, writes.len()),
@@ -523,12 +556,19 @@ fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
         let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
         let (when, region) = (write.when.clone(), write.region.clone());
         let (offset, cell) = (write.offset.clone(), write.cell.clone());
-        Some(Rc::new(Write { earlier, when, region, offset, cell, length }))
+        let others = write.others.clone();
+        Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }))
     })
 }
 
 /// A value in memory that the function was given.
-fn given(region: &Region, offset: &Nat, ty: &Type, log: &Log, symbols: &Symbols) -> Encoded<Found> {
+fn given(
+    region: &Rc<Region>,
+    offset: &Nat,
+    ty: &Type,
+    log: &Log,
+    symbols: &Symbols,
+) -> Encoded<Found> {
     let count = size_of(ty, symbols)?;
     let bytes = Int::from_u64(count);
     let mut later: Vec<(Bool, Found)> = vec![];
@@ -536,6 +576,24 @@ fn given(region: &Region, offset: &Nat, ty: &Type, log: &Log, symbols: &Symbols)
     let mut found = loop {
         let Some(write) = next else { break original(region, offset, ty, symbols)? };
         next = &write.earlier;
+        if let Some(others) = &write.others {
+            if region.is_constant() {
+                continue;
+            }
+            symbols.shared.set(true);
+            let new = others.contents(region, symbols);
+            let written = written(region, offset, &bytes, &write.earlier, symbols);
+            let there = Found { written, ..original(&new, offset, ty, symbols)? };
+            if certain(&write.when) {
+                let before = given(region, offset, ty, &write.earlier, symbols)?;
+                if let (Term::Nat(old), Term::Nat(new)) = (&before.value, &there.value) {
+                    symbols.learn(symbols.quiet.implies(old.value.eq(&new.value)));
+                }
+                break there;
+            }
+            later.push((write.when.clone(), there));
+            continue;
+        }
         let hit = hits(write, region);
         match relation(write, region, offset, count) {
             _ if never(&hit) => {}
@@ -611,6 +669,10 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
     // Writes that these bytes have nothing to do with are left out.
     let mut log = log;
     while let Some(write) = log {
+        if write.is_by_others() {
+            log = &write.earlier;
+            continue;
+        }
         if region.is_outside(&from.value, count, &write.region)
             && write.region.is_in_object(&write.offset, write.cell.bytes)
         {
@@ -676,6 +738,9 @@ fn byte_written(region: &Region, from: &Nat, by: u64, log: &Log, symbols: &Symbo
             break if region.is_filled(&place, 1) { yes() } else { symbols.written(region, &at) };
         };
         next = &write.earlier;
+        if write.is_by_others() {
+            continue;
+        }
         let hit = hits(write, region);
         let one = Int::from_i64(1);
         match relation(write, region, &place, 1) {
@@ -708,6 +773,9 @@ pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bo
     let mut next = log;
     while let Some(write) = next {
         next = &write.earlier;
+        if write.is_by_others() {
+            continue;
+        }
         let hit = hits(write, region);
         if never(&hit) {
             continue;
@@ -950,7 +1018,27 @@ impl Memory {
     fn note(&mut self, when: Bool, region: Rc<Region>, offset: Nat, cell: Cell) {
         let earlier = self.log.take();
         let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
-        self.log = Some(Rc::new(Write { earlier, when, region, offset, cell, length }));
+        let others = None;
+        self.log = Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }));
+    }
+
+    /// Other tasks may have run. Nobody but the program knows its own memory.
+    pub fn others_run(&mut self, symbols: &Symbols) {
+        let earlier = self.log.take();
+        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+        self.log = Some(Rc::new(Write {
+            earlier,
+            when: yes(),
+            region: symbols.nothing(0, vec![]),
+            offset: Nat::constant(64, &BigUint::ZERO),
+            cell: Cell {
+                bytes: 0,
+                content: Content::Filled(Nat::constant(8, &BigUint::ZERO)),
+                written: yes(),
+            },
+            others: Some(Rc::default()),
+            length,
+        }));
     }
 
     /// What is in so many bytes, as cells that cover all of them.
@@ -1226,14 +1314,19 @@ fn chosen(condition: &Bool, a: Log, b: Log) -> Log {
         *from = write.earlier.clone();
         into.push(write);
     }
-    let mut merged = Memory { own: BTreeMap::new(), log: x };
+    let mut merged = x;
     let otherwise = condition.not();
     for (writes, side) in [(right, &otherwise), (left, condition)] {
         for w in writes.into_iter().rev() {
-            merged.note(both(side, &w.when), w.region.clone(), w.offset.clone(), w.cell.clone());
+            let earlier = merged.take();
+            let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+            let (when, region) = (both(side, &w.when), w.region.clone());
+            let (offset, cell) = (w.offset.clone(), w.cell.clone());
+            let others = w.others.clone();
+            merged = Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }));
         }
     }
-    merged.log
+    merged
 }
 
 /// Where cells of the two are, with those that overlap taken together.

@@ -269,6 +269,19 @@ void alloc(Block &block, const Expr &size, uint64_t align, RegionKind kind) {
   s.set_kind(kind);
 }
 
+Atomic &atomic(Block &block, const char *target, Action action, Order order,
+               std::initializer_list<Expr> args) {
+  Atomic &s = *statement(block).mutable_atomic();
+  s.set_target(target);
+  s.set_action(action);
+  s.set_order(order);
+  *s.mutable_type() = bv_t(32);
+  *s.mutable_pointer() = var("p");
+  for (const Expr &arg : args)
+    *s.add_args() = arg;
+  return s;
+}
+
 Call &call(Block &block, const char *target, const char *callee) {
   Call &s = *statement(block).mutable_call();
   s.set_target(target);
@@ -328,6 +341,13 @@ void add_statements_program(Package &package) {
   *fill.mutable_destination() = slot;
   *fill.mutable_byte() = bv(8, 0);
   *fill.mutable_count() = bv(64, 16);
+  atomic(entry, "x", ACTION_LOAD, ORDER_ACQUIRE, {});
+  atomic(entry, "", ACTION_STORE, ORDER_RELEASE, {x});
+  atomic(entry, "x", ACTION_EXCHANGE, ORDER_ACQ_REL, {a});
+  atomic(entry, "x", ACTION_ADD, ORDER_RELAXED, {one});
+  atomic(entry, "x", ACTION_OR, ORDER_SEQ_CST, {a});
+  atomic(entry, "x", ACTION_COMPARE_EXCHANGE, ORDER_SEQ_CST, {x, a})
+      .set_failure(ORDER_ACQUIRE);
   *statement(entry).mutable_free() = slot;
   New_ &create = *statement(entry).mutable_new_();
   create.set_target("r");

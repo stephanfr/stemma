@@ -158,6 +158,11 @@ impl Names {
                 self.expr(a);
                 self.expr(b);
             }
+            StatementKind::Atomic(a) => {
+                self.expr(&mut a.pointer);
+                a.args.iter_mut().for_each(|e| self.expr(e));
+                a.target.iter_mut().for_each(|t| self.variable(t));
+            }
             StatementKind::Copy { destination: a, source: b, count: c }
             | StatementKind::Fill { destination: a, byte: b, count: c } => {
                 self.expr(a);

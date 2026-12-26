@@ -2,7 +2,7 @@
 //! meet, their values are merged under the conditions that lead there. Loops
 //! are in `loops.rs`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use stemma_core::Op;
 use stemma_core::ast::*;
@@ -471,6 +471,57 @@ impl<'a> Execution<'a> {
                     stored.map_err(at)?;
                     self.keeps_to_itself(&state.memory).map_err(at)?;
                 }
+                StatementKind::Atomic(_) if self.wary => {
+                    return Err(at("an atomic operation".into()));
+                }
+                StatementKind::Atomic(a) => {
+                    let strongest = Order::SequentiallyConsistent;
+                    if a.order != strongest || a.failure.is_some_and(|o| o != strongest) {
+                        if self.never_here(&state) {
+                            return Ok(ways);
+                        }
+                        let reason = "an atomic operation that is not sequentially consistent";
+                        return Err(at(reason.into()));
+                    }
+                    let pointer = eval(&state, &a.pointer)?;
+                    let pointer = pointer.pointer();
+                    let args = a.args.iter().map(|e| eval(&state, e)).collect::<Run<Vec<_>>>()?;
+                    // Whatever others did in the meantime is seen from here on.
+                    if pointer.is_given() {
+                        state.memory.others_run(symbols);
+                    }
+                    let old = match a.action {
+                        Action::Store => None,
+                        _ => Some(self.load(&state, pointer, &a.ty).map_err(at)?),
+                    };
+                    let calculated = |op, old: &Option<Term>| {
+                        let old = old.clone().expect("it was read");
+                        let new = encode::apply(op, &[], &[old, args[0].clone()], symbols);
+                        new.ok_or_else(|| at(format!("operation {}", op.text())))
+                    };
+                    let new = match a.action {
+                        Action::Load => None,
+                        Action::Store | Action::Exchange => Some(args[0].clone()),
+                        Action::Add => Some(calculated(Op::Bvadd, &old)?),
+                        Action::Or => Some(calculated(Op::Bvor, &old)?),
+                        // Otherwise it writes what is there already.
+                        Action::CompareExchange => {
+                            let there = calculated(Op::Eq, &old)?.bool();
+                            let old = old.as_ref().expect("it was read");
+                            Some(args[1].choose(&there, old))
+                        }
+                    };
+                    if let Some(new) = new {
+                        let when = state.when.clone();
+                        let surely = |b: &Bool| self.knows(&when, b);
+                        let stored = state.memory.store(pointer, &a.ty, &new, symbols, &surely);
+                        stored.map_err(at)?;
+                        self.keeps_to_itself(&state.memory).map_err(at)?;
+                    }
+                    if let (Some(target), Some(old)) = (&a.target, old) {
+                        state.set(target, old);
+                    }
+                }
                 StatementKind::Alloc { target, size, align, .. } => {
                     let size = eval(&state, size)?;
                     let known = match &size {
@@ -836,6 +887,10 @@ impl<'a> Execution<'a> {
         // Whatever the callee can change is now unknown.
         let owns = before.reached(args.iter().flat_map(pointers).collect());
         let mut after = before.clone();
+        // An assumed contract also says that nobody else changes the rest.
+        if contract.assumed.is_none() && may_wait(symbols.package, self.contracts, callee) {
+            after.others_run(symbols);
+        }
         for (n, (place, ty)) in changed(contract).into_iter().enumerate() {
             let size = ty.size(symbols.package).ok_or("a change of something without a size")?;
             let contents = symbols.contents("changed", size, owns.clone());
@@ -934,6 +989,29 @@ impl<'a> Execution<'a> {
             None => format!("a call of {instance}, which has no program"),
         }
     }
+}
+
+/// Whether a function, or one that it calls, has an atomic operation. Then other
+/// tasks may change memory while it runs. What a contract that is assumed says
+/// about that is taken on trust.
+pub(crate) fn may_wait(package: &Package, contracts: &Contracts, instance: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut waiting = vec![instance];
+    while let Some(name) = waiting.pop() {
+        let assumed = contracts.get(name).is_some_and(|c| c.assumed.is_some());
+        if assumed || !seen.insert(name) {
+            continue;
+        }
+        let programs = package.programs.iter().filter(|p| p.instance == name);
+        for s in programs.flat_map(|p| &p.blocks).flat_map(|b| &b.statements) {
+            match &s.kind {
+                StatementKind::Atomic(_) => return true,
+                StatementKind::Call { callee: Callee::Direct(callee), .. } => waiting.push(callee),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The pointers in a value.

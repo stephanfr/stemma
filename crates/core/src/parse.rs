@@ -737,6 +737,9 @@ impl Parser {
         if self.take_word("gap") {
             return Ok(StatementKind::Gap { gap: self.number()? });
         }
+        if self.take_word("atomic") {
+            return self.atomic(None);
+        }
 
         let target = self.name()?;
         self.expect(":=")?;
@@ -747,6 +750,9 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(",")?;
             return Ok(StatementKind::Load { target, ty, pointer: self.expr()? });
+        }
+        if self.take_word("atomic") {
+            return self.atomic(Some(target));
         }
         if self.take_word("alloc") {
             let size = self.expr()?;
@@ -768,6 +774,25 @@ impl Parser {
             return Ok(StatementKind::New { target, object: self.name()? });
         }
         Ok(StatementKind::Assign { target, value: self.expr()? })
+    }
+
+    fn atomic(&mut self, target: Option<String>) -> Result<StatementKind> {
+        let action = self.one_of(&Action::ALL)?;
+        let order = self.one_of(&Order::ALL)?;
+        let failure = match self.take_word("else") {
+            true => Some(self.one_of(&Order::ALL)?),
+            false => None,
+        };
+        let ty = self.ty()?;
+        self.expect(",")?;
+        let pointer = self.expr()?;
+        let mut args = vec![];
+        for _ in 0..action.args() {
+            self.expect(",")?;
+            args.push(self.expr()?);
+        }
+        let atomic = Atomic { target, action, order, failure, ty, pointer, args };
+        Ok(StatementKind::Atomic(Box::new(atomic)))
     }
 
     fn three(&mut self) -> Result<[Expr; 3]> {

@@ -52,6 +52,8 @@ enum Case {
     Proved,
     /// Reported with this gap, or, without one, by the engine.
     Unsupported(Option<String>),
+    /// Neither proved nor refuted.
+    Unknown,
 }
 
 struct Description {
@@ -174,6 +176,7 @@ impl Conformance {
                     cases.push((function.into(), Case::Unsupported(Some(reason.into()))));
                 }
                 ["unsupported", function] => cases.push((function.into(), Case::Unsupported(None))),
+                ["unknown", function] => cases.push((function.into(), Case::Unknown)),
                 _ => {
                     let place = format!("{}:{}", self.cases.display(), i + 1);
                     return Err(format!("{place}: this is not a case").into());
@@ -457,9 +460,9 @@ fn verdict<'a>(
             });
             if hit { Ok(Some(report)) } else { Err(format!("it is refuted, but not by {check}")) }
         }
-        (Case::Proved, Verdict::Proved) | (Case::Unsupported(None), Verdict::Unsupported) => {
-            Ok(None)
-        }
+        (Case::Proved, Verdict::Proved)
+        | (Case::Unsupported(None), Verdict::Unsupported)
+        | (Case::Unknown, Verdict::Unknown) => Ok(None),
         (_, found) => Err(format!("the verdict is {found:?}: {:?}", report.findings)),
     }
 }

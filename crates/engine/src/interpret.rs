@@ -203,6 +203,41 @@ impl<'a> Interpreter<'a> {
                         let bytes = sure(self.memory.bytes(ty, &value))?;
                         self.memory.write(&pointer, &bytes);
                     }
+                    // No other task runs, which is one of the things that can
+                    // happen.
+                    StatementKind::Atomic(a) => {
+                        let pointer = self.pointer(&frame, &a.pointer)?;
+                        let args = a.args.iter().map(|e| self.eval(&frame, e));
+                        let args = args.collect::<Run<Vec<_>>>()?;
+                        let old = match a.action {
+                            Action::Store => None,
+                            _ => Some(match sure(self.memory.load(&pointer, &a.ty))? {
+                                Some(value) => value,
+                                None => self.zero(&a.ty)?,
+                            }),
+                        };
+                        let with = |op| {
+                            let pair = [old.clone().expect("it was read"), args[0].clone()];
+                            apply(op, &[], &pair).expect("validated")
+                        };
+                        let new = match a.action {
+                            Action::Load => None,
+                            Action::Store | Action::Exchange => Some(args[0].clone()),
+                            Action::Add => Some(with(Op::Bvadd)),
+                            Action::Or => Some(with(Op::Bvor)),
+                            Action::CompareExchange => match with(Op::Eq) {
+                                Value::Bool(true) => Some(args[1].clone()),
+                                _ => None,
+                            },
+                        };
+                        if let Some(new) = new {
+                            let bytes = sure(self.memory.bytes(&a.ty, &new))?;
+                            self.memory.write(&pointer, &bytes);
+                        }
+                        if let (Some(target), Some(old)) = (&a.target, old) {
+                            frame.variables.insert(target, old);
+                        }
+                    }
                     StatementKind::Alloc { target, size, align, .. } => {
                         let size = self.number(&frame, size)?;
                         if size > 1 << 24 {
