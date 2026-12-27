@@ -191,9 +191,39 @@ More about such objects:
 
 - The memory of the ring belongs to the object. So `changes this` covers it, and `apart(this, p, n)` says that the bytes at `p` lie outside of it too. It never overlaps with the object itself.
 - Other memory that a function with `by` is given is used by the calling task alone during the call.
-- An object inside of another keeps its roles there. If both have a role of the same name, it is the same task.
-- A function that gets to an atomic operation on such an object needs a contract with `by`. Without one it is *unsupported*, and so is one that calls a function belonging to another task.
-- So far, a type has one stream and one ring, and nothing says that a task is woken in time.
+- A function that gets to an atomic operation on such an object needs a contract with `by`. Without one it is *unsupported*, and so is one that calls a function belonging to another task. There is one exception: a function that changes nothing may be called by another task as well, if the rules of an object around it say something about the object. The contract does not count then. The tool looks at the code instead, as the task that really calls it.
+- So far, a type has one stream and one ring.
+
+### Objects inside of others
+
+```text
+type minimaltcpip::tcp_receive_buffer<>
+  tasks application, stack
+  application is consumer of ring_, waiter of reader_waiting_
+  stack is producer of ring_, waker of reader_waiting_
+  stack owns ranges_, writes_
+  always ring_.start <= ring_.read <= ring_.end
+```
+
+| Written | Meaning |
+| --- | --- |
+| `a is r of f, s of g` | The task `a` of this type is the task `r` of the object `f` inside of it, and the task `s` of `g`. A role of the same name need not be written |
+| `a owns f, g` | Only this task reads or changes these fields. The code may use them like any other memory |
+
+- Two tasks cannot have the same role in one object.
+- A rule about fields that a task owns only has to hold between its calls, and only its functions can rely on it. All other rules hold at every moment, also those about the objects inside.
+- Whoever changes an object inside knows nothing of the rules around it. If these could be broken by what the task may do there, the tool looks at the code of the call, and not only at its contract.
+
+### Wake-ups
+
+A task that finds nothing to do sets a flag and sleeps, and another one wakes it. These two stand after `leaves` or `returns some … where`, by themselves or joined to others with `and` and `or`:
+
+| Written | Meaning |
+| --- | --- |
+| `waits(flag, condition)` | The function has set the flag, and found **after that** that the condition was false |
+| `nobody_waits(flag, condition)` | After the function last made the condition true, it found that the flag was not set or the condition false |
+
+If the one who sleeps promises the first and the one who wakes the second, then no wake-up is missed, whatever the order. The contracts do not say that the second function is called each time there is something new. That has to be proved for the code that calls it. That a task which was woken runs at some time is up to the scheduler.
 
 ## Functions without a contract
 
@@ -213,7 +243,7 @@ loop 1 of minimaltcpip::checksum_finish(sum: uint32)
 `keeps` says what is true each time the loop begins or starts over. The tool proves that it is, and uses it for whatever comes after the loop.
 
 - Loops are counted from 1, in the order they are written in the function.
-- A name stands for the variable of the code as it is at that moment, also if the code uses its address. Its type is needed, as in `uint32(i)`, unless it is a parameter. `old x` is what the parameter `x` was when the function was called.
+- A name stands for the variable of the code as it is at that moment, also if the code uses its address. Its type is needed, as in `uint32(i)`, unless it is a parameter. `old x` is what the parameter `x` was when the function was called, also for the fields and positions of an object.
 - `let` works as in a contract, and stands before `keeps`.
 - Simple facts need not be written: that a counter stays within its bounds, or remains even.
 

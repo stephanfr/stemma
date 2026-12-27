@@ -139,7 +139,7 @@ pub fn type_rules(
     };
     let spot = Spot { pointer: Value::Param(0), offset: 0, when: Moment::Before };
     let object = Kind::Object { name: name.clone(), spot };
-    resolver.rules_of(name, &object, "it", None, None, &mut vec![])?;
+    resolver.rules_of(name, &object, "it", Around::default(), &mut vec![])?;
     resolver.shared(name, t)?;
     let def = package.types.iter().find(|d| d.name == *name).expect("validated");
     Ok(def.source_name.clone())
@@ -304,7 +304,7 @@ pub fn objects(definitions: &Definitions, package: &Package) -> Result<HashMap<S
         let spot = Spot { pointer: Value::Param(0), offset: 0, when: Moment::Before };
         let mut rules = vec![];
         let object = Kind::Object { name: name.clone(), spot };
-        resolver.rules_of(&name, &object, "it", None, None, &mut rules)?;
+        resolver.rules_of(&name, &object, "it", Around::default(), &mut rules)?;
         all.insert(name, rules);
     }
     Ok(all)
@@ -484,8 +484,9 @@ pub fn loops(l: &Loop, definitions: &Definitions, package: &Package) -> Result<V
             let message = format!("the compiled code of `{}` does not have this loop", l.function);
             return error(l.at, message);
         };
-        let scope = resolver.inside(l, p, head, scope)?;
+        // Without `old`, all of it is about each time the loop begins.
         resolver.when = Moment::After;
+        let scope = resolver.inside(l, p, head, scope)?;
         let keeps = l.keeps.iter().map(|e| {
             let truth = resolver.truth(e, &scope)?;
             no_readable(e.at, &truth)?;
@@ -567,13 +568,18 @@ fn no_readable(at: Place, t: &Truth) -> Result<()> {
             Truth::Same(a, b) => value(a) || value(b),
             Truth::Compare(_, a, b) => number(a) || number(b),
             Truth::Apart(a, b) => bytes(a) || bytes(b),
-            Truth::Readable(..) | Truth::Writable(..) | Truth::Holds(..) => true,
+            Truth::Readable(..) | Truth::Writable(..) | Truth::Holds(..) | Truth::Waits(..) => true,
             Truth::Applied(a) => a.args.iter().any(argument),
             Truth::Again(args) => args.iter().any(argument),
         }
     }
     let shown = format!("{t:?}");
     match truth(t) {
+        true if shown.contains("Waits(") => error(
+            at,
+            "`waits` and `nobody_waits` can only stand after `leaves` and `returns some … where`, \
+             by themselves or joined to others with `and` and `or`",
+        ),
         true if shown.contains("Writable(") => error(
             at,
             "`writable` can only stand after `requires` or `always`, by itself or joined to others \
@@ -619,7 +625,17 @@ fn joined(at: Place, truth: Truth) -> Result<Vec<Truth>> {
 /// Checks what is true after a function. Only bytes of a stream need to have
 /// been written then.
 fn after(at: Place, truth: &Truth) -> Result<()> {
-    for t in joined(at, truth.clone())? {
+    // What a function did about a wake-up can be claimed, but not denied.
+    fn rest(t: &Truth) -> Truth {
+        match t {
+            Truth::Waits(_) => Truth::Constant(true),
+            Truth::And(a, b) => Truth::And(rest(a).into(), rest(b).into()),
+            Truth::Or(a, b) => Truth::Or(rest(a).into(), rest(b).into()),
+            Truth::Of(v) if let Value::Truth(t) = &**v => rest(t),
+            other => other.clone(),
+        }
+    }
+    for t in joined(at, rest(truth))? {
         if !matches!(t, Truth::Holds(..)) {
             no_readable(at, &t)?;
         }
@@ -819,6 +835,42 @@ struct Resolver<'a, 'd> {
     /// Which memory is looked at.
     when: Moment,
     ruled: Rc<Ruled>,
+    /// How several tasks use the types that were asked about so far.
+    uses: HashMap<String, Shared>,
+}
+
+/// Where an object is whose rules are looked for.
+#[derive(Default, Clone, Copy)]
+struct Around<'r> {
+    /// Only what is about these bytes.
+    only: Option<&'r [(u64, u64)]>,
+    /// The whole object that it is a part of.
+    inside: Option<&'r Bytes>,
+    /// The innermost one that several tasks use.
+    within: Option<&'r Inside<'r>>,
+}
+
+/// An object that several tasks use, with a part of it in mind.
+struct Inside<'r> {
+    param: usize,
+    offset: u64,
+    ty: &'r str,
+    shared: Rc<Shared>,
+    /// Who owns the part.
+    owner: Option<usize>,
+}
+
+impl<'r> Inside<'r> {
+    fn for_part(&self, it: &Kind, ty: &str, package: &Package) -> Inside<'r> {
+        let mut owner = self.owner;
+        if let Kind::Object { spot, .. } = it {
+            let from = spot.offset - self.offset;
+            let to = from + Type::Rec(ty.into()).size(package).unwrap_or(0);
+            let around = |o: &&checked::Owned| o.offset <= from && to <= o.offset + o.size;
+            owner = owner.or(self.shared.owns.iter().find(around).map(|o| o.task));
+        }
+        Inside { ty: self.ty, shared: self.shared.clone(), owner, ..*self }
+    }
 }
 
 /// Which `type` items are about each type of the package. Looking them up by
@@ -837,6 +889,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             sums: 0,
             when: Moment::Before,
             ruled: Rc::default(),
+            uses: HashMap::new(),
         }
     }
 
@@ -1035,7 +1088,7 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 let Type::Rec(ty) = &refers.ty else { continue };
                 if what == Some(Referred::Object) {
                     let object = Kind::Object { name: ty.clone(), spot: spot(Moment::Before) };
-                    self.rules_of(ty, &object, name, None, None, &mut given)?;
+                    self.rules_of(ty, &object, name, Around::default(), &mut given)?;
                 }
                 let here = changed.iter().filter(|c| c.param == i);
                 let parts: Vec<(u64, u64)> = here.map(|c| (c.from, c.to)).collect();
@@ -1043,29 +1096,28 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                     let name = if what == Some(Referred::Result) { "the result" } else { name };
                     let object = Kind::Object { name: ty.clone(), spot: spot(Moment::After) };
                     let only = (what != Some(Referred::Result)).then_some(&parts[..]);
-                    self.rules_of(ty, &object, name, only, None, &mut kept)?;
+                    let around = Around { only, ..Around::default() };
+                    self.rules_of(ty, &object, name, around, &mut kept)?;
                 }
             } else if let Type::Rec(ty) = p.ty {
                 let record = Kind::Record { name: ty.clone(), value: Value::Param(i) };
-                self.rules_of(ty, &record, name, None, None, &mut given)?;
+                self.rules_of(ty, &record, name, Around::default(), &mut given)?;
             }
         }
         if let Type::Rec(ty) = returns {
             let record = Kind::Record { name: ty.clone(), value: Value::Result };
-            self.rules_of(ty, &record, "the result", None, None, &mut kept)?;
+            self.rules_of(ty, &record, "the result", Around::default(), &mut kept)?;
         }
         Ok((given, kept))
     }
 
     /// Adds what the type of an object and those of its fields say about it.
-    /// `inside` is the whole object that it is a part of.
     fn rules_of(
         &mut self,
         ty: &str,
         it: &Kind,
         about: &str,
-        only: Option<&[(u64, u64)]>,
-        inside: Option<&Bytes>,
+        around: Around,
         all: &mut Vec<Rule>,
     ) -> Result<()> {
         let itself = match it {
@@ -1076,8 +1128,8 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             }
             _ => None,
         };
-        let inside = inside.or(itself.as_ref());
-        if let (Kind::Object { spot, .. }, Some(parts)) = (it, only) {
+        let inside = around.inside.or(itself.as_ref());
+        if let (Kind::Object { spot, .. }, Some(parts)) = (it, around.only) {
             let size = Type::Rec(ty.into()).size(self.package).unwrap_or(u64::MAX);
             let end = spot.offset.saturating_add(size);
             if !parts.iter().any(|(from, to)| *from < end && spot.offset < *to) {
@@ -1093,11 +1145,27 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 _ => Moment::Before,
             },
         );
+        let mut within = around.within.map(|w| w.for_part(it, ty, self.package));
         for i in self.items_about(ty).to_vec() {
             let t = self.definitions.types[i];
             let def = self.package.types.iter().find(|d| d.name == ty).expect("validated");
+            if let Kind::Object { spot, .. } = it
+                && let Some(shared) = self.shared(ty, t)?
+            {
+                let Value::Param(param) = spot.pointer else {
+                    unreachable!("a rule is about these")
+                };
+                within = Some(Inside {
+                    param,
+                    offset: spot.offset,
+                    ty,
+                    shared: shared.into(),
+                    owner: None,
+                });
+            }
             let mut scope = self.fields(t.at, def, it);
             let mut found = vec![];
+            let mut owners = HashMap::new();
             for (i, p) in t.positions.iter().enumerate() {
                 let (rest, every) = self.position(p, &scope)?;
                 let zero = Number::Constant(0.into());
@@ -1113,6 +1181,11 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
             }
             for (number, e) in t.always.iter().enumerate() {
                 let truths = joined(e.at, self.truth(e, &scope)?)?;
+                if let Some(w) = &within
+                    && w.ty == ty
+                {
+                    owners.insert(number, self.owner(e, def, &w.shared)?);
+                }
                 found.extend(truths.into_iter().map(|truth| (number, truth)));
             }
             if let Some(ring) = &t.ring {
@@ -1131,17 +1204,43 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 number,
                 about: about.into(),
                 truth,
+                within: within.as_ref().map(|w| checked::Within {
+                    param: w.param,
+                    offset: w.offset,
+                    ty: w.ty.into(),
+                    owner: w.owner.or(owners.get(&number).copied().flatten()),
+                }),
             };
             all.extend(found.into_iter().map(new));
         }
         for f in self.parts(ty) {
             if let Type::Rec(inner) = &f.ty {
                 let field = self.part(Place { line: 0, column: 0 }, it, &f.name)?;
-                self.rules_of(inner, &field, &format!("{about}.{}", f.name), only, inside, all)?;
+                let around = Around { only: around.only, inside, within: within.as_ref() };
+                self.rules_of(inner, &field, &format!("{about}.{}", f.name), around, all)?;
             }
         }
         self.when = before;
         Ok(())
+    }
+
+    /// The task that owns what a rule is about, if one does.
+    fn owner(&self, e: &Expr, def: &TypeDef, shared: &Shared) -> Result<Option<usize>> {
+        let mut names = vec![];
+        e.uses(&mut names);
+        let mut found = None;
+        for (name, _) in names {
+            let Some(f) = def.fields.iter().find(|f| f.name == name) else { continue };
+            let Some(from) = f.offset else { continue };
+            let to = from.saturating_add(f.ty.size(self.package).unwrap_or(0));
+            for own in shared.owns.iter().filter(|o| o.offset < to && from < o.offset + o.size) {
+                if found.is_some_and(|task| task != own.task) {
+                    return error(e.at, "this is about fields that belong to different tasks");
+                }
+                found = Some(own.task);
+            }
+        }
+        Ok(found)
     }
 
     /// What the rules of a type can call by name.
@@ -1205,12 +1304,16 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         Ok((*self.sequence(&ring.memory, &fields)?.0).clone())
     }
 
-    /// The tasks that use an object of this type, or one inside of it.
+    /// The tasks that use an object of this type. If it says nothing about them,
+    /// those of the objects inside of it.
     fn tasks_of(&self, ty: &Type) -> Vec<&'d str> {
         let Type::Rec(name) = ty else { return vec![] };
         let items = self.items_about(name).iter().map(|i| self.definitions.types[*i]);
         let own = items.flat_map(|t| t.tasks.iter().map(|task| task.name.as_str()));
         let mut all: Vec<&str> = own.collect();
+        if !all.is_empty() {
+            return all;
+        }
         all.extend(self.parts(name).iter().flat_map(|f| self.tasks_of(&f.ty)));
         all
     }
@@ -1236,6 +1339,9 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
 
     /// How several tasks use the objects of a type, if they do.
     fn shared(&mut self, name: &str, t: &'d syntax::Type) -> Result<Option<Shared>> {
+        if let Some(known) = self.uses.get(name) {
+            return Ok(Some(known.clone()));
+        }
         let extra = t.stream.is_some() || !t.positions.is_empty() || t.ring.is_some();
         if t.tasks.is_empty() {
             return match extra {
@@ -1324,9 +1430,127 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 steps.push(checked::Step { task, offset, ty, only: only.clone() });
             }
         }
+        let inner = self.inner(name, t, &before)?;
+        let mut owns: Vec<checked::Owned> = vec![];
+        for own in &t.owns {
+            let task = t.tasks.iter().position(|one| one.name == own.task).expect("parsed");
+            for e in &own.fields {
+                let (place, ty) = self.changed(e, &before)?;
+                let found = Changed::of(&place, &ty, self.package);
+                let (Some(Changed { from: offset, .. }), Some(size)) =
+                    (found, ty.size(self.package))
+                else {
+                    return error(e.at, "this is not a part of the object");
+                };
+                let meets = |at: u64, n: u64| at < offset + size && offset < at + n;
+                let extent = |ty: &Type| ty.size(self.package).unwrap_or(0);
+                if inner.iter().any(|i| meets(i.offset, extent(&Type::Rec(i.ty.clone())))) {
+                    let message = "several tasks use an object in there, so this belongs in the \
+                                   rules of its type";
+                    return error(e.at, message);
+                }
+                if steps.iter().any(|s| meets(s.offset, extent(&s.ty)))
+                    || owns.iter().any(|o| meets(o.offset, o.size))
+                {
+                    let message = "something else is said about who uses this";
+                    return error(e.at, message);
+                }
+                let mut fixed = vec![];
+                t.positions.iter().for_each(|p| p.every.uses(&mut fixed));
+                t.ring.iter().for_each(|r| r.memory.uses(&mut fixed));
+                let mut names = vec![];
+                e.uses(&mut names);
+                if let Some((name, _)) = names.iter().find(|n| fixed.contains(n)) {
+                    let message = format!(
+                        "`{name}` cannot change, since a position or the ring is measured by it"
+                    );
+                    return error(e.at, message);
+                }
+                owns.push(checked::Owned { task, offset, size });
+            }
+        }
         let tasks = t.tasks.iter().map(|task| task.name.clone()).collect();
         let (ty, stream) = (def.source_name.clone(), t.stream.is_some());
-        Ok(Some(Shared { ty, tasks, stream, positions, ring, steps }))
+        let shared = Shared { ty, tasks, stream, positions, ring, steps, owns, inner };
+        self.uses.insert(name.into(), shared.clone());
+        Ok(Some(shared))
+    }
+
+    /// The objects inside of one that several tasks use too, and which of its
+    /// tasks is which one there. A task that nothing is said about has the role
+    /// with its own name, if there is one.
+    fn inner(
+        &mut self,
+        name: &str,
+        t: &'d syntax::Type,
+        fields: &Scope,
+    ) -> Result<Vec<checked::Inner>> {
+        let mut said = vec![];
+        for p in &t.plays {
+            let task = t.tasks.iter().position(|one| one.name == p.task).expect("parsed");
+            let Kind::Object { spot, name } = self.expr(&p.of, fields)?.kind else {
+                return error(p.of.at, "only an object inside of this one has roles");
+            };
+            said.push((p, task, spot.offset, name));
+        }
+        let mut found = vec![];
+        let mut waiting = vec![(0, name.to_string())];
+        while let Some((at, name)) = waiting.pop() {
+            for f in self.parts(&name) {
+                let (Type::Rec(ty), Some(offset)) = (&f.ty, f.offset) else { continue };
+                let offset = at + offset;
+                let mut uses = None;
+                for i in self.items_about(ty).to_vec() {
+                    uses = uses.or(self.shared(ty, self.definitions.types[i])?);
+                }
+                let Some(uses) = uses else {
+                    waiting.push((offset, ty.clone()));
+                    continue;
+                };
+                let same = |task: &syntax::Name| uses.tasks.iter().position(|r| *r == task.name);
+                let mut roles: Vec<Option<usize>> = t.tasks.iter().map(same).collect();
+                for (task, role) in roles.iter_mut().enumerate() {
+                    let mut own =
+                        said.iter().filter(|(_, n, o, k)| (*n, *o, k) == (task, offset, ty));
+                    let Some((p, ..)) = own.next() else { continue };
+                    if let Some((p, ..)) = own.next() {
+                        return error(p.at, "a task has only one role for each object");
+                    }
+                    *role = uses.tasks.iter().position(|r| *r == p.role);
+                    if role.is_none() {
+                        let all = uses.tasks.join("`, `");
+                        let message = format!("there is no task `{}`, only `{all}`", p.role);
+                        return error(p.at, message);
+                    }
+                }
+                for (a, role) in roles.iter().enumerate() {
+                    if let Some(role) = role
+                        && let Some(b) = roles[..a].iter().position(|r| *r == Some(*role))
+                    {
+                        let message = format!(
+                            "`{}` and `{}` cannot both be the `{}` of the same object",
+                            t.tasks[b].name, t.tasks[a].name, uses.tasks[*role]
+                        );
+                        return error(t.at, message);
+                    }
+                }
+                found.push(checked::Inner { offset, ty: ty.clone(), roles: roles.clone() });
+                for deeper in &uses.inner {
+                    let role = |r: &Option<usize>| r.and_then(|r| deeper.roles[r]);
+                    let roles = roles.iter().map(role).collect();
+                    let offset = offset + deeper.offset;
+                    found.push(checked::Inner { offset, ty: deeper.ty.clone(), roles });
+                }
+                said.retain(|(_, _, o, k)| (*o, k) != (offset, ty));
+            }
+        }
+        if let Some((p, ..)) = said.first() {
+            let message = "several tasks use this only if the rules of its type say so, and an \
+                           object around it can have no roles of its own";
+            return error(p.of.at, message);
+        }
+        found.sort_by_key(|i| i.offset);
+        Ok(found)
     }
 
     /// What a task keeps to can only be about what it changes there, and what
@@ -2038,6 +2262,46 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
                 let size = inside(&[held.size], 0);
                 Typed { kind: Kind::Truth(Truth::Holds(holds.into())), size }
             }
+            ("waits" | "nobody_waits", [flag, condition]) => {
+                let earlier = "this is about a moment during the call, not before it";
+                let mut waiting = vec![condition];
+                while let Some(e) = waiting.pop() {
+                    if let ExprKind::Old(_) = &e.kind {
+                        return error(e.at, earlier);
+                    }
+                    waiting.extend(e.children());
+                }
+                let mut set = self.expr(flag, scope)?;
+                self.unwrap(flag.at, &mut set.kind)?;
+                let load = match &set.kind {
+                    Kind::Bits { value: Value::Load(l), .. }
+                    | Kind::Fixed { value: Value::Load(l), .. } => (**l).clone(),
+                    other => {
+                        let shown = other.describe();
+                        let message = format!("a flag is an integer in an object, not {shown}");
+                        return error(flag.at, message);
+                    }
+                };
+                // It is about a moment during the call.
+                let now = |v: &Typed| {
+                    let shown = format!("{:?}", v.kind);
+                    !shown.contains("Before") && !shown.contains("Result")
+                };
+                let names = scope.names.iter().filter(|(_, v)| now(v)).cloned().collect();
+                let during = Scope { names, old: None };
+                let truth = self.sized_truth(condition, &during)?;
+                no_readable(condition.at, &truth.0)?;
+                if load.when != Moment::After {
+                    return error(flag.at, earlier);
+                }
+                let nobody = name == "nobody_waits";
+                let waits = checked::Waits { flag: load, condition: truth.0, nobody };
+                let size = inside(&[set.size, truth.1], 0);
+                Typed { kind: Kind::Truth(Truth::Waits(waits.into())), size }
+            }
+            ("waits" | "nobody_waits", _) => {
+                return error(at, format!("`{name}` takes a flag and a condition"));
+            }
             ("holds", _) => {
                 return error(at, "`holds` takes a part of a stream, such as `data[a .. b]`");
             }
@@ -2268,15 +2532,20 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         }))
     }
 
+    /// An object that only wraps a number stands for it.
+    fn unwrap(&mut self, at: Place, kind: &mut Kind) -> Result<()> {
+        while let Kind::Record { name, .. } | Kind::Object { name, .. } = &*kind {
+            let def = self.package.types.iter().find(|t| t.name == *name).expect("validated");
+            let [field] = &def.fields[..] else { break };
+            *kind = self.part(at, kind, &field.name)?;
+        }
+        Ok(())
+    }
+
     /// `uint32(…)`: the lowest bits of a number.
     fn wrap(&mut self, e: &Expr, signed: bool, width: u32, scope: &Scope) -> Result<Typed> {
         let mut value = self.expr(e, scope)?;
-        // An object that only wraps a number stands for it.
-        while let Kind::Record { name, .. } | Kind::Object { name, .. } = &value.kind {
-            let def = self.package.types.iter().find(|t| t.name == *name).expect("validated");
-            let [field] = &def.fields[..] else { break };
-            value.kind = self.part(e.at, &value.kind, &field.name)?;
-        }
+        self.unwrap(e.at, &mut value.kind)?;
         if let Kind::Bits { width: w, value: bits } = &value.kind
             && *w == width
         {

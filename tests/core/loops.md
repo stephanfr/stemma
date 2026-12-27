@@ -171,3 +171,20 @@ loop 1 of fixed.records(p: const uint8_t*, n: uint64)
   keeps uint64(i) < 2^33
   keeps uint32(s) + records(data, uint64(i)) == records(data, 0)
 ```
+
+A loop that changes an object. `old c.level` is what the level was when the function was called, not when the loop starts over.
+
+```stemma
+contract broken.pour(c: Cup&, n: uint32)
+  changes c.level
+  leaves uint32(c.level) == uint32(uint32(old c.level) + n)
+loop 1 of broken.pour(c: Cup&, n: uint32)
+  keeps uint32(i) <= n
+  keeps uint32(c.level) == uint32(uint32(old c.level) + uint32(i))
+contract fixed.pour(c: Cup&, n: uint32)
+  changes c.level
+  leaves uint32(c.level) == uint32(uint32(old c.level) + n)
+loop 1 of fixed.pour(c: Cup&, n: uint32)
+  keeps uint32(i) <= n
+  keeps uint32(c.level) == uint32(uint32(old c.level) + uint32(i))
+```

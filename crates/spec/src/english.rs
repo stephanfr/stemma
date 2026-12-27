@@ -139,6 +139,14 @@ pub fn a_type(t: &Type, used: &[&Define], definitions: &Definitions) -> Restatem
         };
         lines.push(format!("The task `{}` may change {}{only}.", s.task, fields.join(" and ")));
     }
+    for o in &t.owns {
+        let fields: Vec<_> = o.fields.iter().map(value).collect();
+        let fields = fields.join(" and ");
+        lines.push(format!("Only the task `{}` reads or changes {fields}.", o.task));
+    }
+    for p in &t.plays {
+        lines.push(format!("The task `{}` is the `{}` of {}.", p.task, p.role, value(&p.of)));
+    }
     if !t.tasks.is_empty() {
         lines.push("While it is in use, nobody changes anything else in it.".into());
     }
@@ -255,6 +263,17 @@ fn truth(e: &Expr) -> String {
         ExprKind::Call(name, args) if name == "holds" && args.len() == 1 => {
             format!("{} are at their places in its ring", value(&args[0]))
         }
+        ExprKind::Call(name, args) if name == "waits" && args.len() == 2 => format!(
+            "it set {} and, at some moment after that, it was not so that ({})",
+            value(&args[0]),
+            truth(&args[1])
+        ),
+        ExprKind::Call(name, args) if name == "nobody_waits" && args.len() == 2 => format!(
+            "at some moment, {} was not set or it was not so that ({}), and since then the \
+             function has done nothing that makes that true",
+            value(&args[0]),
+            truth(&args[1])
+        ),
         ExprKind::Call(name, args) if name == "apart" && args.len() == 4 => format!(
             "{} and {} have none in common",
             bytes(&args[0], &args[1]),
@@ -498,6 +517,13 @@ pub fn canonical(item: &Item) -> String {
                 text += &format!("{} changes {}", s.task, fields.join(", "));
                 s.only.iter().for_each(|e| text += &format!(" where {}", written(e)));
                 text.push('\n');
+            }
+            for o in &t.owns {
+                let fields: Vec<_> = o.fields.iter().map(written).collect();
+                text += &format!("{} owns {}\n", o.task, fields.join(", "));
+            }
+            for p in &t.plays {
+                text += &format!("{} is {} of {}\n", p.task, p.role, written(&p.of));
             }
             text
         }

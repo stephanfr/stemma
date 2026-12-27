@@ -40,7 +40,8 @@ const RESERVED: &[&str] = &[
 const LATER: &[&str] = &["nothing"];
 
 /// What a definition cannot be called, though a parameter can.
-const BUILT_IN: &[&str] = &["memory", "readable", "writable", "holds", "size", "apart"];
+const BUILT_IN: &[&str] =
+    &["memory", "readable", "writable", "holds", "size", "apart", "waits", "nobody_waits"];
 
 /// Longest first.
 const SYMBOLS: &[&str] = &[
@@ -394,6 +395,8 @@ impl<'a> Parser<'a> {
             always: vec![],
             ring: None,
             changes: vec![],
+            owns: vec![],
+            plays: vec![],
         };
         loop {
             let (token, at) = self.peek()?;
@@ -404,7 +407,7 @@ impl<'a> Parser<'a> {
                 }
                 token if starts_item(token) => break,
                 Token::Word(task) if t.tasks.iter().any(|one| one.name == task) => {
-                    t.changes.push(self.step()?);
+                    self.of_task(&mut t)?;
                 }
                 Token::Word("tasks") if t.tasks.is_empty() => {
                     self.next()?;
@@ -460,19 +463,47 @@ impl<'a> Parser<'a> {
         Ok(t)
     }
 
-    /// `task changes a, b where …`
-    fn step(&mut self) -> Result<Step> {
+    /// `task changes a, b where …`, `task owns a, b` or `task is role of a,
+    /// role of b`
+    fn of_task(&mut self, t: &mut Type) -> Result<()> {
         let (task, at) = self.name("a task")?;
-        self.expect(Token::Word("changes"))?;
+        match self.next()? {
+            (Token::Word("changes"), _) => {
+                let fields = self.fields()?;
+                let only = match self.take(Token::Word("where"))? {
+                    true => Some(self.expr()?),
+                    false => None,
+                };
+                t.changes.push(Step { at, task, fields, only });
+            }
+            (Token::Word("owns"), _) => {
+                let fields = self.fields()?;
+                t.owns.push(Owns { at, task, fields });
+            }
+            (Token::Word("is"), _) => loop {
+                let (role, at) = self.name("a task")?;
+                self.expect(Token::Word("of"))?;
+                let of = self.expr()?;
+                t.plays.push(Plays { at, task: task.clone(), role, of });
+                if !self.take(Token::Symbol(","))? {
+                    break;
+                }
+            },
+            (token, at) => {
+                let message = "expected `changes`, `owns` or `is`";
+                return error(at, format!("{message}, not {token}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// One or more, separated by commas.
+    fn fields(&mut self) -> Result<Vec<Expr>> {
         let mut fields = vec![self.expr()?];
         while self.take(Token::Symbol(","))? {
             fields.push(self.expr()?);
         }
-        let only = match self.take(Token::Word("where"))? {
-            true => Some(self.expr()?),
-            false => None,
-        };
-        Ok(Step { at, task, fields, only })
+        Ok(fields)
     }
 
     /// `requirement "…"` with what it says, and which contracts meet it.

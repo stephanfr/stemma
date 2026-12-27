@@ -25,6 +25,17 @@ record Gate "Gate" size 8 align 4 {
   state: bv32 offset 0
   plain: bv32 offset 4
 }
+record Lamp "Lamp" size 4 align 4 {
+  level: bv32 offset 0
+}
+record Bell "Bell" size 4 align 4 {
+  up: bv32 offset 0
+}
+record Room "Room" size 12 align 4 {
+  lamp: rec Lamp offset 0
+  bell: rec Bell offset 4
+  note: bv32 offset 8
+}
 
 symbol "broken.full" function "broken.full"
   signature "broken.full(const uint8_t*)"
@@ -230,6 +241,101 @@ symbol "unsupported.nobody" function "unsupported.nobody"
   signature "unsupported.nobody()"
   at "x" 1:1-1:2
   hash "0000000000000000000000000000000000000000000000000000000000000029"
+
+symbol "broken.sleeps" function "broken.sleeps"
+  signature "broken.sleeps()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000030"
+
+symbol "fixed.sleeps" function "fixed.sleeps"
+  signature "fixed.sleeps()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000031"
+
+symbol "broken.rings" function "broken.rings"
+  signature "broken.rings()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000032"
+
+symbol "fixed.rings" function "fixed.rings"
+  signature "fixed.rings()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000033"
+
+symbol "broken.notes" function "broken.notes"
+  signature "broken.notes()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000034"
+
+symbol "fixed.notes" function "fixed.notes"
+  signature "fixed.notes()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000035"
+
+symbol "broken.meddles" function "broken.meddles"
+  signature "broken.meddles()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000036"
+
+symbol "fixed.meddles" function "fixed.meddles"
+  signature "fixed.meddles()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000037"
+
+symbol "fixed.light" function "fixed.light"
+  signature "fixed.light(uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000038"
+
+symbol "broken.brighten" function "broken.brighten"
+  signature "broken.brighten()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000039"
+
+symbol "fixed.brighten" function "fixed.brighten"
+  signature "fixed.brighten()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000003a"
+
+symbol "unsupported.lights" function "unsupported.lights"
+  signature "unsupported.lights()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000003b"
+
+symbol "fixed.glance" function "fixed.glance"
+  signature "fixed.glance()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000040"
+
+symbol "broken.sees" function "broken.sees"
+  signature "broken.sees()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000041"
+
+symbol "fixed.sees" function "fixed.sees"
+  signature "fixed.sees()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000042"
+
+symbol "broken.fill" function "broken.fill"
+  signature "broken.fill(const uint8_t*, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000043"
+
+symbol "fixed.fill" function "fixed.fill"
+  signature "fixed.fill(const uint8_t*, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000044"
+
+symbol "broken.fill/0" loop "for" in "broken.fill"
+  signature "for"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000046"
+
+symbol "fixed.fill/0" loop "for" in "fixed.fill"
+  signature "for"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000047"
 
 symbol "broken.wait/0" loop "for" in "broken.wait"
   signature "for (;;)"
@@ -867,4 +973,181 @@ program "unsupported.nobody" symbol "unsupported.nobody" {
     i := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
     atomic store seq_cst bv32, ptr_add(r, 12:bv64), i  @1
     return {}  @1
+}
+program "broken.sleeps" symbol "broken.sleeps" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic load seq_cst bv32, r  @1
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    return !(x == 0:bv32)  @1
+}
+program "fixed.sleeps" symbol "fixed.sleeps" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32
+  block entry:
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    x := atomic load seq_cst bv32, r  @1
+    return !(x == 0:bv32)  @1
+}
+program "broken.rings" symbol "broken.rings" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic exchange seq_cst bv32, ptr_add(r, 4:bv64), 0:bv32  @1
+    atomic store seq_cst bv32, r, 1:bv32  @1
+    return !(x == 0:bv32)  @1
+}
+program "fixed.rings" symbol "fixed.rings" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32
+  block entry:
+    atomic store seq_cst bv32, r, 1:bv32  @1
+    x := atomic exchange seq_cst bv32, ptr_add(r, 4:bv64), 0:bv32  @1
+    return !(x == 0:bv32)  @1
+}
+program "broken.notes" symbol "broken.notes" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    store bv32, ptr_add(r, 8:bv64), 11:bv32  @1
+    return {}  @1
+}
+program "fixed.notes" symbol "fixed.notes" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    store bv32, ptr_add(r, 8:bv64), 10:bv32  @1
+    return {}  @1
+}
+program "broken.meddles" symbol "broken.meddles" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := load bv32, ptr_add(r, 8:bv64)  @1
+    assert ule(x, 10:bv32)  check order  @1
+    return {}  @1
+}
+program "fixed.meddles" symbol "fixed.meddles" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := load bv32, ptr_add(r, 8:bv64)  @1
+    assert ule(x, 10:bv32)  check order  @1
+    return {}  @1
+}
+program "fixed.light" symbol "fixed.light" {
+  params  l: ptr as "l" to rec Lamp, to: bv32 as "to"
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    atomic store seq_cst bv32, l, to  @1
+    return {}  @1
+}
+program "broken.brighten" symbol "broken.brighten" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}
+  block entry:
+    x := call "fixed.light"(r, 101:bv32)  @1
+    return {}  @1
+}
+program "fixed.brighten" symbol "fixed.brighten" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}
+  block entry:
+    x := call "fixed.light"(r, 100:bv32)  @1
+    return {}  @1
+}
+program "unsupported.lights" symbol "unsupported.lights" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}
+  block entry:
+    x := call "fixed.light"(r, 1:bv32)  @1
+    return {}  @1
+}
+program "fixed.glance" symbol "fixed.glance" {
+  params  l: ptr as "l" to rec Lamp
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic load seq_cst bv32, l  @1
+    return x  @1
+}
+program "broken.sees" symbol "broken.sees" {
+  params  r: ptr as "r" to rec Room
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := call "fixed.glance"(r)  @1
+    assert ule(x, 99:bv32)  check order  @1
+    return x  @1
+}
+program "fixed.sees" symbol "fixed.sees" {
+  params  r: ptr as "r" to rec Room
+  returns bv32
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := call "fixed.glance"(r)  @1
+    assert ule(x, 100:bv32)  check order  @1
+    return x  @1
+}
+program "broken.fill" symbol "broken.fill" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p", n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv32 as "i", a: bv8
+  block entry:
+    i := 1:bv32  @1
+    goto head  @1
+  block head loop "broken.fill/0":
+    if ult(i, n) then body else done  @1
+  block body:
+    a := call "fixed.full"(r, ptr_add(p, zext<64>(i)))  @1
+    i := bvadd(i, zext<32>(a))  @1
+    if a == 0:bv8 then done else head  @1
+  block done:
+    return i  @1
+}
+program "fixed.fill" symbol "fixed.fill" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p", n: bv32 as "n"
+  returns bv32
+  raises  none
+  locals  i: bv32 as "i", a: bv8
+  block entry:
+    i := 0:bv32  @1
+    goto head  @1
+  block head loop "fixed.fill/0":
+    if ult(i, n) then body else done  @1
+  block body:
+    a := call "fixed.full"(r, ptr_add(p, zext<64>(i)))  @1
+    i := bvadd(i, zext<32>(a))  @1
+    if a == 0:bv8 then done else head  @1
+  block done:
+    return i  @1
 }

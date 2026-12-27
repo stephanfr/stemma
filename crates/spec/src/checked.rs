@@ -44,6 +44,23 @@ pub struct Rule {
     /// The object, as in `frame.bytes_`.
     pub about: String,
     pub truth: Truth,
+    /// The innermost object around it that several tasks use.
+    pub within: Option<Within>,
+}
+
+/// An object that several tasks use, and what a rule has to do with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Within {
+    /// The parameter that it is in.
+    pub param: usize,
+    /// In bytes, from where the parameter points.
+    pub offset: u64,
+    /// The type's name in the package.
+    pub ty: String,
+    /// The number of the task that owns what the rule is about. Only its own
+    /// functions rely on the rule and keep it. Without one, the rule holds at
+    /// every moment.
+    pub owner: Option<usize>,
 }
 
 /// How several tasks use an object of a type at the same time. The object is
@@ -58,6 +75,27 @@ pub struct Shared {
     pub ring: Option<Ring>,
     /// Nothing else in the object changes while it is in use.
     pub steps: Vec<Step>,
+    /// Fields that only one task uses at all.
+    pub owns: Vec<Owned>,
+    /// The objects inside of it that several tasks use too.
+    pub inner: Vec<Inner>,
+}
+
+/// A field that only one task reads and changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    pub task: usize,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inner {
+    pub offset: u64,
+    /// The type's name in the package.
+    pub ty: String,
+    /// For each task of the outer object, which one it is here, if any.
+    pub roles: Vec<Option<usize>>,
 }
 
 /// A count that never wraps around and only moves forward.
@@ -204,6 +242,8 @@ pub enum Truth {
     Apart(Arc<Bytes>, Arc<Bytes>),
     /// These bytes exist, have been written, and are a part of a stream.
     Holds(Arc<Holds>),
+    /// What the function did about a wake-up.
+    Waits(Arc<Waits>),
     /// A definition that uses itself.
     Applied(Arc<Applied>),
     /// The one that this is in, about the same sequences.
@@ -220,6 +260,20 @@ pub struct Holds {
     pub to: Number,
     /// Byte `i` of the stream is at `i` modulo the size of the memory.
     pub ring: bool,
+}
+
+/// What a function did, at moments that nobody else can see. It is only ever
+/// claimed, never denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waits {
+    /// An integer in memory. It is set if it is not 0.
+    pub flag: Load,
+    /// Both are about the moment that is looked at, `Moment::After`.
+    pub condition: Truth,
+    /// `false`: it set the flag, and the condition was false after that. `true`:
+    /// the flag was not set or the condition was false, and the function has not
+    /// made the condition true since.
+    pub nobody: bool,
 }
 
 /// An object that several tasks use.

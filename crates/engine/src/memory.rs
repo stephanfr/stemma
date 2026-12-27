@@ -16,7 +16,7 @@ use stemma_solver::z3::ast::{Ast, Bool, Int};
 
 use crate::encode::{Encoded, Term, all};
 use crate::pointer::{Base, Pointer, Way, aligned, within};
-use crate::shared::Part;
+use crate::shared::{Common, Part};
 use crate::symbols::{Region, Symbols};
 use crate::whole::{Nat, int};
 
@@ -140,6 +140,28 @@ impl Write {
             && region.is_outside(&bytes.0, &bytes.1, &self.region);
         let range = |among| region.is_parted(bytes, &self.region, among);
         object || self.among.as_ref().is_some_and(range)
+    }
+
+    /// If what it writes is what was there already under a condition: that, and
+    /// what it writes otherwise. The log before it is then only gone through
+    /// once. With each such write in it, it would else be twice as often.
+    fn or_as_before(&self) -> Option<(&Bool, &Cell)> {
+        let Content::Either(same, old, new, 0) = &self.cell.content else { return None };
+        let (Some(old), Some(new)) = (old.get(&0), new.get(&0)) else { return None };
+        let Content::Kept(old) = &old.content else { return None };
+        let as_before = certain(&self.cell.written)
+            && Rc::ptr_eq(&old.region, &self.region)
+            && old.offset.value == self.offset.value
+            && same_log(&old.log, &self.earlier);
+        as_before.then_some((same, new))
+    }
+
+    /// Whether this stands for new bytes in the ring of an object, and those that
+    /// were at their places before are known to be there still.
+    pub fn keeps_ring(&self, of: &Rc<Common>) -> bool {
+        let Content::Either(_, _, new, 0) = &self.cell.content else { return false };
+        let Some(Content::Kept(new)) = new.get(&0).map(|c| &c.content) else { return false };
+        new.region.carried.get().is_some_and(|c| Rc::ptr_eq(&c.part.of, of))
     }
 
     /// Whether this stands for whatever other tasks did. They can have changed
@@ -327,7 +349,8 @@ impl Skip {
     fn after(&self, offset: &Nat) -> Nat {
         match self {
             Skip::Constant(n) => offset.plus(&BigUint::from(*n)),
-            Skip::Some(n) => Nat::new(64, &offset.value + n),
+            // Written in the same way each time, so that nothing is asked twice.
+            Skip::Some(n) => Nat::new(64, (&offset.value + n).simplify()),
         }
     }
 }
@@ -691,6 +714,14 @@ fn given(
             Relation::Open => {
                 let far = &offset.value - &write.offset.value;
                 let size = write.size();
+                if count == 1
+                    && let Some((unless, new)) = write.or_as_before()
+                {
+                    let value = new.load(&Skip::Some(far.clone()), ty, symbols)?;
+                    let inside = Bool::and(&[&unless.not(), &far.ge(0), &far.lt(&size)]);
+                    later.push((both(&hit, &inside), value));
+                    continue;
+                }
                 let whole = matches!(&write.cell.content, Content::Value(t, _) if t == ty);
                 let (inside, skip) = match whole {
                     true => (far.eq(Int::from_i64(0)), Skip::Constant(0)),
@@ -1472,12 +1503,14 @@ impl Memory {
         Bool::or(&[&count.le(0), &all(&there)])
     }
 
-    /// Whether so many bytes are there and a part of a stream.
+    /// Whether so many bytes are there and a part of a stream. `around` says what
+    /// they are known to be among.
     pub(crate) fn has_part(
         &self,
         pointer: &Pointer,
         count: &Int,
         part: Part,
+        around: &[(Int, Int, Within)],
         symbols: &Symbols,
     ) -> Bool {
         let one = |way: &Way| {
@@ -1494,6 +1527,11 @@ impl Memory {
             };
             let bytes = (from.value.clone(), count.clone());
             let log = about(&region, &bytes, log);
+            // What has nothing to do with more bytes has nothing to do with these.
+            let more = around.iter().find(|(start, size, (r, _))| {
+                Rc::ptr_eq(r, &region) && (start, size) == (&bytes.0, &bytes.1)
+            });
+            let log = more.map_or(log.clone(), |(_, _, (_, more))| about(&region, more, &log));
             Ok(symbols.all_are(&region, &from.value, count, &log, Some(part.clone())))
         };
         let there = [

@@ -42,7 +42,7 @@ fn reports(start: &str, cross_check: bool) -> Vec<Report> {
 #[test]
 fn broken_functions_are_refuted() {
     let reports = reports("broken.", false);
-    assert_eq!(reports.len(), 18);
+    assert_eq!(reports.len(), 25);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Refuted, "{report:?}");
     }
@@ -51,7 +51,7 @@ fn broken_functions_are_refuted() {
 #[test]
 fn corrected_twins_are_proved() {
     let reports = reports("fixed.", true);
-    assert_eq!(reports.len(), 20);
+    assert_eq!(reports.len(), 29);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Proved, "{report:?}");
     }
@@ -74,6 +74,7 @@ fn somebody_says_which_task_it_is() {
         let reason = report.unsupported.expect("why").reason;
         let expected = match &*report.instance {
             "unsupported.calls" => "a call of fixed.take, which only the task `reader` may call",
+            "unsupported.lights" => "a call of fixed.light, which only the task `lighter` may call",
             _ => {
                 "an atomic operation on a `Ring`, for which the contract has to say which task \
                  calls the function: `by writer` or `by reader`"

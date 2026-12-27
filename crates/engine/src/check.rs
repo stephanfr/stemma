@@ -7,7 +7,7 @@ use stemma_core::ast::*;
 use stemma_solver::z3::Model;
 use stemma_solver::z3::ast::{Ast, Bool, Int};
 use stemma_solver::{Answer, Limits, Query};
-use stemma_spec::checked::{self, Contract};
+use stemma_spec::checked::{self, Contract, Rule};
 
 use crate::contract::{
     Arguments, Contracts, Given, Scope, arguments, contract_needs_whole, has_pointer, missing,
@@ -21,7 +21,7 @@ use crate::pieces::pieces;
 use crate::pointer::Base;
 use crate::recursive::ends;
 use crate::relevant::MANY;
-use crate::shared::Who;
+use crate::shared::{Who, counts, stays};
 use crate::symbols::Symbols;
 use crate::value::Value;
 
@@ -31,6 +31,9 @@ const AROUND: usize = 4;
 
 /// Terms of a sum in an example, once a few were not enough.
 const TERMS: u32 = 16;
+
+/// How a reason begins that is a mistake in Stemma or a solver.
+const INTERNAL: &str = "internal error";
 
 /// How many questions about one function are worth such a search.
 const SEARCHES: u32 = 3;
@@ -334,7 +337,18 @@ fn check_as<'a>(
             }
             Answered::Unknown(reason) => {
                 open.push(report.findings.len());
-                Outcome::Unknown(reason)
+                // What other tasks may do makes a question hard. Without them it
+                // may be easy, and an example that was run is one in any case.
+                let shared = symbols.shared.get() && loose.is_empty();
+                let wrong = reason.starts_with(INTERNAL);
+                let refuted = |f: &Finding| matches!(f.outcome, Outcome::Refuted(_));
+                if shared && !wrong && searches > 0 && !report.findings.iter().any(refuted) {
+                    searches -= 1;
+                    let found = task.small_example(&attempt, question);
+                    found.map_or(Outcome::Unknown(reason), Outcome::Refuted)
+                } else {
+                    Outcome::Unknown(reason)
+                }
             }
         };
         report.findings.push(Finding {
@@ -569,7 +583,7 @@ impl Attempt<'_> {
             match query.ask_cvc5(options.limits) {
                 Ok(Some(other)) if other == satisfiable => {}
                 Ok(Some(_)) => {
-                    return Answered::Unknown("internal error: Z3 and cvc5 disagree".into());
+                    return Answered::Unknown(format!("{INTERNAL}: Z3 and cvc5 disagree"));
                 }
                 Ok(None) => return Answered::Unknown("cvc5 gave no answer".into()),
                 Err(error) => return Answered::Unknown(error.to_string()),
@@ -607,7 +621,10 @@ impl<'a> Task<'a> {
         execution.made = memory.own.len();
         execution.track(self.contract, &args, &mut memory).map_err(cannot)?;
         let scope = Scope::new(symbols, &args).in_memory(&memory, &memory);
-        let given = self.contract.iter().flat_map(|c| &c.given).map(|r| &r.truth);
+        let by = self.contract.and_then(|c| self.contracts.task(c));
+        let counts = |c, r: &Rule| counts(self.package, self.contracts, c, r, by);
+        let given = self.contract.iter().flat_map(|c| c.given.iter().map(move |r| (c, r)));
+        let given = given.filter(|(c, r)| counts(c, r)).map(|(_, r)| &r.truth);
         let required = self.contract.iter().flat_map(|c| &c.requires).map(|(_, t)| t);
         for t in given.chain(required) {
             execution.facts.push(scope.truth(t).map_err(cannot)?);
@@ -678,6 +695,9 @@ impl<'a> Task<'a> {
                 let mut scope = Scope::new(symbols, &args).in_memory(&memory, after);
                 scope.result = Some(result);
                 for (i, rule) in contract.kept.iter().enumerate() {
+                    if !stays(self.package, self.contracts, contract, rule, by) {
+                        continue;
+                    }
                     let holds = scope.truth(&rule.truth).map_err(cannot)?;
                     ask(What::Kept(i), vec![when.clone(), holds.not()]);
                 }
@@ -848,16 +868,22 @@ impl<'a> Task<'a> {
         }
     }
 
+    /// A small counterexample without other tasks, run to be sure of it.
+    fn small_example(&self, attempt: &Attempt, question: &Question) -> Option<Counterexample> {
+        let options = Options { cross_check: false, ..self.options.clone() };
+        attempt.execution.symbols.small().into_iter().find_map(|mut small| {
+            small.extend(self.quietly(&attempt.execution));
+            let Answered::Yes(model) = attempt.ask(question, &small, &options) else {
+                return None;
+            };
+            self.confirmed(attempt, question, &model).ok()
+        })
+    }
+
     /// The counterexample in a model, or a better one.
     fn example(&self, attempt: &Attempt, question: &Question, model: &Model) -> Outcome {
-        let options = Options { cross_check: false, ..self.options.clone() };
-        for mut small in attempt.execution.symbols.small() {
-            small.extend(self.quietly(&attempt.execution));
-            if let Answered::Yes(model) = attempt.ask(question, &small, &options)
-                && let Ok(found) = self.confirmed(attempt, question, &model)
-            {
-                return Outcome::Refuted(found);
-            }
+        if let Some(found) = self.small_example(attempt, question) {
+            return Outcome::Refuted(found);
         }
         match self.confirmed(attempt, question, model) {
             Ok(found) => Outcome::Refuted(found),
@@ -931,11 +957,14 @@ impl<'a> Task<'a> {
         }
         interpreter.contracts = self.contracts.clone();
         let ghosts = attempt.execution.tracked.iter().map(|t| t.ghost(model));
+        interpreter.claims = attempt.execution.not_yet();
+        interpreter.followed = attempt.execution.followed.clone();
         interpreter.ghosts = ghosts.collect::<Option<_>>().ok_or_else(unreadable)?;
         let end = interpreter.run(self.program, values.clone());
         let start = &interpreter.start;
-        let allowed =
-            self.contract.is_none_or(|c| required(self.package, c, &values, start) == Ok(true));
+        let allowed = self
+            .contract
+            .is_none_or(|c| required(self.package, self.contracts, c, &values, start) == Ok(true));
         if !self.shows(&question.what, &values, &end, &interpreter) || !allowed {
             return Err(format!("internal error: the solver's counterexample ends with {end:?}"));
         }

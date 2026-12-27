@@ -21,7 +21,7 @@ use stemma_spec::{Place, limits};
 
 use crate::check::Options;
 use crate::encode::{self, Encoded, Term, bv};
-use crate::memory::{Memory, Own};
+use crate::memory::{Memory, Own, Within};
 use crate::pointer;
 use crate::recursive::{self, Frame};
 use crate::shared::{Common, Part as Stretch};
@@ -133,6 +133,9 @@ pub(crate) struct Scope<'a> {
     pub frames: RefCell<Vec<Frame>>,
     /// Where such a one uses itself, if only that is asked for.
     pub calls: Option<&'a RefCell<Vec<(Bool, Frame)>>>,
+    /// What bytes of a stream that are asked about are surely among, wherever
+    /// the condition matters: where they start, how many they are, and that.
+    pub around: Vec<(Int, Int, Within)>,
 }
 
 /// A number as the solver sees it: with a sign and enough bits for every value
@@ -219,6 +222,7 @@ impl<'a> Scope<'a> {
             path: RefCell::default(),
             frames: RefCell::default(),
             calls: None,
+            around: vec![],
         }
     }
 
@@ -450,7 +454,7 @@ impl<'a> Scope<'a> {
         let (from, to) = (&from, &to);
         let part = Stretch { of, from: from.clone(), to: to.clone(), place: first, local: None };
         let memory = self.memory(h.bytes.when);
-        let there = memory.has_part(place.pointer(), &size, part, self.symbols);
+        let there = memory.has_part(place.pointer(), &size, part, &self.around, self.symbols);
         Ok(match h.ring {
             // More would not be told apart.
             true => Bool::and(&[&to.le(from + &size), &there]),
@@ -592,6 +596,7 @@ impl<'a> Scope<'a> {
                 Bool::or(&[&other, &m.le(0), &n.le(0), &(&x + &m).le(&y), &(&y + &n).le(&x)])
             }
             Truth::Holds(h) => self.part_is_there(h)?,
+            Truth::Waits(w) => self.has_noted(w),
             Truth::Applied(it) => self.applied(it)?.as_bool().expect("a truth value"),
             Truth::Again(args) => self.again(args)?.as_bool().expect("a truth value"),
         })
@@ -1043,6 +1048,11 @@ impl<'a> Given<'a> {
                     || n + q.offset <= p.offset.into()
             }
             Truth::Holds(h) => self.has_part(h)?,
+            Truth::Waits(w) => {
+                let known = self.after.claims.iter().find(|c| c.is == *w);
+                let known = known.ok_or("what a function did about a wake-up")?;
+                if w.nobody { known.nobody } else { known.waits }
+            }
             Truth::Applied(it) => self.applied(Ok((&it.of, &it.args)))? == Value::Bool(true),
             Truth::Again(args) => self.applied(Err(args))? == Value::Bool(true),
         })
@@ -1057,6 +1067,7 @@ fn remainder(n: &BigInt, by: &BigInt) -> BigInt {
 /// Whether the caller did its part.
 pub(crate) fn required(
     package: &Package,
+    contracts: &Contracts,
     c: &Contract,
     args: &[Value],
     store: &Store,
@@ -1074,7 +1085,9 @@ pub(crate) fn required(
             return Ok(false);
         }
     }
-    let rules = c.given.iter().map(|r| &r.truth);
+    let by = contracts.task(c);
+    let counts = |r: &&Rule| crate::shared::counts(package, contracts, c, r, by);
+    let rules = c.given.iter().filter(counts).map(|r| &r.truth);
     rules
         .chain(c.requires.iter().map(|(_, t)| t))
         .try_fold(true, |all, t| Ok(all && given.holds(t)?))
@@ -1093,6 +1106,7 @@ pub(crate) fn needs_whole<'a>(truths: impl IntoIterator<Item = &'a Truth>) -> bo
                         | Truth::Writable(..)
                         | Truth::Apart(..)
                         | Truth::Holds(_)
+                        | Truth::Waits(_)
                         | Truth::Applied(_)
                 ) | Part::Value(Expr::Element(..) | Expr::Load(..) | Expr::Moved(..))
                     | Part::Number(
@@ -1125,14 +1139,14 @@ fn outcome(o: &Outcome) -> Option<Truth> {
 }
 
 #[derive(Clone, Copy)]
-enum Part<'a> {
+pub(crate) enum Part<'a> {
     Truth(&'a Truth),
     Value(&'a Expr),
     Number(&'a Number),
 }
 
 /// Calls `see` with a part of a contract and everything inside it.
-fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
+pub(crate) fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
     fn given(args: &[Argument]) -> impl Iterator<Item = Part<'_>> {
         args.iter().map(|a| match a {
             Argument::Number(n) => Part::Number(n),
@@ -1172,6 +1186,7 @@ fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
                 Part::Number(&h.from),
                 Part::Number(&h.to),
             ],
+            Truth::Waits(w) => vec![Part::Truth(&w.condition), Part::Value(&w.flag.pointer)],
             Truth::Applied(it) => given(&it.args).chain(definition(&it.of)).collect(),
             Truth::Again(args) => given(args).collect(),
         },
@@ -1389,7 +1404,7 @@ pub fn examine(package: &Package, c: &Contract, options: &Options) -> Vec<Proble
     let confirmed = |values: &[Value], test: &dyn Fn(&[bool]) -> bool| {
         let given = Given::new(values, &store, &store);
         let applies = c.cases.iter().map(|case| given.holds(&case.when));
-        required(package, c, values, &store) == Ok(true)
+        required(package, &Contracts::new(), c, values, &store) == Ok(true)
             && applies.collect::<Computed<Vec<bool>>>().is_ok_and(|applies| test(&applies))
     };
     let mismatch = || Fault::Undecided("internal error: the solver's example is wrong".into());
@@ -1511,7 +1526,7 @@ pub fn samples(package: &Package, c: &Contract, options: &Options) -> Vec<Sample
                 None => assemble(package, &p.ty, &mut chosen),
             });
             let inputs: Vec<Value> = inputs.collect();
-            if required(package, c, &inputs, &store) != Ok(true) {
+            if required(package, &Contracts::new(), c, &inputs, &store) != Ok(true) {
                 continue;
             }
             let given = Given::new(&inputs, &store, &store);
@@ -1699,7 +1714,7 @@ mod tests {
             let pointer = Value::Ptr(value::Pointer::to_bytes(1, data));
             let args = [pointer, Value::bv(64, data.len() as u64)];
             let store = Store::of(&package, contract);
-            assert_eq!(required(&package, contract, &args, &store), Ok(true));
+            assert_eq!(required(&package, &Contracts::new(), contract, &args, &store), Ok(true));
             Given::new(&args, &store, &store).compute(result).unwrap()
         };
         let compare = |data: &[u8]| {

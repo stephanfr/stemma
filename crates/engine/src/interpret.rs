@@ -2,7 +2,7 @@
 //! reading of what Core means: it shares no code with the query generator, so
 //! that each can catch mistakes in the other.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::Op;
@@ -10,7 +10,8 @@ use stemma_core::ast::*;
 use stemma_spec::checked::{self, Outcome};
 
 use crate::contract::{Computed, Contracts, Given};
-use crate::store::{Byte, Ghost, Own, Store};
+use crate::shared::{at_any_time, counts, inside, stays};
+use crate::store::{Byte, Claim, Ghost, Own, Store};
 use crate::value::{Base, Pointer, Value, signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,8 +100,12 @@ pub struct Interpreter<'a> {
     /// What is known of the objects that other tasks use too, when a run
     /// starts. In a run, the others do nothing.
     pub(crate) ghosts: Vec<Ghost>,
-    /// The task that the function belongs to.
-    by: Option<&'a str>,
+    /// Functions with a contract whose code is run all the same.
+    pub(crate) followed: BTreeSet<String>,
+    /// What its contract claims about wake-ups.
+    pub(crate) claims: Vec<Claim>,
+    /// What the function was given.
+    args: Vec<Value>,
     /// The memory, also after a run.
     pub(crate) memory: Store,
     /// The memory as the run found it.
@@ -126,6 +131,8 @@ fn unsupported<T>(what: impl Into<String>) -> Run<T> {
 struct Frame<'a> {
     variables: HashMap<&'a str, Value>,
     raised: Option<(String, Value)>,
+    /// The memory when it was called, if something is claimed about its loops.
+    before: Option<Store>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -147,7 +154,9 @@ impl<'a> Interpreter<'a> {
             contracts: Contracts::new(),
             steps: u64::MAX,
             ghosts: vec![],
-            by: None,
+            followed: BTreeSet::new(),
+            claims: vec![],
+            args: vec![],
             memory: Store::new(package),
             start: Store::new(package),
         }
@@ -158,8 +167,8 @@ impl<'a> Interpreter<'a> {
         let refers = program.params.iter().filter_map(|p| p.refers.as_ref());
         self.memory.make_places(self.package, refers);
         self.memory.ghosts = self.ghosts.clone();
-        let contract = self.contracts.about(&program.instance);
-        self.by = contract.and_then(|c| self.contracts.task(c));
+        self.memory.claims = self.claims.clone();
+        self.args = args.clone();
         self.start = self.memory.clone();
         match self.call(program, args, &mut vec![]) {
             Ok(value) => End::Returned(self.made(program).unwrap_or(value)),
@@ -185,7 +194,10 @@ impl<'a> Interpreter<'a> {
         path: &mut Vec<(String, usize)>,
     ) -> Run<Value> {
         let names = program.params.iter().map(|p| p.name.as_str());
-        let mut frame = Frame { variables: names.zip(args).collect(), raised: None };
+        let claimed =
+            self.contracts.loops.keys().any(|(instance, _)| *instance == program.instance);
+        let before = claimed.then(|| self.memory.clone());
+        let mut frame = Frame { variables: names.zip(args).collect(), raised: None, before };
         let mut block = &program.blocks[0];
         'blocks: loop {
             if let Some(id) = &block.loop_id {
@@ -239,6 +251,10 @@ impl<'a> Interpreter<'a> {
                         let pointer = self.pointer(&frame, &a.pointer)?;
                         let args = a.args.iter().map(|e| self.eval(&frame, e));
                         let args = args.collect::<Run<Vec<_>>>()?;
+                        let bytes = a.ty.size(self.package).unwrap_or(0);
+                        if let Some(n) = self.shared_at(&pointer, bytes) {
+                            self.look(n)?;
+                        }
                         let old = match a.action {
                             Action::Store => None,
                             _ => Some(match sure(self.memory.load(&pointer, &a.ty))? {
@@ -316,7 +332,9 @@ impl<'a> Interpreter<'a> {
                         let args = args.collect::<Run<Vec<_>>>()?;
                         path.push((block.name.clone(), i));
                         let safety = program.view != View::Contract;
-                        let result = if self.contracts.contains_key(name.as_str()) {
+                        let result = if self.contracts.contains_key(name.as_str())
+                            && !self.followed.contains(name)
+                        {
                             self.promised(name, &args, path, statement.source)
                         } else if let Some(&callee) = self.programs.get(&(name.as_str(), safety)) {
                             self.call(callee, args, path)
@@ -393,7 +411,12 @@ impl<'a> Interpreter<'a> {
         source: u32,
     ) -> Run<Value> {
         let contract = self.contracts[callee];
+        let common = self.given_to(contract, args);
+        for n in &common {
+            self.look(*n)?;
+        }
         let before = self.memory.clone();
+        let by = self.acting(contract, args);
         let mut given = Given::new(args, &before, &before);
         for (param, (p, arg)) in contract.params.iter().zip(args).enumerate() {
             let (Some(refers), Value::Ptr(pointer)) = (&p.refers, arg) else { continue };
@@ -405,6 +428,9 @@ impl<'a> Interpreter<'a> {
             }
         }
         for (rule, r) in contract.given.iter().enumerate() {
+            if !counts(self.package, &self.contracts, contract, r, by) {
+                continue;
+            }
             if !sure(given.holds(&r.truth))? {
                 return Err(Stop::End(End::Ruleless { callee: callee.into(), rule, source }));
             }
@@ -441,11 +467,16 @@ impl<'a> Interpreter<'a> {
                 return Err(Stop::End(End::Impossible));
             }
         }
+        for n in common {
+            self.has_done(n, None, &before)?;
+        }
         let after = self.memory.clone();
         given.after = &after;
         // The rules of types hold for what it returns and changes.
+        let counts = |r: &&checked::Rule| stays(self.package, &self.contracts, contract, r, by);
+        let these: Vec<&checked::Rule> = contract.kept.iter().filter(counts).collect();
         let kept = |given: &Given| {
-            let mut all = contract.kept.iter();
+            let mut all = these.iter();
             all.try_fold(true, |all, r| Ok(all && given.holds(&r.truth)?))
         };
         match applies {
@@ -503,12 +534,104 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Whether the flag of a claim is set in some state, and the condition holds.
+    fn state_of(&self, claim: &Claim, store: &Store) -> Run<(bool, bool)> {
+        let given = Given::new(&self.args, store, store);
+        let flag = sure(given.compute(&checked::Value::Load(claim.is.flag.clone().into())))?;
+        let set = !matches!(flag, Value::Bv(_, n) if n == BigUint::ZERO);
+        Ok((set, sure(given.holds(&claim.is.condition))?))
+    }
+
+    /// The function looks at this object.
+    fn look(&mut self, n: usize) -> Run<()> {
+        for i in 0..self.memory.claims.len() {
+            let claim = &self.memory.claims[i];
+            let (set, holds) = self.state_of(claim, &self.memory)?;
+            let about = claim.about.is_none_or(|about| about == n);
+            let nobody = about && !holds || claim.flag == n && !set;
+            let waits = about && claim.set && !holds;
+            let claim = &mut self.memory.claims[i];
+            claim.waits |= waits;
+            claim.nobody |= nobody;
+        }
+        Ok(())
+    }
+
+    /// The function has changed this object, by an atomic operation at `at`.
+    fn has_done(&mut self, n: usize, at: Option<&Pointer>, before: &Store) -> Run<()> {
+        for i in 0..self.memory.claims.len() {
+            let claim = &self.memory.claims[i];
+            let ((_, old), (set, new)) =
+                (self.state_of(claim, before)?, self.state_of(claim, &self.memory)?);
+            let given = Given::new(&self.args, &self.memory, &self.memory);
+            let mut place = sure(given.pointer(&claim.is.flag.pointer))?;
+            place.offset = place.offset.wrapping_add(claim.is.flag.offset);
+            let own = claim.about == Some(n);
+            let claim = &mut self.memory.claims[i];
+            claim.set |= set && at == Some(&place);
+            claim.nobody &= !own || old || !new;
+        }
+        self.look(n)
+    }
+
+    /// The innermost object that several tasks use and that has these bytes.
+    fn shared_at(&self, at: &Pointer, size: u64) -> Option<usize> {
+        let whole = |ghost: &Ghost| Type::Rec(ghost.ty.clone()).size(self.package).unwrap_or(0);
+        let around = |(_, ghost): &(usize, &Ghost)| {
+            let far = at.offset.checked_sub(ghost.pointer.offset);
+            ghost.pointer.base == at.base && far.is_some_and(|far| far + size <= whole(ghost))
+        };
+        let all = self.memory.ghosts.iter().enumerate().filter(around);
+        all.min_by_key(|(_, ghost)| whole(ghost)).map(|(n, _)| n)
+    }
+
+    /// The objects that several tasks use among what a call is given.
+    fn given_to(&self, contract: &checked::Contract, args: &[Value]) -> Vec<usize> {
+        let mut all = vec![];
+        for (p, arg) in contract.params.iter().zip(args) {
+            let (Some(refers), Value::Ptr(pointer)) = (&p.refers, arg) else { continue };
+            for place in inside(self.package, &refers.ty, &self.contracts, None) {
+                let offset = pointer.offset.wrapping_add(place.offset);
+                all.extend(self.memory.ghosts.iter().position(|ghost| {
+                    ghost.pointer.base == pointer.base
+                        && ghost.pointer.offset == offset
+                        && ghost.ty == place.ty
+                }));
+            }
+        }
+        all
+    }
+
+    /// The task of a callee that the function is.
+    fn acting(&self, contract: &'a checked::Contract, args: &[Value]) -> Option<&'a str> {
+        let fits = |by: &&str| {
+            contract.params.iter().zip(args).all(|(p, arg)| {
+                let (Some(refers), Value::Ptr(pointer)) = (&p.refers, arg) else { return true };
+                if refers.what != Referred::Object {
+                    return true;
+                }
+                let places = inside(self.package, &refers.ty, &self.contracts, Some(by));
+                places.iter().all(|place| {
+                    let offset = pointer.offset.wrapping_add(place.offset);
+                    let at = Pointer { base: pointer.base.clone(), offset };
+                    let ghost = self.memory.ghost(&at, &place.ty);
+                    ghost.is_none_or(|ghost| ghost.task == place.task)
+                })
+            })
+        };
+        contract.by.iter().map(String::as_str).find(fits)
+    }
+
     /// The first rule that an object does not keep.
     fn unkept(&self, n: usize) -> Run<Option<usize>> {
         let args = [self.shared(n)];
         let given = Given::new(&args, &self.memory, &self.memory);
         let rules = self.contracts.objects.get(&*self.memory.ghosts[n].ty).copied();
         for (rule, r) in rules.unwrap_or_default().iter().enumerate() {
+            // The others are only true between two calls.
+            if !at_any_time(r, &self.memory.ghosts[n].ty) {
+                continue;
+            }
             if !sure(given.holds(&r.truth))? {
                 return Ok(Some(rule));
             }
@@ -546,20 +669,16 @@ impl<'a> Interpreter<'a> {
 
     /// An atomic operation has written so many bytes.
     fn changed(&mut self, at: &Pointer, size: u64, before: &Store, source: u32) -> Run<()> {
-        for n in 0..self.memory.ghosts.len() {
+        // The innermost object says who may do that.
+        if let Some(n) = self.shared_at(at, size) {
             let ghost = &self.memory.ghosts[n];
             let ty = ghost.ty.clone();
-            let place = &ghost.pointer;
-            let far = at.offset.checked_sub(place.offset).filter(|_| place.base == at.base);
-            let whole = Type::Rec(ty.clone()).size(self.package).unwrap_or(0);
-            let Some(far) = far.filter(|far| far + size <= whole) else { continue };
+            let far = at.offset - ghost.pointer.offset;
             let args = [self.shared(n)];
             let is = self.contracts.shared[&*ty];
             let mine = |s: &&checked::Step| {
                 let bytes = s.ty.size(self.package).unwrap_or(0);
-                Some(is.tasks[s.task].as_str()) == self.by
-                    && s.offset <= far
-                    && far + size <= s.offset + bytes
+                Some(s.task) == ghost.task && s.offset <= far && far + size <= s.offset + bytes
             };
             let same = before.read(at, size) == self.memory.read(at, size);
             let fine = match is.steps.iter().find(mine) {
@@ -574,11 +693,24 @@ impl<'a> Interpreter<'a> {
                 return Err(Stop::End(End::Misstep { ty, source }));
             }
             self.moved(n, before)?;
-            if let Some(rule) = self.unkept(n)? {
+        }
+        let around = |ghost: &Ghost| {
+            let whole = Type::Rec(ghost.ty.clone()).size(self.package).unwrap_or(0);
+            let far = at.offset.checked_sub(ghost.pointer.offset);
+            ghost.pointer.base == at.base && far.is_some_and(|far| far + size <= whole)
+        };
+        for n in 0..self.memory.ghosts.len() {
+            if around(&self.memory.ghosts[n])
+                && let Some(rule) = self.unkept(n)?
+            {
+                let ty = self.memory.ghosts[n].ty.clone();
                 return Err(Stop::End(End::Unkept { ty, rule, source }));
             }
         }
-        Ok(())
+        match self.shared_at(at, size) {
+            Some(n) => self.has_done(n, Some(at), before),
+            None => Ok(()),
+        }
     }
 
     /// Reads or writes bytes that no other task may use at the same time.
@@ -587,7 +719,7 @@ impl<'a> Interpreter<'a> {
         for (n, ghost) in self.memory.ghosts.iter().enumerate() {
             let is = self.contracts.shared[&*ghost.ty];
             let race = || Err(Stop::End(End::Race { ty: ghost.ty.clone(), source }));
-            let other = |s: &&checked::Step| Some(is.tasks[s.task].as_str()) != self.by;
+            let other = |s: &&checked::Step| Some(s.task) != ghost.task;
             if ghost.pointer.base == at.base {
                 let meets = |from: u64, bytes: u64| {
                     let from = ghost.pointer.offset + from;
@@ -596,7 +728,21 @@ impl<'a> Interpreter<'a> {
                 let whole = Type::Rec(ghost.ty.clone()).size(self.package).unwrap_or(0);
                 let field =
                     |s: &checked::Step| meets(s.offset, s.ty.size(self.package).unwrap_or(0));
-                if writes && meets(0, whole) || is.steps.iter().filter(other).any(field) {
+                let within = |from: u64, bytes: u64| {
+                    let from = ghost.pointer.offset + from;
+                    from <= at.offset && end <= from + bytes
+                };
+                let own = |o: &checked::Owned| Some(o.task) == ghost.task;
+                // One inside of it says itself who uses it.
+                let fine = is.owns.iter().any(|o| own(o) && within(o.offset, o.size))
+                    || is.inner.iter().any(|i| {
+                        within(i.offset, Type::Rec(i.ty.clone()).size(self.package).unwrap_or(0))
+                    });
+                if !fine
+                    && (writes && meets(0, whole)
+                        || is.steps.iter().filter(other).any(field)
+                        || is.owns.iter().any(|o| !own(o) && meets(o.offset, o.size)))
+                {
                     return race();
                 }
             }
@@ -652,7 +798,8 @@ impl<'a> Interpreter<'a> {
             }
             _ => unreachable!("only these belong to loops"),
         };
-        let mut given = Given::new(&args, &self.memory, &self.memory);
+        let before = frame.before.as_ref().expect("it has claims");
+        let mut given = Given::new(&args, before, &self.memory);
         given.inside = Some(&inside);
         for (claim, (_, t)) in l.keeps.iter().enumerate() {
             if !sure(given.holds(t))? {

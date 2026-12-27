@@ -138,13 +138,13 @@ contract minimaltcpip::tcp_connection_block::lose_address(this)
 After an ordinary end, the side that closed first waits for old segments to die out. The RFC asks for twice the longest life of a segment. The code takes a minute for that, not the two minutes that the RFC suggests.
 
 ```stemma
-define waits(c: minimaltcpip::tcp_connection_block, now: int) =
+define waits_out(c: minimaltcpip::tcp_connection_block, now: int) =
   is(c, time_wait) and uint32(c.ending_) == finished and at(c.time_wait_end_) == now + 120000
 
 contract minimaltcpip::tcp_connection_block::time_wait(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
-  returns some r where happened(r, settled) and waits(this, at(now))
+  returns some r where happened(r, settled) and waits_out(this, at(now))
 ```
 
 Nothing shortens the wait. Only a FIN that is sent again starts it anew, because the peer has not heard our last acknowledgment.
@@ -180,7 +180,7 @@ contract minimaltcpip::tcp_connection_block::close_our_side(this, now: minstd::c
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   when is(this, closing):
-    returns some r where happened(r, settled) and waits(this, at(now))
+    returns some r where happened(r, settled) and waits_out(this, at(now))
   when is(this, last_ack):
     returns some r where happened(r, settled) and ended(this, finished) and this.time_wait_end_ == old this.time_wait_end_
   otherwise:
@@ -191,7 +191,7 @@ contract minimaltcpip::tcp_connection_block::close_peers_side(this, now: minstd:
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   when is(this, fin_wait_2):
-    returns some r where happened(r, settled) and waits(this, at(now))
+    returns some r where happened(r, settled) and waits_out(this, at(now))
   otherwise:
     returns some r where nothing_happened(r) and goes(this, old this, after_peers_fin(uint32(old this.state_)))
       and this.time_wait_end_ == old this.time_wait_end_
@@ -299,7 +299,7 @@ contract minimaltcpip::tcp_connection_block::take_data(this, segment: const tcp_
       this.time_wait_end_ == old this.time_wait_end_
   when is(this, fin_wait_2) and not this.fin_received_:
     returns some r where
-      if this.fin_received_ then happened(r, settled) and waits(this, at(now))
+      if this.fin_received_ then happened(r, settled) and waits_out(this, at(now))
       else stays(this, old this) and event_kept(r, old taken)
   otherwise:
     returns some r where event_kept(r, old taken) and this.time_wait_end_ == old this.time_wait_end_ and
@@ -356,7 +356,7 @@ What is left is the text and the peer's FIN. In the following, `middle` is the s
 
 ```stemma
 define takes_text(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block, was: minimaltcpip::tcp_connection_block, middle: int, now: int) =
-  if middle == fin_wait_2 and c.fin_received_ and not was.fin_received_ then happened(r, settled) and waits(c, now)
+  if middle == fin_wait_2 and c.fin_received_ and not was.fin_received_ then happened(r, settled) and waits_out(c, now)
   else
     goes(c, was, if c.fin_received_ and not was.fin_received_ then after_peers_fin(middle) else middle) and
     (if is(was, syn_received) then happened(r, connected) else nothing_happened(r) or happened(r, received))
@@ -368,7 +368,7 @@ define answers(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block, was
   else if s.control_.syn_ and was.passive_ and is(was, syn_received) then happened(r, settled) and ended(c, was_reset)
   else if s.control_.syn_ or not s.control_.ack_ or not acknowledgment_counts(was, s)
     then nothing_happened(r) and stays(c, was)
-  else if acknowledges_fin(was, s) and is(was, closing) then happened(r, settled) and waits(c, now)
+  else if acknowledges_fin(was, s) and is(was, closing) then happened(r, settled) and waits_out(c, now)
   else if acknowledges_fin(was, s) and is(was, last_ack) then happened(r, settled) and ended(c, finished)
   else takes_text(r, c, was, after_acknowledgment(was, s), now)
 ```

@@ -2,6 +2,7 @@
 //! meet, their values are merged under the conditions that lead there. Loops
 //! are in `loops.rs`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -9,16 +10,16 @@ use stemma_core::Op;
 use stemma_core::ast::*;
 use stemma_core::graph;
 use stemma_solver::z3::ast::{Bool, Int};
-use stemma_spec::checked::{Contract, Outcome};
+use stemma_spec::checked::{Bytes, Contract, Outcome, Truth};
 
 use crate::check::Options;
-use crate::contract::{Contracts, Scope, valid_contents, valid_place};
+use crate::contract::{Contracts, Part, Scope, valid_contents, valid_place, visit};
 use crate::encode::{self, Term};
 use crate::interpret::{Site, changed, payload, promise, statement_name};
 use crate::loops::Learned;
 use crate::memory::{Cell, Memory, Own, Within, certain, never};
 use crate::pointer::{Base, Pointer, Way};
-use crate::shared::{Tracked, Use, Who};
+use crate::shared::{Tracked, Use, Watch, Who, counts, stays};
 
 use crate::symbols::Symbols;
 use crate::whole::Nat;
@@ -199,6 +200,8 @@ pub struct Execution<'a> {
     pub(crate) path: Vec<(String, usize)>,
     /// Instances being executed, outermost first.
     pub(crate) active: Vec<&'a str>,
+    /// The memory when each of them was called.
+    pub(crate) entered: Vec<Memory>,
     pub(crate) statements: usize,
     /// So many facts were known before the first statement.
     pub(crate) given: usize,
@@ -218,6 +221,14 @@ pub struct Execution<'a> {
     pub(crate) tracked: Vec<Rc<Tracked<'a>>>,
     /// The task that the function belongs to, if its contract says so.
     pub(crate) by: Option<String>,
+    /// What its contract claims about wake-ups, and what it was given.
+    pub(crate) watched: Vec<Watch>,
+    pub(crate) args: Vec<Term>,
+    /// By the type of an object, where another one is in it, and a task there:
+    /// whether the task could break a rule of the outer one.
+    pub(crate) breaks: RefCell<HashMap<(String, u64, usize), bool>>,
+    /// The functions with a contract whose code was followed all the same.
+    pub(crate) followed: BTreeSet<String>,
 }
 
 /// To go back to an earlier point.
@@ -319,6 +330,7 @@ impl<'a> Execution<'a> {
             learned: HashMap::new(),
             path: vec![],
             active: vec![],
+            entered: vec![],
             statements: 0,
             made: 0,
             wary: false,
@@ -326,6 +338,10 @@ impl<'a> Execution<'a> {
             inlined: BTreeSet::new(),
             tracked: vec![],
             by: None,
+            watched: vec![],
+            args: vec![],
+            breaks: RefCell::default(),
+            followed: BTreeSet::new(),
         }
     }
 
@@ -365,12 +381,14 @@ impl<'a> Execution<'a> {
             self.given = self.facts.len();
         }
         self.active.push(&program.instance);
+        self.entered.push(memory.clone());
         self.inlined.insert(&program.instance);
         let names = program.params.iter().map(|p| p.name.as_str());
         let variables = names.zip(args).collect();
         let start = State { when, variables, lost: BTreeSet::new(), raised: vec![], memory };
         let ways = self.follow(&Shape::new(program), None, start)?;
         self.active.pop();
+        self.entered.pop();
 
         let returned = ways.returned.into_iter().reduce(|(a, x, m), (b, y, n)| {
             let (value, memory) = (x.choose(&a, &y), m.choose(&a, n));
@@ -649,36 +667,38 @@ impl<'a> Execution<'a> {
                     let Callee::Direct(name) = callee else {
                         return Err(at("an indirect call".into()));
                     };
-                    let args = args.iter().map(|a| eval(&state, a)).collect::<Run<_>>()?;
+                    let args = args.iter().map(|a| eval(&state, a)).collect::<Run<Vec<_>>>()?;
                     let safety = program.view != View::Contract;
                     self.path.push((block.name.clone(), i));
                     let memory = std::mem::take(&mut state.memory);
-                    let (exits, returns) =
-                        if let Some(&promised) = self.contracts.get(name.as_str()) {
-                            let here = (program.instance.as_str(), source);
-                            let exits = self.promised(promised, args, &state.when, memory, here);
-                            (exits.map_err(at)?, &promised.returns)
-                        } else {
-                            let callee = self.programs.get(&(name.as_str(), safety)).copied();
-                            let whole = |p: &&Program| {
-                                let gaps = &symbols.package.gaps;
-                                !gaps.iter().any(|g| g.instance.as_ref() == Some(&p.instance))
-                            };
-                            let Some(callee) = callee.filter(whole) else {
-                                if self.never_here(&state) {
-                                    self.path.pop();
-                                    return Ok(ways);
-                                }
-                                return Err(at(self.no_program(name)));
-                            };
-                            if self.active.contains(&name.as_str()) {
-                                return Err(at(format!("a recursive call of {name}")));
-                            }
-                            if self.active.len() > self.options.depth {
-                                return Err(at("calls nested too deeply".into()));
-                            }
-                            (self.run(callee, args, state.when.clone(), memory)?, &callee.returns)
+                    let (exits, returns) = if let Some(&promised) =
+                        self.contracts.get(name.as_str())
+                        && !self.goes_into(promised, &args).map_err(at)?
+                    {
+                        let here = (program.instance.as_str(), source);
+                        let exits = self.promised(promised, args, &state.when, memory, here);
+                        (exits.map_err(at)?, &promised.returns)
+                    } else {
+                        let callee = self.programs.get(&(name.as_str(), safety)).copied();
+                        let whole = |p: &&Program| {
+                            let gaps = &symbols.package.gaps;
+                            !gaps.iter().any(|g| g.instance.as_ref() == Some(&p.instance))
                         };
+                        let Some(callee) = callee.filter(whole) else {
+                            if self.never_here(&state) {
+                                self.path.pop();
+                                return Ok(ways);
+                            }
+                            return Err(at(self.no_program(name)));
+                        };
+                        if self.active.contains(&name.as_str()) {
+                            return Err(at(format!("a recursive call of {name}")));
+                        }
+                        if self.active.len() > self.options.depth {
+                            return Err(at("calls nested too deeply".into()));
+                        }
+                        (self.run(callee, args, state.when.clone(), memory)?, &callee.returns)
+                    };
                     self.path.pop();
 
                     if !exits.raised.is_empty() {
@@ -892,6 +912,40 @@ impl<'a> Execution<'a> {
         found
     }
 
+    /// The same for the bytes of streams that a call needs. A function that gets
+    /// some bytes often passes on a part of them.
+    fn around_parts(
+        &self,
+        contract: &'a Contract,
+        args: &[Term],
+        memory: &Memory,
+        when: &Bool,
+    ) -> Vec<(Int, Int, Within)> {
+        let mut parts: Vec<&Bytes> = vec![];
+        for (_, t) in &contract.requires {
+            visit(Part::Truth(t), &mut |part| match part {
+                Part::Truth(Truth::Holds(h)) if !h.ring => parts.push(&h.bytes),
+                _ => {}
+            });
+        }
+        let mut found = vec![];
+        for bytes in parts {
+            let scope = Scope::new(self.symbols, args).in_memory(memory, memory);
+            let there = (scope.value(&bytes.pointer), scope.integer(&bytes.size));
+            let (Ok(pointer), Ok(count)) = there else { continue };
+            let pointer = pointer.pointer();
+            for (region, range) in self.ranges(pointer, &count, when) {
+                let ways = pointer.ways.iter();
+                let mut here =
+                    ways.filter(|w| matches!(&w.base, Base::Given(r) if Rc::ptr_eq(r, &region)));
+                if let (Some(way), None) = (here.next(), here.next()) {
+                    found.push((way.offset.value.clone(), count.clone(), (region, range)));
+                }
+            }
+        }
+        found
+    }
+
     /// Whether the solver can soon tell that this always holds here.
     pub(crate) fn is_sure(&self, when: &Bool, condition: &Bool) -> bool {
         let wrong = condition.not();
@@ -926,7 +980,7 @@ impl<'a> Execution<'a> {
     /// then so does it, whenever it returns.
     fn promised(
         &mut self,
-        contract: &Contract,
+        contract: &'a Contract,
         args: Vec<Term>,
         when: &Bool,
         memory: Memory,
@@ -938,17 +992,28 @@ impl<'a> Execution<'a> {
         exits
     }
 
+    /// Notes whether a call is followed into the code though there is a contract.
+    fn goes_into(&mut self, contract: &'a Contract, args: &[Term]) -> encode::Encoded<bool> {
+        let follows = self.follows(contract, args)?;
+        if follows {
+            self.followed.insert(contract.instance.clone());
+        }
+        Ok(follows)
+    }
+
     fn promise(
         &mut self,
-        contract: &Contract,
+        contract: &'a Contract,
         args: Vec<Term>,
         when: &Bool,
-        before: Memory,
+        mut before: Memory,
         here: (&str, u32),
     ) -> encode::Encoded<Exits> {
         let symbols = self.symbols;
         let callee = &contract.instance;
         self.relies_on.insert(callee.clone());
+        let (common, by) = self.given_to(contract, &args)?;
+        self.before_call(&common, when, &mut before)?;
         for (param, (p, arg)) in contract.params.iter().zip(&args).enumerate() {
             let Some(refers) = &p.refers else { continue };
             let pointer = arg.pointer();
@@ -977,9 +1042,15 @@ impl<'a> Execution<'a> {
         }
         let scope = Scope::new(symbols, &args).in_memory(&before, &before);
         for (rule, r) in contract.given.iter().enumerate() {
+            if !counts(symbols.package, self.contracts, contract, r, by) {
+                continue;
+            }
             let what = What::Rule { callee: callee.clone(), rule };
             self.oblige(when, &scope.truth(&r.truth)?, what, here);
         }
+        let around = self.around_parts(contract, &args, &before, when);
+        let mut scope = scope;
+        scope.around = around;
         for (condition, (_, t)) in contract.requires.iter().enumerate() {
             let what = What::Requires { callee: callee.clone(), condition };
             let met = scope.truth(t)?;
@@ -994,17 +1065,6 @@ impl<'a> Execution<'a> {
             self.facts.push(when.implies(&met));
         }
 
-        let common = self.given_to(contract, &args)?;
-        if !contract.by.is_empty() && !self.by.as_ref().is_some_and(|by| contract.by.contains(by)) {
-            let (tasks, by) = match &contract.by[..] {
-                [one] => ("task", format!("`{one}`")),
-                all => ("tasks", format!("`{}`", all.join("` and `"))),
-            };
-            return Err(format!(
-                "a call of {}, which only the {tasks} {by} may call",
-                contract.function
-            ));
-        }
         if !self.tracked.is_empty() {
             // What the callee does to the objects that it is given is proved
             // there, and nobody there knows of the others.
@@ -1059,21 +1119,21 @@ impl<'a> Execution<'a> {
             });
             let place = scope.value(&place)?;
             // Objects that others use too only change as their types say.
-            let mut cells = vec![];
-            let mut done = 0;
-            for (t, at) in self.within(place.pointer(), size)? {
-                cells.push((done, at - done));
-                done = at + t.size;
-                touched.push((t, at, contents.clone()));
-            }
-            cells.push((done, size - done));
-            let cells: Vec<(u64, Cell)> = cells
+            let found = self.within(place.pointer(), size)?;
+            let cells: Vec<(u64, Cell)> = self
+                .ordinary(&found, size)
                 .into_iter()
-                .filter(|(_, size)| *size > 0)
                 .map(|(at, size)| {
                     (at, Cell::kept(size, contents.clone(), start.plus(&at.into()), None))
                 })
                 .collect();
+            for (t, at) in found {
+                let fields = self.steps_in(&t, at, size);
+                let whole = at >= 0 && at as u64 + t.size <= size;
+                if whole && t.own.is_empty() || !fields.is_empty() {
+                    touched.push((t, (at, size), contents.clone(), whole, fields));
+                }
+            }
             // It is a part of a valid object.
             after.put(place.pointer(), &cells, size, symbols, &|_| true)?;
         }
@@ -1087,11 +1147,16 @@ impl<'a> Execution<'a> {
         if !contract.by.is_empty() {
             for t in self.tracked.clone().iter().filter(|t| common.contains(&t.common.id)) {
                 let own = touched.iter().find(|(o, ..)| Rc::ptr_eq(o, t));
-                let who = if own.is_some() { Who::Anyone } else { Who::Others };
+                let who = match own {
+                    Some((.., true, _)) => Who::Anyone,
+                    Some((.., false, fields)) => Who::Around(fields),
+                    None => Who::Others,
+                };
                 self.others(t, who, when, &mut after)?;
-                if let Some((_, at, contents)) = own {
+                if let Some((_, at, contents, ..)) = own {
                     self.same_fields(t, *at, contents, &after)?;
                 }
+                self.after_call(t, own.is_some(), &mut after)?;
             }
         }
         let result = Term::fresh_or_own("result", &contract.returns, &owns, symbols)?;
@@ -1142,6 +1207,9 @@ impl<'a> Execution<'a> {
             returns = Bool::and(&[when, &Bool::or(&any).not()]);
         }
         for r in &contract.kept {
+            if !stays(symbols.package, self.contracts, contract, r, by) {
+                continue;
+            }
             self.facts.push(returns.implies(&scope.truth(&r.truth)?));
         }
         for (p, arg) in contract.params.iter().zip(&args) {

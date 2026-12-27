@@ -18,6 +18,7 @@ use crate::contract::Contracts;
 use crate::execute::{may_wait, programs_by_view};
 use crate::facts::Fact;
 use crate::loops::objects;
+use crate::shared::may_be_followed;
 
 /// The identity of this engine: a hash of its source code.
 pub const ENGINE: &str = env!("STEMMA_ENGINE");
@@ -294,7 +295,9 @@ impl Index {
                     if may_wait(package, contracts, name) {
                         writeln!(text, "others may run").unwrap();
                     }
-                    continue;
+                    if !may_be_followed(package, contracts, contract) {
+                        continue;
+                    }
                 }
             }
             if own && !contracts.contains_key(name) {
@@ -494,7 +497,9 @@ mod tests {
                     if may_wait(package, contracts, name) {
                         writeln!(text, "others may run").unwrap();
                     }
-                    continue;
+                    if !may_be_followed(package, contracts, contract) {
+                        continue;
+                    }
                 }
             }
             if own && !contracts.contains_key(name) {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint};
 use stemma_core::ast::{ByteOrder, Package, Referred, Refers, Type};
-use stemma_spec::checked::Contract;
+use stemma_spec::checked::{Contract, Waits};
 
 use crate::contract::{Computed, extent, parts};
 use crate::value::{Base, Pointer, Value};
@@ -21,8 +21,23 @@ pub struct Store {
     pub writes: Vec<(u64, u64, u64)>,
     /// The objects that several tasks use.
     pub ghosts: Vec<Ghost>,
+    /// What the function did so far about the wake-ups that its contract is about.
+    pub claims: Vec<Claim>,
     order: ByteOrder,
     pointer: u64,
+}
+
+/// What the function did so far, as in [`stemma_spec::checked::Waits`].
+#[derive(Debug, Clone)]
+pub struct Claim {
+    pub is: Arc<Waits>,
+    /// The objects that the flag is in and that the condition is about, by their
+    /// place in [`Store::ghosts`].
+    pub flag: usize,
+    pub about: Option<usize>,
+    pub set: bool,
+    pub waits: bool,
+    pub nobody: bool,
 }
 
 /// What such an object has only in proofs.
@@ -31,6 +46,8 @@ pub struct Ghost {
     pub pointer: Pointer,
     /// The type's name in the package.
     pub ty: String,
+    /// The one of its tasks that runs.
+    pub task: Option<usize>,
     /// Its positions, in their order.
     pub counts: Vec<BigInt>,
     /// Those bytes of its stream that matter.
@@ -105,6 +122,7 @@ impl Store {
             changed: HashMap::new(),
             writes: vec![],
             ghosts: vec![],
+            claims: vec![],
             order: package.header.byte_order,
             pointer: u64::from(package.header.pointer_width / 8),
         }

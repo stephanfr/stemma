@@ -793,7 +793,8 @@ fn errors_about_shared_objects_say_what_is_wrong() {
             "9:3: a type can only have one ring so far".into(),
         ),
         (ring("", "\n  helper changes first"), format!("9:3: {kinds}, not `helper`")),
-        (ring("stream data", "stream size"), "6:42: nothing here is called `data`".into()),
+        (ring("stream data", "stream more"), "6:42: nothing here is called `data`".into()),
+        (ring("stream data", "stream size"), "3:10: `size` has a meaning here already".into()),
         (ring("position end is", "position end"), "5:16: expected `is`, not `uint32`".into()),
         (
             ring("data[start .. end]", "data"),
@@ -868,6 +869,127 @@ fn errors_about_shared_objects_say_what_is_wrong() {
         returns("old r.start <= r.start == uint32(r.first)"),
         ring("tasks writer, reader", "tasks reader, writer"),
         changes("first where uint32(first) >= uint32(old first)"),
+    ] {
+        assert_eq!(error_in(&package, &text), None, "{text}");
+    }
+}
+
+#[test]
+fn roles_and_wake_ups_read_as_english() {
+    let text = room(
+        "",
+        "\ncontract fixed.sleeps(r: Room&)\n  by keeper\n  changes r\n  returns some b where b or waits(r.bell.up, uint32(r.note) > 0) or nobody_waits(r.bell.up, uint32(r.note) > 0)",
+    );
+    let items = parse(&text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let [.., Item::Type(t), Item::Contract(c)] = &items[..] else { unreachable!() };
+    let mut said = english::a_type(t, &[], &definitions).contract;
+    said.extend(english::contract(c, &[], &definitions).contract);
+    assert_eq!(
+        said,
+        [
+            "Several tasks may use a `Room` at the same time, but only one as each of these: `keeper` and `visitor`.",
+            "For every `Room` that a function is given or returns, `uint32(note)` is at most 10.",
+            "Only the task `keeper` reads or changes `note`.",
+            "The task `keeper` is the `watcher` of `lamp`.",
+            "The task `keeper` is the `sleeper` of `bell`.",
+            "The task `visitor` is the `lighter` of `lamp`.",
+            "The task `visitor` is the `ringer` of `bell`.",
+            "While it is in use, nobody changes anything else in it.",
+            "Only the task `keeper` calls it.",
+            "It may change `r`, and nothing else.",
+            "Always, it returns some `b`, and the contract only says that `b` is true or it set `r.bell.up` and, at some moment after that, it was not so that (`uint32(r.note)` is greater than 0) or at some moment, `r.bell.up` was not set or it was not so that (`uint32(r.note)` is greater than 0), and since then the function has done nothing that makes that true.",
+        ]
+    );
+    for item in &items {
+        let form = english::canonical(item);
+        let again = parse(&form, START).unwrap();
+        assert_eq!(english::canonical(&again[0]), form);
+    }
+}
+
+/// The type `Room` of the package and the two inside of it, with one line
+/// replaced or added.
+fn room(from: &str, to: &str) -> String {
+    let room = "type Lamp
+  tasks lighter, watcher
+  lighter changes level
+type Bell
+  tasks sleeper, ringer
+  sleeper changes up
+  ringer changes up
+type Room
+  tasks keeper, visitor
+  keeper is watcher of lamp, sleeper of bell
+  visitor is lighter of lamp, ringer of bell
+  keeper owns note
+  always uint32(note) <= 10";
+    assert!(from.is_empty() || room.contains(from), "{from}");
+    match from {
+        "" => format!("{room}{to}\n"),
+        _ => format!("{}\n", room.replacen(from, to, 1)),
+    }
+}
+
+#[test]
+fn errors_about_objects_inside_of_others_say_what_is_wrong() {
+    let package = with_shared();
+    let waits = |what: &str| {
+        room(
+            "",
+            &format!(
+                "\ncontract fixed.sleeps(r: Room&)\n  by keeper\n  changes r\n  returns some b where {what}"
+            ),
+        )
+    };
+    let alone = "`waits` and `nobody_waits` can only stand after `leaves` and `returns some … where`, by themselves or joined to others with `and` and `or`";
+    let cases = [
+        (
+            room("watcher of lamp", "helper of lamp"),
+            "10:13: there is no task `helper`, only `lighter`, `watcher`",
+        ),
+        (
+            room("watcher of lamp", "lighter of lamp"),
+            "8:6: `keeper` and `visitor` cannot both be the `lighter` of the same object",
+        ),
+        (
+            room("watcher of lamp", "watcher of lamp, lighter of lamp"),
+            "10:30: a task has only one role for each object",
+        ),
+        (
+            room("watcher of lamp", "watcher of note"),
+            "10:24: only an object inside of this one has roles",
+        ),
+        (
+            room("keeper owns note", "keeper owns lamp"),
+            "12:15: several tasks use an object in there, so this belongs in the rules of its type",
+        ),
+        (
+            room("keeper owns note", "keeper has note"),
+            "12:10: expected `changes`, `owns` or `is`, not `has`",
+        ),
+        (room("", "\n  visitor owns note"), "14:16: something else is said about who uses this"),
+        (room("", "\n  visitor changes note"), "12:15: something else is said about who uses this"),
+        (waits("not waits(r.bell.up, true)"), alone),
+        (waits("waits(r.bell.up)"), "17:24: `waits` takes a flag and a condition"),
+        (waits("waits(b, true)"), "17:30: a flag is an integer in an object, not a truth value"),
+        (
+            waits("waits(r.bell.up, uint32(old r.lamp.level) == 0)"),
+            "17:48: this is about a moment during the call, not before it",
+        ),
+    ];
+    let mut wrong = vec![];
+    for (text, message) in cases {
+        let error = error_in(&package, &text);
+        if !error.as_ref().is_some_and(|e| e.ends_with(message)) {
+            wrong.push((text.lines().last().unwrap().to_string(), error));
+        }
+    }
+    assert_eq!(wrong, []);
+    for text in [
+        room("", ""),
+        waits("b or waits(r.bell.up, uint32(r.lamp.level) != 0)"),
+        waits("nobody_waits(r.bell.up, true) and b"),
     ] {
         assert_eq!(error_in(&package, &text), None, "{text}");
     }

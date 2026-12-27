@@ -100,6 +100,10 @@ pub struct Type {
     pub ring: Option<Ring>,
     /// Once an object is in use, nothing else in it changes.
     pub changes: Vec<Step>,
+    /// Fields that only one task uses at all.
+    pub owns: Vec<Owns>,
+    /// Which tasks its tasks are for the objects inside of it.
+    pub plays: Vec<Plays>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +137,23 @@ pub struct Step {
     pub task: String,
     pub fields: Vec<Expr>,
     pub only: Option<Expr>,
+}
+
+/// `task owns a, b`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owns {
+    pub at: Place,
+    pub task: String,
+    pub fields: Vec<Expr>,
+}
+
+/// `task is role of field`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plays {
+    pub at: Place,
+    pub task: String,
+    pub role: String,
+    pub of: Expr,
 }
 
 /// Something that another document asks for, such as a standard.
@@ -328,7 +349,9 @@ impl Type {
         let positions = self.positions.iter().flat_map(|p| [&p.rest, &p.every]);
         let ring = self.ring.iter().flat_map(|r| [&r.memory, &r.holds]);
         let changes = self.changes.iter().flat_map(|c| c.fields.iter().chain(&c.only));
-        positions.chain(&self.always).chain(ring).chain(changes)
+        let owns = self.owns.iter().flat_map(|o| &o.fields);
+        let plays = self.plays.iter().map(|p| &p.of);
+        positions.chain(&self.always).chain(ring).chain(changes).chain(owns).chain(plays)
     }
 }
 

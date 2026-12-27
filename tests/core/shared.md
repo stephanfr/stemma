@@ -259,3 +259,118 @@ contract unsupported.nobody(r: Ring&)
   changes r
   unspecified
 ```
+
+## Objects inside of others
+
+A room has a lamp and a bell, and each of the two says who may do what with it. The room says which of its tasks is which one there. The keeper also has a note that nobody else looks at. What is said about the note only has to be true between two calls, but what is said about the lamp has to be true all the time.
+
+```stemma
+type Lamp
+  tasks lighter, watcher
+  lighter changes level
+type Bell
+  tasks sleeper, ringer
+  sleeper changes up where uint32(up) == 1 or uint32(up) == uint32(old up)
+  ringer changes up where uint32(up) == 0 or uint32(up) == uint32(old up)
+type Room
+  tasks keeper, visitor
+  keeper is watcher of lamp, sleeper of bell
+  visitor is lighter of lamp, ringer of bell
+  keeper owns note
+  always uint32(note) <= 10
+  always uint32(lamp.level) <= 100
+```
+
+```stemma
+contract broken.notes(r: Room&)
+  by keeper
+  changes r.note
+  unspecified
+contract fixed.notes(r: Room&)
+  by keeper
+  changes r.note
+  unspecified
+contract broken.meddles(r: const Room&)
+  by visitor
+  unspecified
+contract fixed.meddles(r: const Room&)
+  by keeper
+  unspecified
+```
+
+Whoever lights the lamp knows nothing of the room. So the room looks at what the code does with its lamp.
+
+```stemma
+contract fixed.light(l: Lamp&, to: uint32)
+  by lighter
+  changes l
+  unspecified
+contract broken.brighten(r: Room&)
+  by visitor
+  changes r
+  unspecified
+contract fixed.brighten(r: Room&)
+  by visitor
+  changes r
+  unspecified
+contract unsupported.lights(r: Room&)
+  by keeper
+  changes r
+  unspecified
+```
+
+Only the lighter can say exactly how bright the lamp is. The keeper may look as well, since that changes nothing, and knows from the room how bright it can be at most. So the tool looks at what the code does then.
+
+```stemma
+contract fixed.glance(l: const Lamp&)
+  by lighter
+  returns some n where uint32(n) == uint32(l.level)
+contract broken.sees(r: const Room&)
+  by keeper
+  unspecified
+contract fixed.sees(r: const Room&)
+  by keeper
+  unspecified
+```
+
+## A loop around it
+
+The writer adds several bytes, one at a time, until there is no room. `old r.end` is where the ring ended when the function was called. None of the calls in the loop loses a byte that is at its place, so the loop loses none either.
+
+```stemma
+contract broken.fill(r: Ring&, p: const uint8_t*, n: uint32)
+  by writer
+  changes r
+  requires apart(r, p, n) and memory(p, n) == r.data[r.end .. r.end + n]
+  returns some k where uint32(k) <= n and r.end == old r.end + uint32(k)
+loop 1 of broken.fill(r: Ring&, p: const uint8_t*, n: uint32)
+  keeps uint32(i) <= n and r.end == old r.end + uint32(i)
+contract fixed.fill(r: Ring&, p: const uint8_t*, n: uint32)
+  by writer
+  changes r
+  requires apart(r, p, n) and memory(p, n) == r.data[r.end .. r.end + n]
+  returns some k where uint32(k) <= n and r.end == old r.end + uint32(k)
+loop 1 of fixed.fill(r: Ring&, p: const uint8_t*, n: uint32)
+  keeps uint32(i) <= n and r.end == old r.end + uint32(i)
+```
+
+The keeper goes to sleep while the lamp is out, and wants to be woken when it is lit. If the keeper looks first and then puts up the bell, the visitor may light the lamp in between and find no bell. The visitor must not look for the bell before the lamp is lit either.
+
+```stemma
+contract broken.sleeps(r: Room&)
+  by keeper
+  changes r
+  returns some lit where lit or waits(r.bell.up, uint32(r.lamp.level) > 0)
+contract fixed.sleeps(r: Room&)
+  by keeper
+  changes r
+  returns some lit where lit or waits(r.bell.up, uint32(r.lamp.level) > 0)
+contract broken.rings(r: Room&)
+  by visitor
+  changes r
+  returns some wake where wake or nobody_waits(r.bell.up, uint32(r.lamp.level) > 0)
+contract fixed.rings(r: Room&)
+  by visitor
+  changes r
+  returns some wake where wake or nobody_waits(r.bell.up, uint32(r.lamp.level) > 0)
+```

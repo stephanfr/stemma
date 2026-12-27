@@ -54,6 +54,8 @@ pub(crate) struct Learned {
     /// Objects that several tasks use and that it is about, by number, with the
     /// fields that it changes itself.
     common: BTreeMap<usize, BTreeSet<u64>>,
+    /// Those of them that may lose bytes in the ring that are at their places.
+    losing: BTreeSet<usize>,
     /// How far pointers and numbers move in each iteration.
     paces: BTreeMap<Moving, u64>,
 }
@@ -521,6 +523,7 @@ impl<'a> Execution<'a> {
             self.statements = statements;
             // An iteration that failed may have ended inside of a call.
             self.active.truncate(active);
+            self.entered.truncate(active);
             self.path.truncate(path);
             None
         })
@@ -605,12 +608,17 @@ impl<'a> Execution<'a> {
             let mark = self.mark();
             let start = self.any_iteration(&entry, &assigned, &learned);
             let mut start = start.map_err(|reason| problem(shape, head, reason))?;
+            self.starts_over(&mut start.memory);
             for (id, fields) in &learned.common {
                 let Some(t) = self.tracked.iter().find(|t| t.common.id == *id).cloned() else {
                     continue;
                 };
                 let when = start.when.clone();
-                self.others(&t, Who::Around(fields), &when, &mut start.memory)
+                let who = match learned.losing.contains(id) {
+                    true => Who::Around(fields),
+                    false => Who::Keeping(fields),
+                };
+                self.others(&t, who, &when, &mut start.memory)
                     .map_err(|reason| problem(shape, head, reason))?;
             }
             for (_, t) in self.claimed(shape, head) {
@@ -674,6 +682,20 @@ impl<'a> Execution<'a> {
                     for flag in learned.flags() {
                         if !self.shown(&self.is_flag(flag, &back), &back) {
                             learned.large.insert(flag);
+                            again = true;
+                        }
+                    }
+                    for (id, _) in learned.common.iter().filter(|(_, f)| f.contains(&RING)) {
+                        let Some(t) = self.tracked.iter().find(|t| t.common.id == *id) else {
+                            continue;
+                        };
+                        if learned.losing.contains(id) {
+                            continue;
+                        }
+                        let lost = self.loses(t, &entry.memory, &back.memory);
+                        let lost = lost.map_err(|reason| problem(shape, head, reason))?;
+                        if lost.is_some_and(|lost| !self.shown_somehow(&lost.not(), &back)) {
+                            learned.losing.insert(*id);
                             again = true;
                         }
                     }
@@ -902,7 +924,9 @@ impl<'a> Execution<'a> {
             }
             _ => unreachable!("only these belong to loops"),
         };
-        let mut scope = Scope::new(self.symbols, &args).in_memory(&state.memory, &state.memory);
+        // `old` is about when the function was called.
+        let before = self.entered.last().expect("the loop is in a function");
+        let mut scope = Scope::new(self.symbols, &args).in_memory(before, &state.memory);
         scope.inside = Some(&inside);
         scope.truth(t)
     }

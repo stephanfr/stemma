@@ -52,6 +52,7 @@ fn broken_programs_are_refuted() {
         ("broken.uses", vec![check("order")]),
         ("broken.records", vec![claim("records", 2, false)]),
         ("broken.passes", vec![What::Requires { callee: "fixed.total".into(), condition: 0 }]),
+        ("broken.pour", vec![claim("pour", 1, false)]),
     ];
     let broken = package.programs.iter().filter(|p| p.instance.starts_with("broken."));
     assert_eq!(broken.count(), expected.len(), "every broken program is listed here");

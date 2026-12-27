@@ -8,21 +8,25 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint};
 use stemma_core::ast::{Package, Referred, Refers, Type};
 use stemma_solver::z3::ast::{Bool, Int};
 use stemma_solver::z3::{FuncDecl, Model, Sort};
 use stemma_solver::{Answer, Query};
-use stemma_spec::checked::{Contract, Number, Position, Shared, Step, Truth};
+use stemma_spec::checked::{
+    Contract, Number, Outcome, Position, Rule, Shared, Step, Truth, Value, Waits, Within,
+};
 
 use crate::check::Options;
-use crate::contract::{Contracts, Scope, extent, parts};
-use crate::encode::{Encoded, Term, all};
-use crate::execute::{Execution, What};
+use crate::contract::{Contracts, Part as Expr, Scope, extent, parts, visit};
+use crate::encode::{self, Encoded, Term, all};
+use crate::execute::{Execution, Loops, What};
+use crate::interpret::changed;
 use crate::memory::{self, Cell, Cells, Content, Memory, Source, Whose};
 use crate::pointer::{Base, Pointer};
-use crate::store::Ghost;
+use crate::store::{Claim, Ghost};
 use crate::symbols::{Carried, Known, Region, Symbols};
 use crate::whole::{Nat, int};
 
@@ -131,15 +135,159 @@ impl Symbols<'_> {
     }
 }
 
-/// The objects of such types in an object, each by its offset and type.
-pub(crate) fn inside(package: &Package, ty: &Type, contracts: &Contracts) -> Vec<(u64, String)> {
+/// An object of such a type in another one, or that one itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub offset: u64,
+    pub ty: String,
+    /// The one of its tasks that the function belongs to.
+    pub task: Option<usize>,
+}
+
+/// All of them, for a function that belongs to the task with this name.
+pub(crate) fn inside(
+    package: &Package,
+    ty: &Type,
+    contracts: &Contracts,
+    by: Option<&str>,
+) -> Vec<Place> {
     let Type::Rec(name) = ty else { return vec![] };
-    let own = contracts.shared.contains_key(name.as_str()).then(|| (0, name.clone()));
+    if let Some(is) = contracts.shared.get(name.as_str()) {
+        let task = by.and_then(|by| is.tasks.iter().position(|t| t == by));
+        let inner = is.inner.iter().map(|i| Place {
+            offset: i.offset,
+            ty: i.ty.clone(),
+            task: task.and_then(|task| i.roles[task]),
+        });
+        return [Place { offset: 0, ty: name.clone(), task }].into_iter().chain(inner).collect();
+    }
     let def = package.types.iter().find(|t| t.name == *name).expect("validated");
     let fields = def.sole_fields(package).into_iter();
-    let fields = fields.filter_map(|f| Some((f.offset?, inside(package, &f.ty, contracts))));
-    let fields = fields.flat_map(|(at, all)| all.into_iter().map(move |(n, ty)| (at + n, ty)));
-    own.into_iter().chain(fields).collect()
+    let fields = fields.filter_map(|f| Some((f.offset?, inside(package, &f.ty, contracts, by))));
+    let moved = |(at, all): (u64, Vec<Place>)| {
+        all.into_iter().map(move |p| Place { offset: at + p.offset, ..p })
+    };
+    fields.flat_map(moved).collect()
+}
+
+/// Whether a rule counts for a function that belongs to this task. One about
+/// what a task owns is only relied on and kept by its own functions.
+pub(crate) fn counts(
+    package: &Package,
+    contracts: &Contracts,
+    contract: &Contract,
+    rule: &Rule,
+    by: Option<&str>,
+) -> bool {
+    let Some(Within { param, offset, ty, owner: Some(owner) }) = &rule.within else { return true };
+    let p = contract.params[*param].refers.as_ref().expect("the rule is about an object");
+    let mut places = inside(package, &p.ty, contracts, by).into_iter();
+    let place = places.find(|p| (p.offset, &p.ty) == (*offset, ty));
+    place.is_some_and(|p| p.task == Some(*owner))
+}
+
+/// The same for what a function leaves behind. A function that belongs to no
+/// task makes an object that is not in use yet, so all rules have to hold.
+pub(crate) fn stays(
+    package: &Package,
+    contracts: &Contracts,
+    contract: &Contract,
+    rule: &Rule,
+    by: Option<&str>,
+) -> bool {
+    by.is_none() || counts(package, contracts, contract, rule, by)
+}
+
+/// The fields of a type, down to those that are no objects, with all arrays.
+fn leaves(package: &Package, ty: &Type, at: u64, all: &mut Vec<(u64, u64)>) {
+    let Type::Rec(name) = ty else {
+        all.push((at, ty.size(package).unwrap_or(0)));
+        return;
+    };
+    let def = package.types.iter().find(|t| t.name == *name).expect("validated");
+    for f in &def.fields {
+        match f.offset {
+            Some(offset) => leaves(package, &f.ty, at + offset, all),
+            None => all.push((at, ty.size(package).unwrap_or(0))),
+        }
+    }
+}
+
+/// Whether a condition about the object `Param(0)` looks at these bytes of it.
+fn touches(t: &Truth, from: u64, to: u64, package: &Package) -> bool {
+    let mut found = false;
+    let mut see = |at: u64, size: u64| found |= at < to && from < at.saturating_add(size);
+    visit(Expr::Truth(t), &mut |part| match part {
+        Expr::Value(Value::Load(l)) if l.pointer == Value::Param(0) => {
+            see(l.offset, l.ty.size(package).unwrap_or(1));
+        }
+        Expr::Number(Number::Position(c)) if c.of.pointer == Value::Param(0) => {
+            see(c.of.offset, 1);
+        }
+        Expr::Truth(Truth::Holds(h)) if h.of.pointer == Value::Param(0) => see(h.of.offset, 1),
+        _ => {}
+    });
+    found
+}
+
+/// What a contract claims about wake-ups.
+pub(crate) fn claims(contract: &Contract) -> Vec<Arc<Waits>> {
+    let mut all: Vec<Arc<Waits>> = vec![];
+    for case in &contract.cases {
+        let Outcome::Such(t) = &case.outcome else { continue };
+        visit(Expr::Truth(t), &mut |part| {
+            if let Expr::Truth(Truth::Waits(w)) = part
+                && !all.contains(w)
+            {
+                all.push(w.clone());
+            }
+        });
+    }
+    all
+}
+
+/// Whether a call may be followed into the code though there is a contract.
+pub(crate) fn may_be_followed(package: &Package, contracts: &Contracts, c: &Contract) -> bool {
+    let ruled = |ty: &str| {
+        let about = |(outer, is): (&&str, &&Shared)| {
+            let rules = contracts.objects.get(outer).copied().unwrap_or_default();
+            let mut inner = is.inner.iter().filter(|i| i.ty == ty);
+            inner.any(|i| {
+                let to = i.offset + Type::Rec(ty.into()).size(package).unwrap_or(0);
+                rules
+                    .iter()
+                    .any(|r| at_any_time(r, outer) && touches(&r.truth, i.offset, to, package))
+            })
+        };
+        contracts.shared.iter().any(about)
+    };
+    let refers = c.params.iter().filter_map(|p| p.refers.as_ref());
+    let mut places = refers.flat_map(|r| inside(package, &r.ty, contracts, None));
+    !claims(c).is_empty() || places.any(|p| ruled(&p.ty))
+}
+
+/// Whether a rule of a type is about its objects themselves, and holds at every
+/// moment.
+pub(crate) fn at_any_time(r: &Rule, ty: &str) -> bool {
+    r.within.as_ref().is_some_and(|w| w.offset == 0 && w.ty == ty && w.owner.is_none())
+}
+
+/// Where a claim about wake-ups is noted among the positions.
+const CLAIMS: usize = usize::MAX;
+/// The function has set the flag.
+const SET: usize = 0;
+/// After that, the condition was false.
+const WAITS: usize = 1;
+/// The flag was not set or the condition was false, and the function has not
+/// made it true since.
+const NOBODY: usize = 2;
+
+/// What is noted while a function runs, for a claim that its contract makes.
+pub(crate) struct Watch {
+    is: Arc<Waits>,
+    /// The object that the flag is in, and the one that the condition is about.
+    flag: usize,
+    about: Option<usize>,
 }
 
 /// An object that the function was given, and that others use too.
@@ -158,6 +306,8 @@ pub(crate) struct Tracked<'a> {
     pub task: Option<usize>,
     /// What the code keeps of each position at first.
     rests: Vec<Int>,
+    /// The bytes that only this task uses, from the start of the object.
+    pub own: Vec<(u64, u64)>,
 }
 
 /// Who has done something since.
@@ -166,8 +316,12 @@ pub(crate) enum Who<'w> {
     /// All tasks but the one that runs the function.
     Others,
     Anyone,
+    /// Only this one.
+    Just(usize),
     /// The others, and here only these fields were changed.
     Around(&'w BTreeSet<u64>),
+    /// The same for a loop that loses no byte that is at its place in the ring.
+    Keeping(&'w BTreeSet<u64>),
 }
 
 /// Stands for the bytes of a ring among the fields that were changed.
@@ -288,7 +442,7 @@ impl<'a> Tracked<'a> {
         symbols: &Symbols<'a>,
         contracts: &Contracts<'a>,
         (common, region): (Rc<Common>, Rc<Region>),
-        by: Option<&str>,
+        task: Option<usize>,
         options: &Options,
     ) -> Encoded<Tracked<'a>> {
         let is = contracts.shared[common.ty.as_str()];
@@ -318,8 +472,54 @@ impl<'a> Tracked<'a> {
         let size = extent(symbols.package, &Type::Rec(common.ty.clone()))?.0;
         let mut pointer = Pointer::to(common.base.clone());
         pointer.ways[0].offset = common.offset.clone();
-        let task = by.and_then(|by| is.tasks.iter().position(|t| t == by));
-        Ok(Tracked { common, region, pointer, size, is, keeps, ring, task, rests: vec![] })
+        let own = Self::owned(is, task, &Type::Rec(common.ty.clone()), symbols.package);
+        Ok(Tracked { common, region, pointer, size, is, keeps, ring, task, rests: vec![], own })
+    }
+
+    /// Bytes between two such fields that belong to no field count too.
+    fn owned(is: &Shared, task: Option<usize>, ty: &Type, package: &Package) -> Vec<(u64, u64)> {
+        let mut own: Vec<(u64, u64)> = vec![];
+        let mine = is.owns.iter().filter(|o| Some(o.task) == task);
+        let mut mine: Vec<(u64, u64)> = mine.map(|o| (o.offset, o.size)).collect();
+        if mine.is_empty() {
+            return own;
+        }
+        mine.sort_unstable();
+        let mut fields = vec![];
+        leaves(package, ty, 0, &mut fields);
+        for (at, size) in mine {
+            if let Some((from, n)) = own.last_mut()
+                && !fields.iter().any(|(a, m)| *a < at && *from + *n < a + m)
+            {
+                *n = at + size - *from;
+                continue;
+            }
+            own.push((at, size));
+        }
+        own
+    }
+
+    /// Whether only this task uses these bytes of the object.
+    fn is_own(&self, at: u64, bytes: u64) -> bool {
+        self.own.iter().any(|(from, n)| *from <= at && at + bytes <= from + n)
+    }
+
+    /// Whether these bytes of the object belong to one inside of it, which says
+    /// itself who uses them.
+    fn is_inner(&self, at: u64, bytes: u64, package: &Package) -> bool {
+        self.is.inner.iter().any(|i| {
+            let size = Type::Rec(i.ty.clone()).size(package).unwrap_or(0);
+            i.offset <= at && at + bytes <= i.offset + size
+        })
+    }
+
+    /// Whether another one is inside of this object.
+    fn contains(&self, other: &Tracked) -> bool {
+        let far = self.common.offset.distance(&other.common.offset);
+        !Rc::ptr_eq(&self.common, &other.common)
+            && Rc::ptr_eq(&self.region, &other.region)
+            && other.size <= self.size
+            && far.is_some_and(|far| far + other.size <= self.size.into())
     }
 
     /// Whether the task that runs the function may take bytes out of the ring,
@@ -358,6 +558,7 @@ impl<'a> Tracked<'a> {
         Some(Ghost {
             pointer: self.pointer.value(model)?,
             ty: self.common.ty.clone(),
+            task: self.task,
             counts: counts.iter().map(|c| c - &extra).collect(),
             stream: stream.into(),
             adds: self.ring.is_some_and(|(_, _, writer)| Some(writer) == self.task),
@@ -387,7 +588,10 @@ impl<'a> Tracked<'a> {
     /// Whether another task may change these bytes of the object at any time.
     fn others_change(&self, at: u64, bytes: u64, package: &Package) -> bool {
         let others = self.is.steps.iter().filter(|s| Some(s.task) != self.task);
-        let mut places = others.map(|s| (s.offset, s.ty.size(package).unwrap_or(u64::MAX)));
+        let owns = self.is.owns.iter().filter(|o| Some(o.task) != self.task);
+        let mut places = others
+            .map(|s| (s.offset, s.ty.size(package).unwrap_or(u64::MAX)))
+            .chain(owns.map(|o| (o.offset, o.size)));
         places.any(|(from, size)| from < at + bytes && at < from.saturating_add(size))
     }
 }
@@ -409,15 +613,16 @@ impl<'a> Execution<'a> {
     ) -> Encoded<()> {
         let symbols = self.symbols;
         let Some(contract) = contract else { return Ok(()) };
+        let by = self.contracts.task(contract);
         for (p, arg) in contract.params.iter().zip(args) {
             let Some(Refers { ty, what: Referred::Object }) = &p.refers else { continue };
-            for (at, name) in inside(symbols.package, ty, self.contracts) {
-                let pointer = arg.pointer().add(&nat(at), symbols);
+            for place in inside(symbols.package, ty, self.contracts, by) {
+                let pointer = arg.pointer().add(&nat(place.offset), symbols);
                 let Base::Given(region) = &pointer.ways[0].base else { continue };
-                let common = symbols.common(&pointer, &name)?;
+                let common = symbols.common(&pointer, &place.ty)?;
                 let both = (common, region.clone());
-                let by = self.contracts.task(contract);
-                let mut one = Tracked::new(symbols, self.contracts, both, by, self.options)?;
+                let mut one =
+                    Tracked::new(symbols, self.contracts, both, place.task, self.options)?;
                 let about = About::new(symbols, &one.pointer);
                 let rests = one.is.positions.iter().map(|p| Ok(about.position(p, memory)?.0));
                 one.rests = rests.collect::<Encoded<_>>()?;
@@ -427,7 +632,8 @@ impl<'a> Execution<'a> {
                 self.tracked.push(one.into());
             }
         }
-        self.by = self.contracts.task(contract).map(String::from);
+        self.by = by.map(String::from);
+        self.watch(contract, args, memory)?;
         symbols.settled.set(true);
         let always = Bool::from_bool(true);
         for t in self.tracked.clone() {
@@ -475,7 +681,11 @@ impl<'a> Execution<'a> {
     /// What the type says about an object holds in this state too.
     fn rely(&mut self, t: &Tracked, when: &Bool, memory: &Memory) -> Encoded<()> {
         let about = About::new(self.symbols, &t.pointer);
-        for r in self.contracts.objects.get(t.common.ty.as_str()).copied().unwrap_or_default() {
+        let ty = t.common.ty.as_str();
+        for r in self.contracts.objects.get(ty).copied().unwrap_or_default() {
+            if !at_any_time(r, ty) {
+                continue;
+            }
             let holds = about.truth(&r.truth, memory, memory)?;
             self.facts.push(when.implies(&holds));
         }
@@ -492,11 +702,14 @@ impl<'a> Execution<'a> {
     ) -> Encoded<()> {
         let symbols = self.symbols;
         let own = |step: &Step| match who {
-            Who::Others => false,
+            Who::Others | Who::Just(_) => false,
             Who::Anyone => true,
-            Who::Around(fields) => fields.contains(&step.offset),
+            Who::Around(fields) | Who::Keeping(fields) => fields.contains(&step.offset),
         };
-        let acts = |step: &Step| Some(step.task) != t.task || own(step);
+        let acts = |step: &Step| match who {
+            Who::Just(task) => step.task == task,
+            _ => Some(step.task) != t.task || own(step),
+        };
         let acting: Vec<usize> = (0..t.is.steps.len()).filter(|i| acts(&t.is.steps[*i])).collect();
         if acting.is_empty() {
             return Ok(());
@@ -569,11 +782,12 @@ impl<'a> Execution<'a> {
             }
         }
         if let Some((_, _, writer)) = t.ring
+            && !matches!(who, Who::Just(_))
             && (t.task != Some(writer)
                 || match who {
-                    Who::Others => false,
+                    Who::Others | Who::Just(_) => false,
                     Who::Anyone => true,
-                    Who::Around(fields) => fields.contains(&RING),
+                    Who::Around(fields) | Who::Keeping(fields) => fields.contains(&RING),
                 })
         {
             let foreign = t.task != Some(writer);
@@ -582,8 +796,9 @@ impl<'a> Execution<'a> {
                 true if t.takes() => Some((self.still_held(t, &before, memory)?, true)),
                 true => None,
                 // Every function that adds bytes is proved to keep those that
-                // are there already. In the middle of one, this need not be so.
-                false if matches!(who, Who::Anyone) => {
+                // are there already. In the middle of one, this need not be so,
+                // unless it was found out.
+                false if matches!(who, Who::Anyone | Who::Keeping(_)) => {
                     Some((self.keeping(t, &before, memory)?, false))
                 }
                 false => None,
@@ -591,7 +806,12 @@ impl<'a> Execution<'a> {
             self.other_bytes(t, foreign, keeps, &before, memory)?;
         }
         self.congruent(t, when, memory)?;
-        self.rely(t, when, memory)
+        self.rely(t, when, memory)?;
+        // What is said about it by the objects around it holds all the time too.
+        for outer in self.tracked.clone().iter().filter(|o| o.contains(t)) {
+            self.rely(outer, when, memory)?;
+        }
+        Ok(())
     }
 
     /// The bytes in the ring can be others now.
@@ -652,7 +872,9 @@ impl<'a> Execution<'a> {
         if self.tracked.is_empty() || !pointer.is_given() {
             return Ok(None);
         }
-        let found = self.tracked.iter().find_map(|t| Some((t.clone(), t.place(pointer, bytes)?)));
+        let found = self.tracked.iter().filter_map(|t| Some((t.clone(), t.place(pointer, bytes)?)));
+        // The innermost one.
+        let found = found.min_by_key(|(t, _)| t.size);
         let Some((t, at)) = found else {
             let reason = "an atomic operation on something else than the object that several \
                           tasks use";
@@ -667,6 +889,7 @@ impl<'a> Execution<'a> {
             ));
         }
         self.others(&t, Who::Others, when, memory)?;
+        self.look(&t, memory)?;
         Ok(Some((t, at)))
     }
 
@@ -708,12 +931,27 @@ impl<'a> Execution<'a> {
             memory.counts.insert((t.common.id, index), new);
         }
         self.congruent(t, when, memory)?;
-        let rules = self.contracts.objects.get(ty.as_str()).copied().unwrap_or_default();
-        for (rule, r) in rules.iter().enumerate() {
-            let holds = about.truth(&r.truth, memory, memory)?;
-            self.oblige(when, &holds, What::Stays { ty: ty.clone(), rule }, here);
+        for outer in self.tracked.clone().iter() {
+            if outer.common.id != t.common.id && !outer.contains(t) {
+                continue;
+            }
+            let about = About::new(symbols, &outer.pointer);
+            let ty = outer.common.ty.clone();
+            let rules = self.contracts.objects.get(ty.as_str()).copied().unwrap_or_default();
+            for (rule, r) in rules.iter().enumerate().filter(|(_, r)| at_any_time(r, &ty)) {
+                let from = outer.common.offset.distance(&t.common.offset).expect("inside of it");
+                let from = u64::try_from(from).expect("small");
+                if !touches(&r.truth, from, from + t.size, symbols.package)
+                    && outer.common.id != t.common.id
+                {
+                    continue;
+                }
+                let holds = about.truth(&r.truth, memory, memory)?;
+                self.oblige(when, &holds, What::Stays { ty: ty.clone(), rule }, here);
+            }
         }
-        Ok(())
+        self.has_done((t, at, bytes), before, memory)?;
+        self.look(t, memory)
     }
 
     /// Reads and writes that are not atomic must not meet with what others do at
@@ -755,6 +993,7 @@ impl<'a> Execution<'a> {
                     only.ways = vec![way.clone()];
                     let fine = match t.place(&only, bytes) {
                         _ if apart => true,
+                        Some(at) if t.is_own(at, bytes) || t.is_inner(at, bytes, package) => true,
                         Some(at) => how == Use::Read && !t.others_change(at, bytes, package),
                         None => false,
                     };
@@ -766,13 +1005,20 @@ impl<'a> Execution<'a> {
                 if !(in_object && region.is_apart(&t.region)) {
                     let (from, start) = (&way.offset.value, &t.common.offset.value);
                     let end = start + Int::from_u64(t.size);
-                    each.push(Bool::or(&[
-                        &way.when.not(),
-                        &count.le(0),
-                        &region.id.eq(&t.region.id).not(),
-                        &end.le(from),
-                        &(from + count).le(start),
-                    ]));
+                    let mut fine = vec![
+                        way.when.not(),
+                        count.le(0),
+                        region.id.eq(&t.region.id).not(),
+                        end.le(from),
+                        (from + count).le(start),
+                    ];
+                    // An element of an array that only this task uses.
+                    fine.extend(t.own.iter().map(|(at, size)| {
+                        let first = start + Int::from_u64(*at);
+                        let end = &first + Int::from_u64(*size);
+                        Bool::and(&[first.le(from), (from + count).le(&end)])
+                    }));
+                    each.push(Bool::or(&fine));
                 }
                 if let Some(fine) =
                     self.beside_ring(&t, (region, &way.offset, count), how, memory)?
@@ -856,7 +1102,8 @@ impl<'a> Execution<'a> {
     }
 
     /// When a function has lost a byte that was at its place in the ring. This
-    /// is said of any one of them. `None` if it adds none, or changes none.
+    /// is said of any one of them. `None` if it adds none, or if all that changed
+    /// some is known to have lost none.
     pub(crate) fn loses(
         &self,
         t: &Tracked,
@@ -868,12 +1115,19 @@ impl<'a> Execution<'a> {
         let mut changed = false;
         while let Some(write) = next {
             next = &write.earlier;
-            let in_object = || {
-                let far = t.common.offset.distance(&write.offset);
-                Rc::ptr_eq(&write.region, &t.region)
-                    && far.zip(write.bytes()).is_some_and(|(far, n)| far + n <= t.size.into())
+            // The memory of a ring is no part of the objects around it either.
+            let inside = |o: &Rc<Tracked>| {
+                let far = o.common.offset.distance(&write.offset);
+                (o.common.id == t.common.id || o.contains(t))
+                    && Rc::ptr_eq(&write.region, &o.region)
+                    && far.zip(write.bytes()).is_some_and(|(far, n)| far + n <= o.size.into())
             };
-            changed |= !write.whose.foreign && !in_object();
+            let in_object = || self.tracked.iter().any(inside);
+            // A step that loses nothing itself needs no question. A byte belongs
+            // to one place for good, and what a step may not lose is only given up
+            // when the ring starts later. So several of them lose nothing either.
+            let keeps = || write.keeps_ring(&t.common);
+            changed |= !write.whose.foreign && !in_object() && !keeps();
         }
         if t.task != Some(writer) || !changed {
             return Ok(None);
@@ -917,12 +1171,13 @@ impl<'a> Execution<'a> {
         Ok(Some((scope.value(&ring.memory.pointer)?, scope.integer(&ring.memory.size)?)))
     }
 
-    /// Those that are inside of so many bytes, the first one first.
+    /// Those that are inside of so many bytes, or around them, each with where it
+    /// starts, counted from there.
     pub(crate) fn within(
         &self,
         pointer: &Pointer,
         size: u64,
-    ) -> Encoded<Vec<(Rc<Tracked<'a>>, u64)>> {
+    ) -> Encoded<Vec<(Rc<Tracked<'a>>, i64)>> {
         let mut found = vec![];
         for t in &self.tracked {
             for way in &pointer.ways {
@@ -936,32 +1191,61 @@ impl<'a> Execution<'a> {
                         "a change of something near an object that several tasks use".into()
                     );
                 };
-                if &far + t.size <= size.into() {
-                    found.push((t.clone(), u64::try_from(far).expect("small")));
-                } else if far < size.into() || back < t.size.into() {
-                    return Err(
-                        "a change of only a part of an object that several tasks use".into()
-                    );
+                if far < size.into() {
+                    found.push((t.clone(), i64::try_from(far).expect("small")));
+                } else if back < t.size.into() {
+                    found.push((t.clone(), -i64::try_from(back).expect("small")));
                 }
             }
         }
         found.sort_by_key(|(_, at)| *at);
-        // One inside of another is covered by it.
-        let mut end = 0;
-        for (t, at) in &found {
-            if *at < end {
-                return Err("an object that several tasks use inside of another one".into());
-            }
-            end = at + t.size;
-        }
         Ok(found)
+    }
+
+    /// Which of so many bytes change like any other memory when the function
+    /// changes them: those outside of such objects, and those that its task owns.
+    pub(crate) fn ordinary(&self, found: &[(Rc<Tracked<'a>>, i64)], size: u64) -> Vec<(u64, u64)> {
+        let size = i64::try_from(size).expect("small");
+        let mut all = vec![];
+        let mut done = 0;
+        for (t, at) in found {
+            let end = at + i64::try_from(t.size).expect("small");
+            if *at > done {
+                all.push((done, at - done));
+            }
+            done = done.max(end);
+            for (from, n) in &t.own {
+                let from = at + i64::try_from(*from).expect("small");
+                let end = from + i64::try_from(*n).expect("small");
+                let (from, end) = (from.max(0), end.min(size));
+                if from < end {
+                    all.push((from, end - from));
+                }
+            }
+        }
+        if done < size {
+            all.push((done, size - done));
+        }
+        all.sort_unstable();
+        all.into_iter().map(|(at, n)| (at as u64, n as u64)).collect()
+    }
+
+    /// The fields of an object that several tasks change and that are among so
+    /// many bytes, from where they start in the object.
+    pub(crate) fn steps_in(&self, t: &Tracked, at: i64, size: u64) -> BTreeSet<u64> {
+        let inside = |s: &&Step| {
+            let from = at + i64::try_from(s.offset).expect("small");
+            let bytes = s.ty.size(self.symbols.package).unwrap_or(0);
+            from >= 0 && from as u64 + bytes <= size
+        };
+        t.is.steps.iter().filter(inside).map(|s| s.offset).collect()
     }
 
     /// What a call left in the fields of an object, for examples.
     pub(crate) fn same_fields(
         &self,
         t: &Tracked,
-        at: u64,
+        (at, size): (i64, u64),
         contents: &Rc<Region>,
         after: &Memory,
     ) -> Encoded<()> {
@@ -970,11 +1254,17 @@ impl<'a> Execution<'a> {
         there.ways[0].offset = contents.start.clone();
         for part in parts(symbols.package, &Type::Rec(t.common.ty.clone())) {
             let ty = stored(&part.ty);
-            if ty == Type::Ptr {
+            let from = at + i64::try_from(part.offset).expect("small");
+            if ty == Type::Ptr
+                || from < 0
+                || from as u64 + part.size > size
+                || t.is_own(part.offset, part.size)
+                || t.is_inner(part.offset, part.size, symbols.package)
+            {
                 continue;
             }
             let here = t.pointer.add(&nat(part.offset), symbols);
-            let there = there.add(&nat(at + part.offset), symbols);
+            let there = there.add(&nat(from as u64), symbols);
             let new = after.load(&here, &ty, symbols)?.value;
             let known = Memory::default().load(&there, &ty, symbols)?.value;
             symbols.learn(known.equals(&new));
@@ -982,21 +1272,392 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
-    /// The objects that others use too among what a call is given.
-    pub(crate) fn given_to(&self, contract: &Contract, args: &[Term]) -> Encoded<Vec<usize>> {
+    /// The objects that others use too among what a call is given, and the task
+    /// of the callee that this function is.
+    pub(crate) fn given_to(
+        &self,
+        contract: &'a Contract,
+        args: &[Term],
+    ) -> Encoded<(Vec<usize>, Option<&'a str>)> {
+        let (found, fits) = self.fitting(contract, args)?;
+        if fits.is_empty() && !contract.by.is_empty() {
+            let (tasks, by) = match &contract.by[..] {
+                [one] => ("task", format!("`{one}`")),
+                all => ("tasks", format!("`{}`", all.join("` and `"))),
+            };
+            return Err(format!(
+                "a call of {}, which only the {tasks} {by} may call",
+                contract.function
+            ));
+        }
+        Ok((found, fits.first().copied()))
+    }
+
+    /// The same objects, and every task of the callee that this function can be.
+    fn fitting(
+        &self,
+        contract: &'a Contract,
+        args: &[Term],
+    ) -> Encoded<(Vec<usize>, Vec<&'a str>)> {
         let mut found = vec![];
+        let mut fits: Vec<&'a str> = contract.by.iter().map(String::as_str).collect();
         for (p, arg) in contract.params.iter().zip(args) {
             let Some(Refers { ty, what: Referred::Object }) = &p.refers else { continue };
-            for (at, name) in inside(self.symbols.package, ty, self.contracts) {
-                let place = arg.pointer().add(&nat(at), self.symbols);
-                if !matches!(&place.ways[..], [way] if matches!(way.base, Base::Given(_))) {
+            for place in inside(self.symbols.package, ty, self.contracts, None) {
+                let at = arg.pointer().add(&nat(place.offset), self.symbols);
+                if !matches!(&at.ways[..], [way] if matches!(way.base, Base::Given(_))) {
                     let reason = "a call with an object that several tasks use, but that is not \
                                   what the function was given";
                     return Err(reason.into());
                 }
-                found.push(self.symbols.common(&place, &name)?.id);
+                let id = self.symbols.common(&at, &place.ty)?.id;
+                let own = self.tracked.iter().find(|t| t.common.id == id).and_then(|t| t.task);
+                fits.retain(|by| {
+                    let places = inside(self.symbols.package, ty, self.contracts, Some(by));
+                    let same = |p: &&Place| (p.offset, &p.ty) == (place.offset, &place.ty);
+                    places.iter().find(same).is_some_and(|p| p.task == own)
+                });
+                found.push(id);
             }
         }
-        Ok(found)
+        Ok((found, fits))
+    }
+
+    /// Whether a call has to be followed into the code though there is a
+    /// contract: what is promised about wake-ups is about moments that only the
+    /// code shows, and so are rules of the objects around one that is changed,
+    /// unless nothing that the task may do there can break them.
+    pub(crate) fn follows(&self, contract: &'a Contract, args: &[Term]) -> Encoded<bool> {
+        if contract.assumed.is_some() || self.tracked.is_empty() {
+            return Ok(false);
+        }
+        if !claims(contract).is_empty() {
+            return Ok(true);
+        }
+        let (given, fits) = self.fitting(contract, args)?;
+        // A function that changes nothing may be of use to another task as well,
+        // if an object around knows more than the contract does.
+        if fits.is_empty() && !contract.by.is_empty() && contract.changes.is_empty() {
+            let mut these = self.tracked.iter().filter(|t| given.contains(&t.common.id));
+            return Ok(these.any(|t| {
+                let mut around = self.tracked.iter().filter(|o| o.contains(t));
+                around.any(|outer| !self.rules_about(outer, t).is_empty())
+            }));
+        }
+        let scope = Scope::new(self.symbols, args);
+        for (place, ty) in changed(contract) {
+            let size = ty.size(self.symbols.package).ok_or("a change without a size")?;
+            let place = scope.value(&place)?;
+            for (t, at) in self.within(place.pointer(), size)? {
+                if self.steps_in(&t, at, size).is_empty() {
+                    continue;
+                }
+                let around = self.tracked.iter().filter(|o| o.contains(&t));
+                for outer in around.filter(|o| !given.contains(&o.common.id)) {
+                    if self.may_break(outer, &t)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the type of an object says at every moment about another one in it.
+    fn rules_about(&self, outer: &Tracked, t: &Tracked) -> Vec<&'a Rule> {
+        let package = self.symbols.package;
+        let far = outer.common.offset.distance(&t.common.offset).expect("it is inside");
+        let far = u64::try_from(far).expect("small");
+        let ty = outer.common.ty.as_str();
+        let rules = self.contracts.objects.get(ty).copied().unwrap_or_default();
+        let about = |r: &&Rule| at_any_time(r, ty) && touches(&r.truth, far, far + t.size, package);
+        rules.iter().filter(about).collect()
+    }
+
+    /// Whether the task that runs the function could break a rule of the object
+    /// around another one by what it is allowed to do there.
+    fn may_break(&self, outer: &Tracked<'a>, t: &Tracked<'a>) -> Encoded<bool> {
+        let package = self.symbols.package;
+        let far = outer.common.offset.distance(&t.common.offset).expect("it is inside");
+        let far = u64::try_from(far).expect("small");
+        let ty = outer.common.ty.as_str();
+        let rules = self.rules_about(outer, t);
+        let (Some(task), false) = (t.task, rules.is_empty()) else { return Ok(!rules.is_empty()) };
+        let key = (ty.to_string(), far, task);
+        if let Some(known) = self.breaks.borrow().get(&key) {
+            return Ok(*known);
+        }
+        let symbols = &Symbols::new(package, true);
+        let whole = Type::Rec(ty.into());
+        let (room, align) = extent(package, &whole)?;
+        let filled = parts(package, &whole).iter().map(|p| (p.offset, p.size)).collect();
+        let known = Known { room, align, filled, ..Known::default() };
+        let region = symbols.region_of("object", known);
+        let mut object = Pointer::to(Base::Given(region.clone()));
+        object.ways[0].offset = region.start.clone();
+        let mut run = Execution::new(symbols, self.contracts, self.options, Loops::Cut);
+        let mut memory = Memory::default();
+        let common = symbols.common(&object.add(&nat(far), symbols), &t.common.ty)?;
+        let both = (common, region);
+        let inner = Tracked::new(symbols, self.contracts, both, Some(task), self.options)?;
+        for index in 0..inner.is.positions.len() {
+            memory.counts.insert((inner.common.id, index), inner.common.first(index));
+        }
+        let always = Bool::from_bool(true);
+        run.congruent(&inner, &always, &memory)?;
+        run.rely(&inner, &always, &memory)?;
+        let about = About::new(symbols, &object);
+        for r in &rules {
+            run.facts.push(about.truth(&r.truth, &memory, &memory)?);
+        }
+        run.others(&inner, Who::Just(task), &always, &mut memory)?;
+        let stay = rules.iter().map(|r| about.truth(&r.truth, &memory, &memory));
+        let wrong = all(&stay.collect::<Encoded<Vec<_>>>()?).not();
+        let facts = symbols.facts();
+        let query = Query::new(facts.iter().chain(&run.facts).chain([&wrong]));
+        let breaks = !matches!(query.ask(self.options.limits), Answer::Unsatisfiable);
+        self.breaks.borrow_mut().insert(key, breaks);
+        Ok(breaks)
+    }
+
+    /// The same for a run.
+    pub(crate) fn not_yet(&self) -> Vec<Claim> {
+        let place = |id| self.tracked.iter().position(|t| t.common.id == id).expect("tracked");
+        let claim = |w: &Watch| Claim {
+            is: w.is.clone(),
+            flag: place(w.flag),
+            about: w.about.map(place),
+            set: false,
+            waits: false,
+            nobody: false,
+        };
+        self.watched.iter().map(claim).collect()
+    }
+
+    /// Prepares what the contract claims about wake-ups.
+    fn watch(&mut self, contract: &Contract, args: &[Term], memory: &mut Memory) -> Encoded<()> {
+        let symbols = self.symbols;
+        for is in claims(contract) {
+            let mut objects = BTreeSet::new();
+            let mut bad = None;
+            let scope = Scope::new(symbols, args).in_memory(memory, memory);
+            let mut see = |pointer: &Value, offset: u64, size: u64| {
+                let Ok(at) = scope.value(pointer) else {
+                    bad = Some("a condition about something behind a pointer");
+                    return;
+                };
+                let at = at.pointer().add(&nat(offset), symbols);
+                let found = self.tracked.iter().filter_map(|t| Some((t, t.place(&at, size)?)));
+                match found.min_by_key(|(t, _)| t.size) {
+                    None => bad = Some("a condition about an object that not several tasks use"),
+                    Some((t, at))
+                        if t.is
+                            .owns
+                            .iter()
+                            .any(|o| o.offset < at + size && at < o.offset + o.size) =>
+                    {
+                        bad = Some("a condition about what only one task uses");
+                    }
+                    Some((t, at)) => {
+                        let steps = t.is.steps.iter();
+                        let mut places =
+                            steps.map(|s| (s.offset, s.ty.size(symbols.package).unwrap_or(0)));
+                        if places.any(|(from, n)| from < at + size && at < from + n) {
+                            objects.insert(t.common.id);
+                        }
+                    }
+                }
+            };
+            let size = |ty: &Type| ty.size(symbols.package).unwrap_or(1);
+            visit(Expr::Truth(&is.condition), &mut |part| match part {
+                Expr::Value(Value::Load(l)) => see(&l.pointer, l.offset, size(&l.ty)),
+                Expr::Number(Number::Position(c)) => {
+                    // The code keeps it in what the object shares.
+                    let of = (c.of.pointer.clone(), c.of.offset);
+                    visit(Expr::Number(&c.is.rest), &mut |part| {
+                        if let Expr::Value(Value::Load(l)) = part {
+                            see(&of.0, of.1 + l.offset, size(&l.ty));
+                        }
+                    });
+                }
+                _ => {}
+            });
+            if let Some(reason) = bad {
+                return Err(reason.into());
+            }
+            if objects.len() > 1 {
+                return Err("a condition about more than one object that several tasks use".into());
+            }
+            let at = scope.value(&is.flag.pointer)?;
+            let at = at.pointer().add(&nat(is.flag.offset), symbols);
+            let bytes = size(&is.flag.ty);
+            let found = self.tracked.iter().filter(|t| t.place(&at, bytes).is_some());
+            let Some(flag) = found.min_by_key(|t| t.size) else {
+                return Err("a flag that is not in an object that several tasks use".into());
+            };
+            let watch = Watch { is, flag: flag.common.id, about: objects.first().copied() };
+            let n = CLAIMS - self.watched.len();
+            for what in [SET, WAITS, NOBODY] {
+                memory.counts.insert((n, what), Int::from_i64(0));
+            }
+            symbols.claimed.borrow_mut().push(watch.is.clone());
+            self.watched.push(watch);
+        }
+        self.args = args.to_vec();
+        Ok(())
+    }
+
+    /// Whether the flag is set in this state, and the condition holds.
+    fn state_of(&self, w: &Watch, memory: &Memory) -> Encoded<(Bool, Bool)> {
+        let scope = Scope::new(self.symbols, &self.args).in_memory(memory, memory);
+        let flag = match scope.value(&Value::Load(w.is.flag.clone().into()))? {
+            Term::Nat(n) => n.value.eq(0).not(),
+            _ => return Err("a flag that is no whole number".into()),
+        };
+        Ok((flag, scope.truth(&w.is.condition)?))
+    }
+
+    /// Notes what is true at a moment at which this object is known as it is.
+    fn look(&self, t: &Tracked, memory: &mut Memory) -> Encoded<()> {
+        for (n, w) in self.watched.iter().enumerate() {
+            let (flag, condition) = self.state_of(w, memory)?;
+            let mut false_now = vec![];
+            if w.about.is_none_or(|id| id == t.common.id) {
+                let set = noted(memory, n, SET);
+                note(memory, n, WAITS, |old| any(&[old.clone(), both(set, condition.not())]));
+                false_now.push(condition.not());
+            }
+            if w.flag == t.common.id {
+                false_now.push(flag.not());
+            }
+            note(memory, n, NOBODY, |old| {
+                false_now.push(old.clone());
+                any(&false_now)
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes what an operation of the function has changed.
+    fn has_done(
+        &self,
+        (t, at, bytes): (&Tracked, u64, u64),
+        before: &Memory,
+        memory: &mut Memory,
+    ) -> Encoded<()> {
+        for (n, w) in self.watched.iter().enumerate() {
+            let (_, old) = self.state_of(w, before)?;
+            let (flag, new) = self.state_of(w, memory)?;
+            if w.flag == t.common.id {
+                let scope = Scope::new(self.symbols, &self.args).in_memory(memory, memory);
+                let place = scope.value(&w.is.flag.pointer)?;
+                let place = place.pointer().add(&nat(w.is.flag.offset), self.symbols);
+                let size = w.is.flag.ty.size(self.symbols.package).unwrap_or(0);
+                if t.place(&place, size) == Some(at) && size == bytes {
+                    note(memory, n, SET, |old| any(&[old.clone(), flag]));
+                }
+            }
+            if w.about == Some(t.common.id) {
+                let made = Bool::and(&[&old.not(), &new]);
+                note(memory, n, NOBODY, |old| both(old.clone(), made.not()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Before a call that is not followed: what the others did up to it.
+    pub(crate) fn before_call(
+        &mut self,
+        common: &[usize],
+        when: &Bool,
+        memory: &mut Memory,
+    ) -> Encoded<()> {
+        let watched = |t: &Tracked| {
+            common.contains(&t.common.id)
+                && self
+                    .watched
+                    .iter()
+                    .any(|w| w.about == Some(t.common.id) || w.flag == t.common.id)
+        };
+        let these: Vec<_> = self.tracked.iter().filter(|t| watched(t)).cloned().collect();
+        for t in these {
+            self.others(&t, Who::Others, when, memory)?;
+            self.look(&t, memory)?;
+        }
+        Ok(())
+    }
+
+    /// After a call that is not followed. If it has changed the object, it may
+    /// have made the condition true at any moment.
+    pub(crate) fn after_call(
+        &self,
+        t: &Tracked,
+        touched: bool,
+        memory: &mut Memory,
+    ) -> Encoded<()> {
+        for (n, w) in self.watched.iter().enumerate() {
+            if touched && w.about == Some(t.common.id) {
+                memory.counts.insert((CLAIMS - n, NOBODY), Int::from_i64(0));
+            }
+        }
+        self.look(t, memory)
+    }
+
+    /// Where a loop starts over: it may have made any condition true.
+    pub(crate) fn starts_over(&self, memory: &mut Memory) {
+        for n in 0..self.watched.len() {
+            memory.counts.insert((CLAIMS - n, NOBODY), Int::from_i64(0));
+        }
+    }
+}
+
+fn noted(memory: &Memory, n: usize, what: usize) -> Bool {
+    let known = memory.counts.get(&(CLAIMS - n, what));
+    known.map_or(Bool::from_bool(false), |n| match n.as_i64() {
+        Some(n) => Bool::from_bool(n == 1),
+        None => n.eq(1),
+    })
+}
+
+fn note(memory: &mut Memory, n: usize, what: usize, new: impl FnOnce(&Bool) -> Bool) {
+    let new = new(&noted(memory, n, what));
+    let (one, zero) = (Int::from_i64(1), Int::from_i64(0));
+    let new = match new.as_bool() {
+        Some(true) => one,
+        Some(false) => zero,
+        None => new.ite(&one, &zero),
+    };
+    memory.counts.insert((CLAIMS - n, what), new);
+}
+
+/// Without what is known already.
+fn any(these: &[Bool]) -> Bool {
+    let open: Vec<Bool> = these.iter().filter(|b| !memory::never(b)).cloned().collect();
+    match open.iter().any(memory::certain) {
+        true => Bool::from_bool(true),
+        false => encode::any(&open),
+    }
+}
+
+fn both(a: Bool, b: Bool) -> Bool {
+    match (a.as_bool(), b.as_bool()) {
+        (Some(false), _) | (_, Some(false)) => Bool::from_bool(false),
+        (Some(true), _) => b,
+        (_, Some(true)) => a,
+        _ => Bool::and(&[a, b]),
+    }
+}
+
+impl Scope<'_> {
+    /// Whether a function did what is claimed about a wake-up. What is not known
+    /// is left open.
+    pub(crate) fn has_noted(&self, w: &Waits) -> Bool {
+        let claimed = self.symbols.claimed.borrow();
+        match claimed.iter().position(|c| **c == *w) {
+            Some(n) if self.after.counts.contains_key(&(CLAIMS - n, SET)) => {
+                noted(self.after, n, if w.nobody { NOBODY } else { WAITS })
+            }
+            _ => Bool::fresh_const("wake"),
+        }
     }
 }

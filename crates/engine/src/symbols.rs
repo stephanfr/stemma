@@ -4,6 +4,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use num_bigint::BigUint;
@@ -11,6 +12,7 @@ use stemma_core::ast::Package;
 use stemma_solver::z3::ast::{Ast, Bool, Int};
 use stemma_solver::z3::{FuncDecl, Sort};
 use stemma_solver::{Answer, Limits, Query};
+use stemma_spec::checked::Waits;
 
 use crate::encode::{Encoded, Term, bv};
 use crate::memory::{self, Log, Memory, Source};
@@ -62,6 +64,8 @@ pub struct Symbols<'a> {
     pub empty: Memory,
     /// Objects that several tasks use, by number.
     pub(crate) common: RefCell<Vec<Rc<Common>>>,
+    /// What the contract claims about wake-ups, in the order it is noted in.
+    pub(crate) claimed: RefCell<Vec<Arc<Waits>>>,
     /// Set once it is known which of these there are, and memory has their
     /// positions.
     pub(crate) settled: Cell<bool>,
@@ -255,6 +259,7 @@ impl<'a> Symbols<'a> {
             quiet: Bool::fresh_const("quiet"),
             empty: Memory::default(),
             common: RefCell::default(),
+            claimed: RefCell::default(),
             settled: Cell::new(false),
             here: RefCell::default(),
             doubts: RefCell::default(),
