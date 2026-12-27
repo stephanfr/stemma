@@ -709,7 +709,7 @@ Steps:
 Decided on 2026-12-26:
 
 - Core gets atomic load, store, exchange, compare-and-exchange, and fetch-or and fetch-add. Only sequentially consistent ones are supported at first.
-- A contract can name a whole stream of bytes and a position in it, and a type can say which task may change which field. The owner sees the exact syntax before it is built. `apart(this, p, n)` says that bytes lie outside of an object.
+- A contract can name a whole stream of bytes and a position in it, and a type can say which task may change which field. The owner sees the exact syntax before it is built, and approved the one for streams, positions, rings and tasks on 2026-12-26. The same day, the owner approved `by a, b`, `holds(data[a .. b])` and `type … always writable(p, n)`. All of it is described in `docs/SPEC.md`. `apart(this, p, n)` says that bytes lie outside of an object.
 - Taken on trust: hardware and compiler keep sequential consistency where there is no data race, and the tool proves that there is none; one task writes to a buffer and one reads from it, and the lock of the stack works; the network may lose, repeat and reorder segments, but does not forge them, damage them unnoticed, or deliver one so late that its sequence number is in use again.
 - “Eventually” is proved as: no wake-up is missed. That a task which was woken runs at some time is up to the scheduler, and assumed.
 - What Concord or GenMC finds is reported as *checked up to a limit*, never as *proved*.

@@ -166,6 +166,22 @@ def lists(scratch):
     print(f"lists: {len(names)} broken functions refuted, their twins proved")
 
 
+def ring(scratch):
+    """An object that two tasks use at the same time, and copies of any length."""
+    directory = CORPUS.parent / "contracts"
+    _, _, package = ingest(scratch / "ring", {"ring.cpp": (directory / "ring.cpp").read_text()})
+    result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "ring.md", ok=False)
+    found = verdicts(result)
+    names = ["put", "fill", "take", "shift", "fit", "first", "name", "Fresh::Fresh", "climb"]
+    for name in names:
+        expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
+        expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
+    expect(found.get("unsupported::local") == "unsupported", result.stdout)
+    # Without a contract, nothing says which task it is.
+    expect("for which the contract has to say which task calls the function" in result.stdout, result.stdout)
+    print(f"ring: {len(names)} broken functions refuted, their twins proved whatever the other task does")
+
+
 def contracts(scratch):
     """Functions against the contracts of a chapter."""
     directory = CORPUS.parent / "contracts"
@@ -203,6 +219,7 @@ def main(scratch):
     record(scratch)
     options(scratch)
     lists(scratch)
+    ring(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 

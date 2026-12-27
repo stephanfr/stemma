@@ -40,11 +40,13 @@ const RESERVED: &[&str] = &[
 const LATER: &[&str] = &["nothing"];
 
 /// What a definition cannot be called, though a parameter can.
-const BUILT_IN: &[&str] = &["memory", "readable", "size", "apart"];
+const BUILT_IN: &[&str] = &["memory", "readable", "writable", "holds", "size", "apart"];
 
 /// Longest first.
-const SYMBOLS: &[&str] =
-    &["==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "^", "(", ")", "[", "]", ",", ":", "."];
+const SYMBOLS: &[&str] = &[
+    "==", "!=", "<=", ">=", "..", "<", ">", "=", "+", "-", "*", "^", "(", ")", "[", "]", ",", ":",
+    ".",
+];
 
 /// Reads the items of one formal block. `start` is where the block begins in
 /// its file, so that errors point there.
@@ -383,21 +385,94 @@ impl<'a> Parser<'a> {
         if name.is_empty() {
             return error(at, "expected a type");
         }
-        let mut always = vec![];
+        let mut t = Type {
+            at,
+            name: name.into(),
+            tasks: vec![],
+            stream: None,
+            positions: vec![],
+            always: vec![],
+            ring: None,
+            changes: vec![],
+        };
         loop {
-            match self.peek()? {
-                (Token::Word("always"), _) => {
+            let (token, at) = self.peek()?;
+            match token {
+                Token::Word("always") => {
                     self.next()?;
-                    always.push(self.expr()?);
+                    t.always.push(self.expr()?);
                 }
-                (token, _) if starts_item(token) => break,
-                (token, at) => return error(at, format!("expected `always`, not {token}")),
+                token if starts_item(token) => break,
+                Token::Word(task) if t.tasks.iter().any(|one| one.name == task) => {
+                    t.changes.push(self.step()?);
+                }
+                Token::Word("tasks") if t.tasks.is_empty() => {
+                    self.next()?;
+                    loop {
+                        let (name, at) = self.name("a task")?;
+                        let fixed = ["tasks", "stream", "position", "ring"];
+                        if fixed.contains(&name.as_str()) {
+                            return error(at, format!("`{name}` has a fixed meaning here"));
+                        }
+                        if t.tasks.iter().any(|one| one.name == name) {
+                            return error(at, format!("there are two tasks `{name}`"));
+                        }
+                        t.tasks.push(Name { at, name });
+                        if !self.take(Token::Symbol(","))? {
+                            break;
+                        }
+                    }
+                }
+                Token::Word("stream") => {
+                    self.next()?;
+                    let (name, at) = self.name("a stream")?;
+                    if t.stream.replace(Name { at, name }).is_some() {
+                        return error(at, "a type can only have one stream so far");
+                    }
+                }
+                Token::Word("position") => {
+                    self.next()?;
+                    let (name, at) = self.name("a position")?;
+                    self.expect(Token::Word("is"))?;
+                    let rest = self.expr()?;
+                    self.expect(Token::Word("every"))?;
+                    t.positions.push(Position { at, name, rest, every: self.expr()? });
+                }
+                Token::Word("ring") => {
+                    self.next()?;
+                    let memory = self.expr()?;
+                    self.expect(Token::Word("holds"))?;
+                    let holds = self.expr()?;
+                    if t.ring.replace(Ring { at, memory, holds }).is_some() {
+                        return error(at, "a type can only have one ring so far");
+                    }
+                }
+                token => {
+                    let message = "expected `always`, `tasks`, `stream`, `position`, `ring` or \
+                                   the name of a task";
+                    return error(at, format!("{message}, not {token}"));
+                }
             }
         }
-        if always.is_empty() {
+        if t.expressions().next().is_none() {
             return error(at, "this does not say what always holds");
         }
-        Ok(Type { at, name: name.into(), always })
+        Ok(t)
+    }
+
+    /// `task changes a, b where …`
+    fn step(&mut self) -> Result<Step> {
+        let (task, at) = self.name("a task")?;
+        self.expect(Token::Word("changes"))?;
+        let mut fields = vec![self.expr()?];
+        while self.take(Token::Symbol(","))? {
+            fields.push(self.expr()?);
+        }
+        let only = match self.take(Token::Word("where"))? {
+            true => Some(self.expr()?),
+            false => None,
+        };
+        Ok(Step { at, task, fields, only })
     }
 
     /// `requirement "…"` with what it says, and which contracts meet it.
@@ -471,6 +546,7 @@ impl<'a> Parser<'a> {
             at,
             function,
             params,
+            by: vec![],
             lets: vec![],
             requires: vec![],
             changes: vec![],
@@ -489,6 +565,19 @@ impl<'a> Parser<'a> {
                 matches!(c.cases.last(), Some(Case { when, .. }) if !matches!(when, When::If(_)));
             match word {
                 _ if starts_item(token) => break,
+                "by" if c.by.is_empty() && c.cases.is_empty() => {
+                    self.next()?;
+                    loop {
+                        let (name, at) = self.name("a task")?;
+                        if c.by.iter().any(|by| by.name == name) {
+                            return error(at, format!("this names `{name}` twice"));
+                        }
+                        c.by.push(Name { at, name });
+                        if !self.take(Token::Symbol(","))? {
+                            break;
+                        }
+                    }
+                }
                 "let" if c.cases.is_empty() => c.lets.push(self.a_let()?),
                 "requires" if c.cases.is_empty() => {
                     self.next()?;
@@ -841,8 +930,15 @@ impl<'a> Parser<'a> {
                     let open = self.next()?.1;
                     self.long(&mut length, open)?;
                     let index = self.expr()?;
+                    let kind = match self.take(Token::Symbol(".."))? {
+                        true => {
+                            let to = self.expr()?;
+                            ExprKind::Slice(result.into(), index.into(), to.into())
+                        }
+                        false => ExprKind::Element(result.into(), index.into()),
+                    };
                     self.expect(Token::Symbol("]"))?;
-                    result = Expr { at, kind: ExprKind::Element(result.into(), index.into()) };
+                    result = Expr { at, kind };
                     continue;
                 }
                 _ => return Ok(result),

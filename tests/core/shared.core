@@ -1,0 +1,870 @@
+// Objects that several tasks use at the same time. In each pair, `broken.*` is
+// wrong in some way and `fixed.*` is its corrected twin. What `open.*` says
+// depends on the other tasks.
+core 1
+adapter "handwritten" "0"
+language "none"
+target "none" little pointer 64
+revision ""
+config "0000000000000000000000000000000000000000000000000000000000000000" {
+}
+
+check order "The numbers are as expected"
+check bounds "The bytes are there"
+
+record Ring "Ring" size 24 align 8 {
+  bytes: ptr offset 0
+  size: bv32 offset 8
+  first: bv32 offset 12
+  next: bv32 offset 16
+}
+record View "View" size 8 align 8 {
+  data: ptr offset 0
+}
+record Gate "Gate" size 8 align 4 {
+  state: bv32 offset 0
+  plain: bv32 offset 4
+}
+
+symbol "broken.full" function "broken.full"
+  signature "broken.full(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000001"
+
+symbol "fixed.full" function "fixed.full"
+  signature "fixed.full(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000002"
+
+symbol "broken.early" function "broken.early"
+  signature "broken.early(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000003"
+
+symbol "fixed.early" function "fixed.early"
+  signature "fixed.early(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000004"
+
+symbol "broken.place" function "broken.place"
+  signature "broken.place(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000005"
+
+symbol "fixed.place" function "fixed.place"
+  signature "fixed.place(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000006"
+
+symbol "broken.lost" function "broken.lost"
+  signature "broken.lost(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000007"
+
+symbol "fixed.lost" function "fixed.lost"
+  signature "fixed.lost(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000008"
+
+symbol "broken.plain" function "broken.plain"
+  signature "broken.plain(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000009"
+
+symbol "fixed.plain" function "fixed.plain"
+  signature "fixed.plain(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000a"
+
+symbol "broken.take" function "broken.take"
+  signature "broken.take()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000b"
+
+symbol "fixed.take" function "fixed.take"
+  signature "fixed.take()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000c"
+
+symbol "broken.peek" function "broken.peek"
+  signature "broken.peek()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000d"
+
+symbol "fixed.peek" function "fixed.peek"
+  signature "fixed.peek()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000e"
+
+symbol "broken.clear" function "broken.clear"
+  signature "broken.clear()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000000f"
+
+symbol "fixed.clear" function "fixed.clear"
+  signature "fixed.clear()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000010"
+
+symbol "broken.opens" function "broken.opens"
+  signature "broken.opens()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000011"
+
+symbol "fixed.opens" function "fixed.opens"
+  signature "fixed.opens()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000012"
+
+symbol "broken.watch" function "broken.watch"
+  signature "broken.watch()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000013"
+
+symbol "fixed.watch" function "fixed.watch"
+  signature "fixed.watch()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000014"
+
+symbol "open.watch" function "open.watch"
+  signature "open.watch()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000015"
+
+symbol "broken.wait" function "broken.wait"
+  signature "broken.wait()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000016"
+
+symbol "fixed.wait" function "fixed.wait"
+  signature "fixed.wait()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000017"
+
+symbol "broken.reads" function "broken.reads"
+  signature "broken.reads()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000018"
+
+symbol "fixed.reads" function "fixed.reads"
+  signature "fixed.reads()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000019"
+
+symbol "broken.writes" function "broken.writes"
+  signature "broken.writes()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001a"
+
+symbol "fixed.writes" function "fixed.writes"
+  signature "fixed.writes()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001b"
+
+symbol "broken.drop" function "broken.drop"
+  signature "broken.drop()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001c"
+
+symbol "fixed.drop" function "fixed.drop"
+  signature "fixed.drop()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001d"
+
+symbol "broken.ahead" function "broken.ahead"
+  signature "broken.ahead(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001e"
+
+symbol "fixed.ahead" function "fixed.ahead"
+  signature "fixed.ahead(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000001f"
+
+symbol "broken.keep" function "broken.keep"
+  signature "broken.keep(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000020"
+
+symbol "fixed.keep" function "fixed.keep"
+  signature "fixed.keep(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000021"
+
+symbol "broken.move" function "broken.move"
+  signature "broken.move()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000022"
+
+symbol "fixed.move" function "fixed.move"
+  signature "fixed.move()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000023"
+
+symbol "fixed.later" function "fixed.later"
+  signature "fixed.later(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000024"
+
+symbol "broken.make" function "broken.make"
+  signature "broken.make(uint8_t*, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000025"
+
+symbol "fixed.make" function "fixed.make"
+  signature "fixed.make(uint8_t*, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000026"
+
+symbol "fixed.twice" function "fixed.twice"
+  signature "fixed.twice(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000027"
+
+symbol "unsupported.calls" function "unsupported.calls"
+  signature "unsupported.calls()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000028"
+
+symbol "unsupported.nobody" function "unsupported.nobody"
+  signature "unsupported.nobody()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000029"
+
+symbol "broken.wait/0" loop "for" in "broken.wait"
+  signature "for (;;)"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000002a"
+
+symbol "fixed.wait/0" loop "for" in "fixed.wait"
+  signature "for (;;)"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000002b"
+
+source 1 "x" 1:1-1:2
+
+program "broken.full" symbol "broken.full" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if true then room else full  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "fixed.full" symbol "fixed.full" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "broken.early" symbol "broken.early" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    return 1:bv8  @1
+}
+program "fixed.early" symbol "fixed.early" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "broken.place" symbol "broken.place" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(bvadd(e, 1:bv32), n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "fixed.place" symbol "fixed.place" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "broken.lost" symbol "broken.lost" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "fixed.lost" symbol "fixed.lost" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "broken.plain" symbol "broken.plain" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := load bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "fixed.plain" symbol "fixed.plain" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := load bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), span)  @1
+    return 1:bv8  @1
+}
+program "broken.take" symbol "broken.take" {
+  params  r: ptr as "r" to rec Ring
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, at: ptr, b: bv8
+  block entry:
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    if s == e then empty else some  @1
+  block empty:
+    return 0:bv8  @1
+  block some:
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(s, n)))  @1
+    atomic store seq_cst bv32, ptr_add(r, 12:bv64), urem(bvadd(s, 1:bv32), span)  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    b := load bv8, at  @1
+    return b  @1
+}
+program "fixed.take" symbol "fixed.take" {
+  params  r: ptr as "r" to rec Ring
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, at: ptr, b: bv8
+  block entry:
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    if s == e then empty else some  @1
+  block empty:
+    return 0:bv8  @1
+  block some:
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(s, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    b := load bv8, at  @1
+    atomic store seq_cst bv32, ptr_add(r, 12:bv64), urem(bvadd(s, 1:bv32), span)  @1
+    return b  @1
+}
+program "broken.peek" symbol "broken.peek" {
+  params  r: ptr as "r" to rec Ring, v: rec View as "v"
+  returns rec View
+  raises  none
+  locals  n: bv32, i: bv32, at: ptr
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(i, n)))  @1
+    return v with { data: at }  @1
+}
+program "fixed.peek" symbol "fixed.peek" {
+  params  r: ptr as "r" to rec Ring, v: rec View as "v"
+  returns rec View
+  raises  none
+  locals  n: bv32, i: bv32, at: ptr
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(i, n)))  @1
+    return v with { data: at }  @1
+}
+program "broken.clear" symbol "broken.clear" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  i: bv32
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), i  @1
+    return {}  @1
+}
+program "fixed.clear" symbol "fixed.clear" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  i: bv32
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 12:bv64), i  @1
+    return {}  @1
+}
+program "broken.opens" symbol "broken.opens" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic add seq_cst bv32, g, 1:bv32  @1
+    return {}  @1
+}
+program "fixed.opens" symbol "fixed.opens" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := atomic or seq_cst bv32, g, 1:bv32  @1
+    return {}  @1
+}
+program "broken.watch" symbol "broken.watch" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, g  @1
+    y := atomic load seq_cst bv32, g  @1
+    assert ult(x, y)  check order  @1
+    return {}  @1
+}
+program "fixed.watch" symbol "fixed.watch" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, g  @1
+    y := atomic load seq_cst bv32, g  @1
+    assert ule(x, y)  check order  @1
+    return {}  @1
+}
+program "open.watch" symbol "open.watch" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, g  @1
+    y := atomic load seq_cst bv32, g  @1
+    assert x == y  check order  @1
+    return {}  @1
+}
+program "broken.wait" symbol "broken.wait" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, g  @1
+    goto head  @1
+  block head loop "broken.wait/0":
+    y := atomic load seq_cst bv32, g  @1
+    if y == 0:bv32 then head else after  @1
+  block after:
+    assert ult(x, y)  check order  @1
+    return {}  @1
+}
+program "fixed.wait" symbol "fixed.wait" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, g  @1
+    goto head  @1
+  block head loop "fixed.wait/0":
+    y := atomic load seq_cst bv32, g  @1
+    if y == 0:bv32 then head else after  @1
+  block after:
+    assert ule(x, y) && !(y == 0:bv32)  check order  @1
+    return {}  @1
+}
+program "broken.reads" symbol "broken.reads" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := load bv32, g  @1
+    return {}  @1
+}
+program "fixed.reads" symbol "fixed.reads" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    x := load bv32, ptr_add(g, 4:bv64)  @1
+    return {}  @1
+}
+program "broken.writes" symbol "broken.writes" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    store bv32, g, 7:bv32  @1
+    return {}  @1
+}
+program "fixed.writes" symbol "fixed.writes" {
+  params  g: ptr as "g" to rec Gate
+  returns {}
+  raises  none
+  locals  x: bv32
+  block entry:
+    atomic store seq_cst bv32, g, 4294967295:bv32  @1
+    return {}  @1
+}
+program "broken.drop" symbol "broken.drop" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  i: bv32
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 12:bv64), i  @1
+    return {}  @1
+}
+program "fixed.drop" symbol "fixed.drop" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  i: bv32
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    return {}  @1
+}
+program "broken.ahead" symbol "broken.ahead" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(bvadd(e, 1:bv32), n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    return 1:bv8  @1
+}
+program "fixed.ahead" symbol "fixed.ahead" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    return 1:bv8  @1
+}
+program "broken.keep" symbol "broken.keep" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, 0:bv8  @1
+    return 1:bv8  @1
+}
+program "fixed.keep" symbol "fixed.keep" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  e: bv32, s: bv32, n: bv32, span: bv32, held: bv32, at: ptr, b: bv8
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    s := atomic load seq_cst bv32, ptr_add(r, 12:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    span := bvadd(n, n)  @1
+    held := urem(bvsub(bvadd(e, span), s), span)  @1
+    if held == n then full else room  @1
+  block full:
+    return 0:bv8  @1
+  block room:
+    b := load bv8, p  @1
+    at := load ptr, r  @1
+    at := ptr_add(at, zext<64>(urem(e, n)))  @1
+    assert live(at) && in_bounds(at, 1:bv64)  check bounds  @1
+    store bv8, at, b  @1
+    return 1:bv8  @1
+}
+program "broken.move" symbol "broken.move" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  e: bv32, n: bv32
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 2:bv32), bvadd(n, n))  @1
+    return {}  @1
+}
+program "fixed.move" symbol "fixed.move" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  e: bv32, n: bv32
+  block entry:
+    e := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    n := load bv32, ptr_add(r, 8:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 16:bv64), urem(bvadd(e, 1:bv32), bvadd(n, n))  @1
+    return {}  @1
+}
+program "fixed.later" symbol "fixed.later" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns {}
+  raises  none
+  locals  a: bv8, u: {}
+  block entry:
+    a := call "fixed.full"(r, p)  @1
+    if a == 0:bv8 then done else more  @1
+  block more:
+    u := call "fixed.move"(r)  @1
+    goto done  @1
+  block done:
+    return {}  @1
+}
+program "broken.make" symbol "broken.make" {
+  params  r: ptr as "r" to place rec Ring, p: ptr as "p", n: bv32 as "n"
+  returns {}
+  raises  none
+  block entry:
+    store ptr, r, p  @1
+    store bv32, ptr_add(r, 8:bv64), bvadd(n, 1:bv32)  @1
+    store bv32, ptr_add(r, 12:bv64), 0:bv32  @1
+    store bv32, ptr_add(r, 16:bv64), 0:bv32  @1
+    return {}  @1
+}
+program "fixed.make" symbol "fixed.make" {
+  params  r: ptr as "r" to place rec Ring, p: ptr as "p", n: bv32 as "n"
+  returns {}
+  raises  none
+  block entry:
+    store ptr, r, p  @1
+    store bv32, ptr_add(r, 8:bv64), n  @1
+    store bv32, ptr_add(r, 12:bv64), 0:bv32  @1
+    store bv32, ptr_add(r, 16:bv64), 0:bv32  @1
+    return {}  @1
+}
+program "fixed.twice" symbol "fixed.twice" {
+  params  r: ptr as "r" to rec Ring, p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  a: bv8
+  block entry:
+    a := call "fixed.full"(r, p)  @1
+    a := call "fixed.full"(r, p)  @1
+    return a  @1
+}
+program "unsupported.calls" symbol "unsupported.calls" {
+  params  r: ptr as "r" to rec Ring
+  returns bv8
+  raises  none
+  locals  a: bv8
+  block entry:
+    a := call "fixed.take"(r)  @1
+    return a  @1
+}
+program "unsupported.nobody" symbol "unsupported.nobody" {
+  params  r: ptr as "r" to rec Ring
+  returns {}
+  raises  none
+  locals  i: bv32
+  block entry:
+    i := atomic load seq_cst bv32, ptr_add(r, 16:bv64)  @1
+    atomic store seq_cst bv32, ptr_add(r, 12:bv64), i  @1
+    return {}  @1
+}

@@ -18,6 +18,10 @@ pub struct Contract {
     pub function: String,
     pub at: Place,
     pub params: Vec<Param>,
+    /// The tasks that may call it, if its objects are in use by several.
+    pub by: Vec<String>,
+    /// How several tasks use what its parameters refer to.
+    pub shared: Vec<Shared>,
     pub returns: Type,
     pub requires: Vec<(Place, Truth)>,
     /// What the types of its parameters say about them.
@@ -42,6 +46,50 @@ pub struct Rule {
     pub truth: Truth,
 }
 
+/// How several tasks use an object of a type at the same time. The object is
+/// `Value::Param(0)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    /// The type's name in the source.
+    pub ty: String,
+    pub tasks: Vec<String>,
+    pub stream: bool,
+    pub positions: Vec<Position>,
+    pub ring: Option<Ring>,
+    /// Nothing else in the object changes while it is in use.
+    pub steps: Vec<Step>,
+}
+
+/// A count that never wraps around and only moves forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub name: String,
+    /// What the code keeps: the rest after dividing the count by `every`.
+    pub rest: Number,
+    pub every: Number,
+}
+
+/// Byte `i` of the stream, from `from` up to but not including `to`, is at `i`
+/// modulo the size of the memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ring {
+    pub memory: Bytes,
+    pub from: Number,
+    pub to: Number,
+}
+
+/// A field that a task may change while others use the object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// Its number in `tasks`.
+    pub task: usize,
+    /// Where the field is in the object, in bytes.
+    pub offset: u64,
+    pub ty: Type,
+    /// What each change keeps to. `Moment::Before` is before the change.
+    pub only: Option<Truth>,
+}
+
 impl Contract {
     /// The same contract as if it stood somewhere else.
     pub fn without_places(&self) -> Contract {
@@ -55,7 +103,8 @@ impl Contract {
 
     /// The types whose rules it uses.
     pub fn types(&self) -> BTreeSet<&str> {
-        self.given.iter().chain(&self.kept).map(|r| r.ty.as_str()).collect()
+        let shared = self.shared.iter().map(|s| s.ty.as_str());
+        self.given.iter().chain(&self.kept).map(|r| r.ty.as_str()).chain(shared).collect()
     }
 }
 
@@ -149,12 +198,48 @@ pub enum Truth {
     Compare(Comparison, Number, Number),
     /// These bytes exist and have been written.
     Readable(Arc<Bytes>),
+    /// These bytes exist and can be written to. Nothing need be there yet.
+    Writable(Arc<Bytes>),
     /// They have no byte in common.
     Apart(Arc<Bytes>, Arc<Bytes>),
+    /// These bytes exist, have been written, and are a part of a stream.
+    Holds(Arc<Holds>),
     /// A definition that uses itself.
     Applied(Arc<Applied>),
     /// The one that this is in, about the same sequences.
     Again(Arc<Vec<Argument>>),
+}
+
+/// Bytes in memory that are those of a stream, `from` up to but not including
+/// `to`. There are as many of them, unless the memory is a ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holds {
+    pub bytes: Bytes,
+    pub of: Object,
+    pub from: Number,
+    pub to: Number,
+    /// Byte `i` of the stream is at `i` modulo the size of the memory.
+    pub ring: bool,
+}
+
+/// An object that several tasks use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    /// The type's name in the package.
+    pub ty: String,
+    pub pointer: Value,
+    /// In bytes, from where the pointer points.
+    pub offset: u64,
+}
+
+/// A count that belongs to an object, by its number in [`Shared::positions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Count {
+    pub of: Object,
+    pub index: usize,
+    /// About `Value::Param(0)`, as in [`Shared`].
+    pub is: Arc<Position>,
+    pub when: Moment,
 }
 
 /// A definition that uses itself. It cannot be filled in, so it stays.
@@ -258,6 +343,8 @@ pub enum Number {
         value: Arc<Number>,
     },
     Bound(u32),
+    /// Of an object that several tasks use.
+    Position(Arc<Count>),
     /// A definition that uses itself.
     Applied(Arc<Applied>),
     /// The one that this is in, about the same sequences.

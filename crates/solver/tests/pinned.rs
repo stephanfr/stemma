@@ -41,3 +41,19 @@ fn z3_proves_and_refutes() {
     solver.assert(a.bvadd_no_overflow(&b, true).not());
     assert_eq!(solver.check(), SatResult::Sat);
 }
+
+/// However many assertions there are, both solvers are asked the same.
+#[test]
+fn any_number_of_assertions_can_be_asked() {
+    use stemma_solver::z3::ast::Bool;
+    use stemma_solver::{Answer, Limits, Query};
+    let a = Bool::new_const("a");
+    let (yes, no) = (a.clone(), a.not());
+    let all: [(&[&Bool], bool); 4] =
+        [(&[], true), (&[&yes], true), (&[&yes, &yes], true), (&[&yes, &no], false)];
+    for (some, expected) in all {
+        let query = Query::new(some.iter().copied());
+        assert_eq!(query.ask_cvc5(Limits::default()).unwrap(), Some(expected));
+        assert_eq!(matches!(query.ask(Limits::default()), Answer::Satisfiable(_)), expected);
+    }
+}

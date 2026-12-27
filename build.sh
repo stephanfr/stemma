@@ -139,6 +139,9 @@ targets() {
       # The chapters are about this code, so each of their contracts is proved.
       proved_chapters both 5 sequence-numbers
       proved_chapters both 7 ipv4-header internet-checksum
+      # The ring that two tasks use at once, and the send buffer around it. This
+      # is by Z3 alone, too.
+      proved_chapters z3 27 tcp-send-buffer byte-ring ipv4-header internet-checksum
       # cvc5 cannot answer most of the questions about a whole connection. This
       # also reports how each requirement of RFC 9293 stands.
       proved_chapters z3 74 sequence-numbers ipv4-header internet-checksum \
@@ -150,6 +153,20 @@ targets() {
       # The protocol is missing in the pseudo-header.
       wrong_chapter 's/ + protocol + length$/ + length/' tcp-segment ip_pseudo_header_sum \
         ipv4-header internet-checksum
+      # There may be less in the ring than the consumer gives up.
+      wrong_chapter 's/(\(this.start == old this.start + length\) or .*)$/\1/' byte-ring byte_ring::consume \
+        ipv4-header internet-checksum
+      # The first piece would not be what was asked for.
+      wrong_chapter 's/== this.data\[this.start + offset \.\. this.start + offset + /== this.data[this.start .. this.start + /' \
+        byte-ring byte_ring::pieces ipv4-header internet-checksum
+      # Nobody said that the consumer may give up places.
+      wrong_chapter 's/^  consumer changes start_, read_/  consumer changes read_/' byte-ring byte_ring::consume \
+        ipv4-header internet-checksum
+      # Nobody said that the bytes are there before the end is moved past them.
+      wrong_chapter '/^  requires holds(this.data/d' byte-ring byte_ring::extend ipv4-header internet-checksum
+      # The buffer would never be sealed.
+      wrong_chapter 's/(not r or uint32(this.ring_.end_) >= 2^31)/not r/' tcp-send-buffer \
+        tcp_send_buffer::sealed byte-ring ipv4-header internet-checksum
       # A FIN in FIN-WAIT-1 would end the connection before ours is acknowledged.
       wrong_chapter 's/fin_wait_1 then closing/fin_wait_1 then time_wait/' tcp-connection close_peers_side \
         sequence-numbers ipv4-header internet-checksum tcp-connection-parts

@@ -574,6 +574,18 @@ impl View<'_> {
                 let text = format!("{about} keeps the rule of its type");
                 at = rule(own).unwrap_or(at);
                 text
+            } else if let Some(ty) = what["step"].as_str() {
+                format!("the atomic operation changes {ty} only as its type allows this task")
+            } else if let Some(ty) = what["stays"].as_str() {
+                let n = what["number"].as_u64().unwrap_or(0) as usize;
+                let there = rule(contracts.objects.get(ty).and_then(|rules| rules.get(n)));
+                let there = there.as_deref().unwrap_or("its type");
+                let ty = what["called"].as_str().unwrap_or(ty);
+                format!("after the atomic operation, {ty} keeps the rule in {there}")
+            } else if let Some(ty) = what["race"].as_str() {
+                format!("no other task can use these bytes of {ty} at the same time")
+            } else if let Some(ty) = what["held"].as_str() {
+                format!("the ring of {ty} keeps all bytes that were at their places in it")
             } else if what["changes"] == true {
                 "only what the contract names is changed, and all of it has values".into()
             } else if let (Some(instance), Some(id)) =

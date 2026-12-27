@@ -4,16 +4,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::ast::{ByteOrder, Package, Referred, Refers, Type};
 use stemma_solver::z3::Model;
 use stemma_solver::z3::ast::{BV, Bool, Int};
+use stemma_solver::z3::{FuncDecl, Sort};
 use stemma_solver::{Answer, Query};
 use stemma_spec::checked::{
-    Argument, Body, Bytes, Comparison, Contract, Load, Loop, Moment, Number, Outcome, Recursive,
-    Rule, Slot, Truth, Value as Expr,
+    Argument, Body, Bytes, Comparison, Contract, Count, Holds, Load, Loop, Moment, Number, Object,
+    Outcome, Recursive, Rule, Shared, Slot, Truth, Value as Expr,
 };
 use stemma_spec::{Place, limits};
 
@@ -22,6 +24,7 @@ use crate::encode::{self, Encoded, Term, bv};
 use crate::memory::{Memory, Own};
 use crate::pointer;
 use crate::recursive::{self, Frame};
+use crate::shared::{Common, Part as Stretch};
 use crate::store::Store;
 use crate::symbols::{Known, Symbols};
 use crate::value::{self, Pointer, Value, signed};
@@ -42,6 +45,11 @@ pub struct Contracts<'a> {
     /// What the rules of the types say about each object of a type. A loop is
     /// tried with these, and they are proved of it each time.
     pub objects: HashMap<&'a str, &'a [stemma_spec::checked::Rule]>,
+    /// The types whose objects several tasks use at the same time.
+    pub shared: HashMap<&'a str, &'a Shared>,
+    /// Which of the tasks that may call the function runs it now, by its number
+    /// in the contract.
+    pub acting: usize,
 }
 
 impl<'a> Contracts<'a> {
@@ -61,8 +69,19 @@ impl<'a> Contracts<'a> {
         all = all.with_loops(set.loops.iter().map(|(_, l)| l));
         all.valid = set.valid.iter().map(|c| (c.instance.as_str(), c)).collect();
         all.objects = set.objects.iter().map(|(ty, r)| (ty.as_str(), &r[..])).collect();
+        all.shared = set.shared.iter().map(|(ty, s)| (ty.as_str(), s)).collect();
         all.unclear = set.unclear.iter().map(|(i, r)| (i.as_str(), r.as_str())).collect();
         all
+    }
+
+    /// The same when another one of the tasks that may call the function runs it.
+    pub fn acted_by(&self, acting: usize) -> Contracts<'a> {
+        Contracts { acting, ..self.clone() }
+    }
+
+    /// The task that runs a function with this contract, if it names any.
+    pub fn task<'c>(&self, contract: &'c Contract) -> Option<&'c str> {
+        contract.by.get(self.acting).map(String::as_str)
     }
 
     /// What a function is checked against.
@@ -158,6 +177,16 @@ fn widened(a: &BV, width: u32) -> BV {
     if a.get_size() == width { a.clone() } else { a.sign_ext(width - a.get_size()) }
 }
 
+/// The position that a number is counted from.
+fn position_in(n: &Number) -> Option<&Count> {
+    match n {
+        Number::Position(count) => Some(count),
+        Number::Add(a, b) => position_in(a).or_else(|| position_in(b)),
+        Number::Subtract(a, _) => position_in(a),
+        _ => None,
+    }
+}
+
 /// Whether it is clear from how it is written that a number is not negative.
 fn never_negative(n: &Number) -> bool {
     match n {
@@ -169,6 +198,7 @@ fn never_negative(n: &Number) -> bool {
         }
         Number::Divide(a, by) => never_negative(a) && by.sign() == Sign::Plus,
         Number::Sum { value, .. } => never_negative(value),
+        Number::Position(_) => true,
         Number::Unbounded(_) | Number::Subtract(..) | Number::Applied(_) | Number::Again(_) => {
             false
         }
@@ -343,6 +373,7 @@ impl<'a> Scope<'a> {
                     self.symbols.sum(&count, &general, depth, never_negative(value), &term)?;
                 Numeral::Unbounded(sum)
             }
+            Number::Position(count) => Numeral::Unbounded(self.position(count)?),
             Number::Applied(it) => {
                 Numeral::Unbounded(self.applied(it)?.as_int().expect("a number"))
             }
@@ -354,6 +385,77 @@ impl<'a> Scope<'a> {
 
     pub fn integer(&self, n: &Number) -> Encoded<Int> {
         Ok(self.number(n)?.unbounded())
+    }
+
+    /// An object that several tasks use, and where it is.
+    fn common(&self, of: &Object) -> Encoded<(Rc<Common>, pointer::Pointer)> {
+        let by = Nat::constant(64, &of.offset.into());
+        let place = self.value(&of.pointer)?.pointer().add(&by, self.symbols);
+        Ok((self.symbols.common(&place, &of.ty)?, place))
+    }
+
+    fn position(&self, count: &Count) -> Encoded<Int> {
+        let (common, place) = self.common(&count.of)?;
+        let memory = self.memory(count.when);
+        if let pointer::Base::Own(_) = common.base {
+            // Nobody else has used it yet, so nothing has started over.
+            let args = [Term::Ptr(place)];
+            let scope = Scope::new(self.symbols, &args).in_memory(memory, memory);
+            return scope.integer(&count.is.rest);
+        }
+        let known = memory.counts.get(&(common.id, count.index)).cloned();
+        Ok(known.unwrap_or_else(|| common.first(count.index)))
+    }
+
+    /// Where the byte with this number is in a ring of so many bytes. What the
+    /// code keeps says so, if it starts over with the ring or every other time.
+    /// The byte can also be so many after a position, up to a whole round.
+    pub fn place_in_ring(&self, first: &Number, size: &Int) -> Encoded<Int> {
+        let count = position_in(first).ok_or("a part of a ring that is not next to a position")?;
+        let (_, place) = self.common(&count.of)?;
+        let memory = self.memory(count.when);
+        let args = [Term::Ptr(place)];
+        let scope = Scope::new(self.symbols, &args).in_memory(memory, memory);
+        let (rest, every) = (scope.integer(&count.is.rest)?, scope.integer(&count.is.every)?);
+        let twice = rest.lt(size).ite(&rest, &(&rest - size));
+        let int = Sort::int();
+        let any = self
+            .symbols
+            .places
+            .get_or_init(|| FuncDecl::new(self.symbols.name("place"), &[&int, &int], &int));
+        let exact = matches!(first, Number::Position(_));
+        let first = &self.integer(first)?;
+        let any = any.apply(&[first, size]).as_int().expect("an integer");
+        // It is what is left after dividing the number by the size.
+        let inside = Bool::and(&[&any.ge(0), &any.lt(size)]);
+        self.symbols.learn(Bool::or(&[&size.le(0), &inside]));
+        let near = |rest: &Int| {
+            if exact {
+                return Ok::<_, String>(rest.clone());
+            }
+            let far = first - self.position(count)?;
+            let place = &(rest + &far);
+            let place = place.lt(size).ite(place, &(place - size));
+            Ok(Bool::and(&[&far.ge(0), &far.le(size)]).ite(&place, &any))
+        };
+        Ok(every.eq(size * 2).ite(&near(&twice)?, &every.eq(size).ite(&near(&rest)?, &any)))
+    }
+
+    /// Whether memory has these bytes of a stream.
+    fn part_is_there(&self, h: &Holds) -> Encoded<Bool> {
+        let (of, _) = self.common(&h.of)?;
+        let (place, size) = (self.value(&h.bytes.pointer)?, self.integer(&h.bytes.size)?);
+        let (from, to) = (self.integer(&h.from)?, self.integer(&h.to)?);
+        let first = h.ring.then(|| self.place_in_ring(&h.from, &size)).transpose()?;
+        let (from, to) = (&from, &to);
+        let part = Stretch { of, from: from.clone(), to: to.clone(), place: first, local: None };
+        let memory = self.memory(h.bytes.when);
+        let there = memory.has_part(place.pointer(), &size, part, self.symbols);
+        Ok(match h.ring {
+            // More would not be told apart.
+            true => Bool::and(&[&to.le(from + &size), &there]),
+            false => Bool::and(&[&size.eq(to - from), &there]),
+        })
     }
 
     /// The byte at a place of a sequence, and 0 outside of it.
@@ -477,6 +579,10 @@ impl<'a> Scope<'a> {
                 let (pointer, count) = (self.value(&bytes.pointer)?, self.integer(&bytes.size)?);
                 self.memory(bytes.when).readable(pointer.pointer(), &count, self.symbols)
             }
+            Truth::Writable(bytes) => {
+                let (pointer, count) = (self.value(&bytes.pointer)?, self.integer(&bytes.size)?);
+                self.memory(bytes.when).writable(pointer.pointer(), &count)
+            }
             Truth::Apart(a, b) => {
                 let (p, m) = (self.value(&a.pointer)?, self.integer(&a.size)?);
                 let (q, n) = (self.value(&b.pointer)?, self.integer(&b.size)?);
@@ -485,6 +591,7 @@ impl<'a> Scope<'a> {
                 let other = p.region().eq(q.region()).not();
                 Bool::or(&[&other, &m.le(0), &n.le(0), &(&x + &m).le(&y), &(&y + &n).le(&x)])
             }
+            Truth::Holds(h) => self.part_is_there(h)?,
             Truth::Applied(it) => self.applied(it)?.as_bool().expect("a truth value"),
             Truth::Again(args) => self.again(args)?.as_bool().expect("a truth value"),
         })
@@ -674,14 +781,14 @@ impl<'a> Given<'a> {
         }
     }
 
-    fn pointer(&self, v: &Expr) -> Computed<Pointer> {
+    pub fn pointer(&self, v: &Expr) -> Computed<Pointer> {
         match self.compute(v)? {
             Value::Ptr(pointer) => Ok(pointer),
             _ => unreachable!("resolved"),
         }
     }
 
-    fn count(&self, n: &Number) -> Computed<BigInt> {
+    pub fn count(&self, n: &Number) -> Computed<BigInt> {
         Ok(match n {
             Number::Constant(n) => n.clone(),
             Number::Of { signed: with_sign, value: v, .. } => match self.compute(v)? {
@@ -721,6 +828,7 @@ impl<'a> Given<'a> {
                 }
                 sum
             }
+            Number::Position(count) => self.position(count)?,
             Number::Applied(_) | Number::Again(_) => match self.applied(match n {
                 Number::Applied(it) => Ok((&it.of, &it.args)),
                 Number::Again(args) => Err(&**args),
@@ -730,6 +838,61 @@ impl<'a> Given<'a> {
                 _ => unreachable!("resolved"),
             },
         })
+    }
+
+    fn object(&self, of: &Object) -> Computed<Pointer> {
+        let mut pointer = self.pointer(&of.pointer)?;
+        pointer.offset = pointer.offset.wrapping_add(of.offset);
+        Ok(pointer)
+    }
+
+    fn position(&self, count: &Count) -> Computed<BigInt> {
+        let pointer = self.object(&count.of)?;
+        let store = self.store(count.when);
+        if let value::Base::Own(_) = pointer.base {
+            return Given::new(&[Value::Ptr(pointer)], store, store).count(&count.is.rest);
+        }
+        let ghost = store.ghost(&pointer, &count.of.ty);
+        Ok(ghost.ok_or("a position that is not known")?.counts[count.index].clone())
+    }
+
+    /// Whether memory has these bytes of a stream.
+    fn has_part(&self, h: &Holds) -> Computed<bool> {
+        let (size, from, to) =
+            (self.count(&h.bytes.size)?, self.count(&h.from)?, self.count(&h.to)?);
+        let many = &to - &from;
+        if if h.ring { many > size } else { many != size } {
+            return Ok(false);
+        }
+        if size.sign() != Sign::Plus {
+            return Ok(true);
+        }
+        // All of the memory has to be there, however little it holds.
+        let (of, pointer) = (self.object(&h.of)?, self.pointer(&h.bytes.pointer)?);
+        let store = self.store(h.bytes.when);
+        let there = |n| store.read(&pointer, n).is_some();
+        if !u64::try_from(&size).is_ok_and(there) {
+            return Ok(false);
+        }
+        if many.sign() != Sign::Plus {
+            return Ok(true);
+        }
+        let ghost = store.ghost(&of, &h.of.ty).ok_or("a stream that is not known")?;
+        let mut number = from.clone();
+        while number < to {
+            let left = self.left.get().checked_sub(1);
+            self.left.set(left.ok_or("too many bytes to compare")?);
+            let far = if h.ring { remainder(&number, &size) } else { &number - &from };
+            let at = u64::try_from(far + pointer.offset).ok();
+            let Some(at) = at else { return Ok(false) };
+            let place = Pointer { base: pointer.base.clone(), offset: at };
+            let wanted = ghost.stream.get(&number).ok_or("a byte of a stream that is not known")?;
+            if store.load(&place, &Type::Bv(8))? != Some(Value::bv(8, *wanted)) {
+                return Ok(false);
+            }
+            number += 1;
+        }
+        Ok(true)
     }
 
     fn given(&self, arg: &Argument) -> Computed<Value> {
@@ -861,6 +1024,15 @@ impl<'a> Given<'a> {
                 let count = u64::try_from(count).ok();
                 count.is_some_and(|n| self.store(bytes.when).is_written(&pointer, n))
             }
+            Truth::Writable(bytes) => {
+                let count = self.count(&bytes.size)?;
+                if count.sign() != Sign::Plus {
+                    return Ok(true);
+                }
+                let pointer = self.pointer(&bytes.pointer)?;
+                let count = u64::try_from(count).ok();
+                count.is_some_and(|n| self.store(bytes.when).read(&pointer, n).is_some())
+            }
             Truth::Apart(a, b) => {
                 let (m, n) = (self.count(&a.size)?, self.count(&b.size)?);
                 let (p, q) = (self.pointer(&a.pointer)?, self.pointer(&b.pointer)?);
@@ -870,6 +1042,7 @@ impl<'a> Given<'a> {
                     || m + p.offset <= q.offset.into()
                     || n + q.offset <= p.offset.into()
             }
+            Truth::Holds(h) => self.has_part(h)?,
             Truth::Applied(it) => self.applied(Ok((&it.of, &it.args)))? == Value::Bool(true),
             Truth::Again(args) => self.applied(Err(args))? == Value::Bool(true),
         })
@@ -915,12 +1088,18 @@ pub(crate) fn needs_whole<'a>(truths: impl IntoIterator<Item = &'a Truth>) -> bo
         visit(Part::Truth(t), &mut |part| {
             found |= matches!(
                 part,
-                Part::Truth(Truth::Readable(..) | Truth::Apart(..) | Truth::Applied(_))
-                    | Part::Value(Expr::Element(..) | Expr::Load(..) | Expr::Moved(..))
+                Part::Truth(
+                    Truth::Readable(..)
+                        | Truth::Writable(..)
+                        | Truth::Apart(..)
+                        | Truth::Holds(_)
+                        | Truth::Applied(_)
+                ) | Part::Value(Expr::Element(..) | Expr::Load(..) | Expr::Moved(..))
                     | Part::Number(
                         Number::Divide(..)
                             | Number::Remainder(..)
                             | Number::Sum { .. }
+                            | Number::Position(_)
                             | Number::Applied(_)
                     )
             );
@@ -977,12 +1156,21 @@ fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
             Truth::And(a, b) | Truth::Or(a, b) => vec![Part::Truth(a), Part::Truth(b)],
             Truth::Same(a, b) => vec![Part::Value(a), Part::Value(b)],
             Truth::Compare(_, a, b) => vec![Part::Number(a), Part::Number(b)],
-            Truth::Readable(b) => vec![Part::Value(&b.pointer), Part::Number(&b.size)],
+            Truth::Readable(b) | Truth::Writable(b) => {
+                vec![Part::Value(&b.pointer), Part::Number(&b.size)]
+            }
             Truth::Apart(a, b) => vec![
                 Part::Value(&a.pointer),
                 Part::Number(&a.size),
                 Part::Value(&b.pointer),
                 Part::Number(&b.size),
+            ],
+            Truth::Holds(h) => vec![
+                Part::Value(&h.bytes.pointer),
+                Part::Number(&h.bytes.size),
+                Part::Value(&h.of.pointer),
+                Part::Number(&h.from),
+                Part::Number(&h.to),
             ],
             Truth::Applied(it) => given(&it.args).chain(definition(&it.of)).collect(),
             Truth::Again(args) => given(args).collect(),
@@ -1009,11 +1197,26 @@ fn visit<'a>(part: Part<'a>, see: &mut dyn FnMut(Part<'a>)) {
             Number::Divide(a, _) | Number::Remainder(a, _) => vec![Part::Number(a)],
             Number::If(c, a, b) => vec![Part::Truth(c), Part::Number(a), Part::Number(b)],
             Number::Sum { count, value, .. } => vec![Part::Number(count), Part::Number(value)],
+            Number::Position(p) => vec![Part::Value(&p.of.pointer)],
             Number::Applied(it) => given(&it.args).chain(definition(&it.of)).collect(),
             Number::Again(args) => given(args).collect(),
         },
     };
     inside.into_iter().for_each(|part| visit(part, see));
+}
+
+/// The bytes that a function relies on having been written.
+pub(crate) fn reads(c: &Contract) -> Vec<&Bytes> {
+    let mut found = vec![];
+    let rules = c.given.iter().map(|r| &r.truth);
+    for t in rules.chain(c.requires.iter().map(|(_, t)| t)) {
+        visit(Part::Truth(t), &mut |part| match part {
+            Part::Truth(Truth::Readable(bytes)) => found.push(&**bytes),
+            Part::Truth(Truth::Holds(h)) if !h.ring => found.push(&h.bytes),
+            _ => {}
+        });
+    }
+    found
 }
 
 /// In how many places a definition uses itself.

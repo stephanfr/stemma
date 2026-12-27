@@ -145,3 +145,38 @@ fn what_a_reference_refers_to_counts() {
     let key = |code: &str| key_of(code, chapter, "fixed.valid", &options);
     assert_ne!(key(code), key(&other));
 }
+
+#[test]
+fn how_several_tasks_use_an_object_counts() {
+    let code = include_str!("../../../tests/core/shared.core");
+    let chapter = include_str!("../../../tests/core/shared.md");
+    let options = Options::default();
+    let changes = |from: &str, to: &str, instance: &str| {
+        let other = chapter.replace(from, to);
+        assert_ne!(other, chapter, "nothing was replaced");
+        key_of(code, &other, instance, &options) != key_of(code, chapter, instance, &options)
+    };
+    let guest = "guest changes state where uint32(state) >= uint32(old state)";
+    let any = "guest changes state";
+    let end = "  reader changes first\n";
+    for (from, to, yes, no) in [
+        (guest, any, "fixed.watch", "fixed.take"),
+        (end, "  reader changes first\n  reader changes next\n", "fixed.take", "fixed.watch"),
+        ("holds data[start .. end]", "holds data[end .. end]", "fixed.full", "fixed.watch"),
+    ] {
+        assert!(changes(from, to, yes), "{to}");
+        assert!(!changes(from, to, no), "{to}");
+    }
+}
+
+/// A type without any rule is needed too, to know the tasks.
+#[test]
+fn a_type_with_tasks_is_needed() {
+    let package = stemma_core::read_text(include_str!("../../../tests/core/shared.core")).unwrap();
+    let parts = chapter::read(include_str!("../../../tests/core/shared.md")).unwrap();
+    let items: Vec<_> = chapter::items(&parts).map(|i| ((), i.clone())).collect();
+    let set = Set::new(&items, &package).unwrap();
+    let program = package.programs.iter().find(|p| p.instance == "fixed.watch").unwrap();
+    let needed = key::program(&package, program, &Contracts::of(&set), &Options::default()).1;
+    assert!(needed.types.contains("Gate"), "{needed:?}");
+}

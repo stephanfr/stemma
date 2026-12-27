@@ -17,6 +17,7 @@ pub mod places;
 mod pointer;
 mod recursive;
 mod relevant;
+mod shared;
 mod store;
 mod symbols;
 pub mod value;

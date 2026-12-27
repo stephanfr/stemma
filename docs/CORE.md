@@ -168,7 +168,7 @@ A load outside a live region gives an arbitrary value, and such a store changes 
 
 Pointer parameters may alias unless a contract says otherwise. If two of them lead to the same bytes, what is written through one is read through the other.
 
-The engine does not support everything that the format can say. A function is *unsupported* if a loop in it writes to memory that it was given, if it copies a number of bytes that is not constant, or if it copies from one of several places.
+The engine does not support everything that the format can say. A function is *unsupported* if the place at which a loop in it writes to given memory changes from round to round, or if it copies a number of bytes that is not constant to memory of its own.
 
 ### Atomic operations
 
@@ -190,9 +190,14 @@ An atomic operation is a moment at which other tasks may have run:
 - Memory that the function was given, and global variables, then hold unknown values. Constants stay, regions stay live, and what was written stays written.
 - Memory that the program allocated itself stays as it was.
 - The same happens at a call of a function with a proved contract, if its code can get to an atomic operation. An assumed contract is taken at its word.
-- So a result can depend on what the others do. If a check fails only because of them, it is *unknown* and not *refuted*, since nothing says yet what they do.
+- So a result can depend on what the others do. If a check fails only because of them, it is *unknown* and not *refuted*, unless a type says what they may do.
 
-Between two such moments, the engine takes it that no other task changes what the function uses. That is right only if there is no data race. **Nothing proves this yet**: a proof about a function that shares memory rests on it.
+Between two such moments, the engine takes it that no other task changes what the function uses. That is right only if there is no data race.
+
+- For a type with `tasks` in its rules, the engine proves this. At an atomic operation, the others may then only do what the rules allow, and the rules hold again afterwards. See *Objects that several tasks use* in `docs/SPEC.md`.
+- For any other memory, **nothing proves it**: a proof about a function that shares such memory rests on it.
+
+In both cases it is taken on trust that hardware and compiler keep sequential consistency where there is no data race.
 
 ### References
 
@@ -302,7 +307,7 @@ The text form shown above holds everything the binary form does, and tests are w
 - The address of a constant is a region of its own with the constant's bytes. That a program changes a constant through a cast is not noticed there. Other global variables are gaps.
 - Clang makes the elements of an array in a loop that is not in the source. If it runs a constant number of times, it is written out.
 - An atomic operation is checked like a read or write, and the read that an exchange or comparison makes counts too. Gaps are fences, volatile ones, comparisons that may fail for no reason (*weak*), comparisons of pointers, and any change other than an exchange, adding, or setting bits.
-- Copying an object asserts that the source and the target are the same or have no bytes in common.
+- Copying an object asserts that the source and the target are the same or have no bytes in common. If the number of bytes is not constant, nothing is asserted for 0 bytes, since such a copy does nothing according to LLVM.
 - The captures of a lambda are the fields of its class, named after what they capture.
 - A loop made with `goto` is a gap. Every other loop gets the ID of its statement.
 - A function that two files compile differently, that is weak, or that is marked `no_sanitize` is a gap.

@@ -517,8 +517,8 @@ mod tests {
             gaps.dedup();
             writeln!(text, "gaps {gaps:?}").unwrap();
             let Some(p) = found else { continue };
-            tried(&mut text, package, contracts, p);
             text += &canonical(package, p);
+            tried(&mut text, package, contracts, p);
             for block in &p.blocks {
                 let id = block.loop_id.as_deref();
                 if let Some(l) = id.and_then(|id| contracts.loops.get(&(name, id))) {
@@ -582,7 +582,7 @@ mod tests {
             std::fs::read_to_string(path).unwrap()
         };
         let mut count = 0;
-        for name in ["contracts", "loops", "objects"] {
+        for name in ["contracts", "loops", "objects", "shared"] {
             let package = stemma_core::read_text(&read(&format!("{name}.core"))).unwrap();
             let chapter = read(&format!("{name}.md"));
             let formal = stemma_spec::chapter::read(&chapter).unwrap().into_iter();

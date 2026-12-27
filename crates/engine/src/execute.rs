@@ -3,6 +3,7 @@
 //! are in `loops.rs`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use stemma_core::Op;
 use stemma_core::ast::*;
@@ -15,8 +16,10 @@ use crate::contract::{Contracts, Scope, valid_contents, valid_place};
 use crate::encode::{self, Term};
 use crate::interpret::{Site, changed, payload, promise, statement_name};
 use crate::loops::Learned;
-use crate::memory::{Cell, Memory, Own, certain, never};
+use crate::memory::{Cell, Memory, Own, Within, certain, never};
 use crate::pointer::{Base, Pointer, Way};
+use crate::shared::{Tracked, Use, Who};
+
 use crate::symbols::Symbols;
 use crate::whole::Nat;
 use stemma_solver::{Answer, Query};
@@ -85,6 +88,21 @@ pub enum What {
     },
     /// The function does what this case of its contract says. Counted from 0.
     Case(usize),
+    /// An atomic operation changes an object of this type only as the type
+    /// allows the task that calls the function.
+    Step(String),
+    /// After each such change, the object still keeps a rule of its type.
+    /// Counted from 0.
+    Stays {
+        ty: String,
+        rule: usize,
+    },
+    /// What the function reads or writes without an atomic operation has nothing
+    /// to do with what other tasks may do to an object of this type.
+    Race(String),
+    /// Bytes of the stream that were at their places in the ring of an object of
+    /// this type are still there, unless their places were given up.
+    Held(String),
 }
 
 /// What a value is that nothing determines.
@@ -196,6 +214,10 @@ pub struct Execution<'a> {
     pub(crate) branches: Vec<Branch>,
     /// All programs that were looked at.
     pub(crate) inlined: BTreeSet<&'a str>,
+    /// The objects that other tasks use as well.
+    pub(crate) tracked: Vec<Rc<Tracked<'a>>>,
+    /// The task that the function belongs to, if its contract says so.
+    pub(crate) by: Option<String>,
 }
 
 /// To go back to an earlier point.
@@ -302,6 +324,8 @@ impl<'a> Execution<'a> {
             wary: false,
             branches: vec![],
             inlined: BTreeSet::new(),
+            tracked: vec![],
+            by: None,
         }
     }
 
@@ -456,6 +480,13 @@ impl<'a> Execution<'a> {
                 }
                 StatementKind::Load { target, ty, pointer } => {
                     let pointer = eval(&state, pointer)?;
+                    if !self.tracked.is_empty() {
+                        let size = crate::memory::size_of(ty, symbols).map_err(at)?;
+                        let these = (pointer.pointer(), &Int::from_u64(size));
+                        let here = (program.instance.as_str(), source);
+                        self.no_race(these, Use::Read, &state.when, &state.memory, here, &[])
+                            .map_err(at)?;
+                    }
                     let value = match self.wary && pointer.pointer().is_given() {
                         true => Term::fresh("shared", ty, symbols).map_err(at)?,
                         false => self.load(&state, pointer.pointer(), ty).map_err(at)?,
@@ -465,6 +496,13 @@ impl<'a> Execution<'a> {
                 StatementKind::Store { ty, pointer, value } => {
                     let (pointer, value) = (eval(&state, pointer)?, eval(&state, value)?);
                     let pointer = pointer.pointer();
+                    if !self.tracked.is_empty() {
+                        let size = crate::memory::size_of(ty, symbols).map_err(at)?;
+                        let these = (pointer, &Int::from_u64(size));
+                        let here = (program.instance.as_str(), source);
+                        self.no_race(these, Use::Write, &state.when, &state.memory, here, &[])
+                            .map_err(at)?;
+                    }
                     let when = state.when.clone();
                     let surely = |b: &Bool| self.knows(&when, b);
                     let stored = state.memory.store(pointer, ty, &value, symbols, &surely);
@@ -487,7 +525,10 @@ impl<'a> Execution<'a> {
                     let pointer = pointer.pointer();
                     let args = a.args.iter().map(|e| eval(&state, e)).collect::<Run<Vec<_>>>()?;
                     // Whatever others did in the meantime is seen from here on.
-                    if pointer.is_given() {
+                    let size = crate::memory::size_of(&a.ty, symbols).map_err(at)?;
+                    let object = self.about_shared(pointer, size, &state.when, &mut state.memory);
+                    let object = object.map_err(at)?;
+                    if object.is_none() && pointer.is_given() {
                         state.memory.others_run(symbols);
                     }
                     let old = match a.action {
@@ -513,9 +554,18 @@ impl<'a> Execution<'a> {
                     };
                     if let Some(new) = new {
                         let when = state.when.clone();
-                        let surely = |b: &Bool| self.knows(&when, b);
+                        let before = object.is_some().then(|| state.memory.clone());
+                        let surely = |b: &Bool| object.is_some() || self.knows(&when, b);
                         let stored = state.memory.store(pointer, &a.ty, &new, symbols, &surely);
                         stored.map_err(at)?;
+                        if let (Some((t, place)), Some(before)) = (&object, before) {
+                            let there = before.load(pointer, &a.ty, symbols).map_err(at)?.value;
+                            let here = (program.instance.as_str(), source);
+                            let of = (&**t, *place, size);
+                            let memory = &mut state.memory;
+                            self.has_changed(of, (&there, &new), &before, &when, memory, here)
+                                .map_err(at)?;
+                        }
                         self.keeps_to_itself(&state.memory).map_err(at)?;
                     }
                     if let (Some(target), Some(old)) = (&a.target, old) {
@@ -543,14 +593,35 @@ impl<'a> Execution<'a> {
                         return Err(at("byte memory".into()));
                     };
                     let when = state.when.clone();
+                    if !self.tracked.is_empty() {
+                        let here = (program.instance.as_str(), statement.source);
+                        for (pointer, how) in [(&from, Use::Read), (&to, Use::Write)] {
+                            let these = (pointer.pointer(), &count.value);
+                            self.no_race(these, how, &when, &state.memory, here, &[])
+                                .map_err(at)?;
+                        }
+                    }
                     let surely = |b: &Bool| self.knows(&when, b);
                     // Each copy may find something else there.
                     let there = match self.wary && from.pointer().is_given() {
                         true => symbols.anything(&count).map_err(at)?,
                         false => from.pointer().clone(),
                     };
-                    let copied = state.memory.copy(to.pointer(), &there, &count, symbols, &surely);
-                    copied.map_err(at)?;
+                    let to = to.pointer();
+                    if count.known.is_none() && !self.wary {
+                        let count = &count.value;
+                        let (from, into) =
+                            (self.ranges(&there, count, &when), self.ranges(to, count, &when));
+                        let from = (&there, &from[..]);
+                        let copied = state.memory.copy_some(to, from, count, symbols, &surely);
+                        copied.map_err(at)?;
+                        if let [(region, (start, size))] = &into[..] {
+                            state.memory.all_among(region, start, size);
+                        }
+                    } else {
+                        let copied = state.memory.copy(to, &there, &count, symbols, &surely);
+                        copied.map_err(at)?;
+                    }
                     self.keeps_to_itself(&state.memory).map_err(at)?;
                 }
                 StatementKind::Fill { destination, byte, count } => {
@@ -560,6 +631,12 @@ impl<'a> Execution<'a> {
                         return Err(at("byte memory".into()));
                     };
                     let when = state.when.clone();
+                    if !self.tracked.is_empty() {
+                        let these = (to.pointer(), &count.value);
+                        let here = (program.instance.as_str(), source);
+                        self.no_race(these, Use::Write, &when, &state.memory, here, &[])
+                            .map_err(at)?;
+                    }
                     let surely = |b: &Bool| self.knows(&when, b);
                     let filled = state.memory.fill(to.pointer(), &byte, &count, symbols, &surely);
                     filled.map_err(at)?;
@@ -796,7 +873,40 @@ impl<'a> Execution<'a> {
         matches!(Query::new(all).ask(self.options.limits), Answer::Unsatisfiable)
     }
 
-    fn oblige(&mut self, when: &Bool, holds: &Bool, what: What, (instance, source): (&str, u32)) {
+    /// What is known to be around so many bytes at a place, by region: one of
+    /// the ranges that something is claimed about.
+    fn ranges(&self, pointer: &Pointer, count: &Int, when: &Bool) -> Vec<Within> {
+        let mut found = vec![];
+        for way in &pointer.ways {
+            let Base::Given(region) = &way.base else { continue };
+            let from = &way.offset.value;
+            let around = |(start, size): &(Int, Int)| {
+                let inside = [from.ge(start), (from + count).le(start + size)];
+                let inside = Bool::or(&[&count.le(0), &Bool::and(&inside)]);
+                self.is_sure(&Bool::and(&[when, &way.when]), &inside)
+            };
+            if let Some(range) = region.ranges().into_iter().find(around) {
+                found.push((region.clone(), range));
+            }
+        }
+        found
+    }
+
+    /// Whether the solver can soon tell that this always holds here.
+    pub(crate) fn is_sure(&self, when: &Bool, condition: &Bool) -> bool {
+        let wrong = condition.not();
+        let general = self.symbols.facts();
+        let all = general.iter().chain(&self.facts).chain([when, &wrong]);
+        self.knows(when, condition) || self.refuted(all, 1000)
+    }
+
+    pub(crate) fn oblige(
+        &mut self,
+        when: &Bool,
+        holds: &Bool,
+        what: What,
+        (instance, source): (&str, u32),
+    ) {
         if certain(holds) {
             return;
         }
@@ -884,13 +994,57 @@ impl<'a> Execution<'a> {
             self.facts.push(when.implies(&met));
         }
 
+        let common = self.given_to(contract, &args)?;
+        if !contract.by.is_empty() && !self.by.as_ref().is_some_and(|by| contract.by.contains(by)) {
+            let (tasks, by) = match &contract.by[..] {
+                [one] => ("task", format!("`{one}`")),
+                all => ("tasks", format!("`{}`", all.join("` and `"))),
+            };
+            return Err(format!(
+                "a call of {}, which only the {tasks} {by} may call",
+                contract.function
+            ));
+        }
+        if !self.tracked.is_empty() {
+            // What the callee does to the objects that it is given is proved
+            // there, and nobody there knows of the others.
+            for (p, arg) in contract.params.iter().zip(&args) {
+                if let Some(Refers { ty, what: Referred::Object }) = &p.refers {
+                    let size = Int::from_u64(ty.size(symbols.package).ok_or("no size")?);
+                    let these = (arg.pointer(), &size);
+                    self.no_race(these, Use::Read, when, &before, here, &common)?;
+                }
+            }
+            for bytes in crate::contract::reads(contract) {
+                let (pointer, count) = (scope.value(&bytes.pointer)?, scope.integer(&bytes.size)?);
+                let these = (pointer.pointer(), &count);
+                self.no_race(these, Use::Read, when, &before, here, &common)?;
+            }
+            for (place, ty) in changed(contract) {
+                let size = Int::from_u64(ty.size(symbols.package).ok_or("no size")?);
+                let place = scope.value(&place)?;
+                let these = (place.pointer(), &size);
+                self.no_race(these, Use::Write, when, &before, here, &common)?;
+            }
+        }
+
         // Whatever the callee can change is now unknown.
         let owns = before.reached(args.iter().flat_map(pointers).collect());
         let mut after = before.clone();
         // An assumed contract also says that nobody else changes the rest.
-        if contract.assumed.is_none() && may_wait(symbols.package, self.contracts, callee) {
+        if contract.assumed.is_none()
+            && contract.by.is_empty()
+            && may_wait(symbols.package, self.contracts, callee)
+        {
+            if !self.tracked.is_empty() {
+                return Err(format!(
+                    "a call of {}, which uses atomic operations, but no contract says `by` which                      task",
+                    contract.function
+                ));
+            }
             after.others_run(symbols);
         }
+        let mut touched = vec![];
         for (n, (place, ty)) in changed(contract).into_iter().enumerate() {
             let size = ty.size(symbols.package).ok_or("a change of something without a size")?;
             let contents = symbols.contents("changed", size, owns.clone());
@@ -903,10 +1057,42 @@ impl<'a> Execution<'a> {
                 value: Term::Ptr(pointer),
                 when: when.clone(),
             });
-            let cell = Cell::kept(size, contents, start, None);
             let place = scope.value(&place)?;
+            // Objects that others use too only change as their types say.
+            let mut cells = vec![];
+            let mut done = 0;
+            for (t, at) in self.within(place.pointer(), size)? {
+                cells.push((done, at - done));
+                done = at + t.size;
+                touched.push((t, at, contents.clone()));
+            }
+            cells.push((done, size - done));
+            let cells: Vec<(u64, Cell)> = cells
+                .into_iter()
+                .filter(|(_, size)| *size > 0)
+                .map(|(at, size)| {
+                    (at, Cell::kept(size, contents.clone(), start.plus(&at.into()), None))
+                })
+                .collect();
             // It is a part of a valid object.
-            after.put(place.pointer(), &[(0, cell)], size, symbols, &|_| true)?;
+            after.put(place.pointer(), &cells, size, symbols, &|_| true)?;
+        }
+        if !touched.is_empty() && contract.by.is_empty() {
+            return Err(format!(
+                "a call of {}, which changes an object that several tasks use, but no contract \
+                 says `by` which task",
+                contract.function
+            ));
+        }
+        if !contract.by.is_empty() {
+            for t in self.tracked.clone().iter().filter(|t| common.contains(&t.common.id)) {
+                let own = touched.iter().find(|(o, ..)| Rc::ptr_eq(o, t));
+                let who = if own.is_some() { Who::Anyone } else { Who::Others };
+                self.others(t, who, when, &mut after)?;
+                if let Some((_, at, contents)) = own {
+                    self.same_fields(t, *at, contents, &after)?;
+                }
+            }
         }
         let result = Term::fresh_or_own("result", &contract.returns, &owns, symbols)?;
         let mut scope = Scope::new(symbols, &args).in_memory(&before, &after);

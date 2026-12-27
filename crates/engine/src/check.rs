@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stemma_core::ast::*;
 use stemma_solver::z3::Model;
-use stemma_solver::z3::ast::{Ast, Bool};
+use stemma_solver::z3::ast::{Ast, Bool, Int};
 use stemma_solver::{Answer, Limits, Query};
 use stemma_spec::checked::{self, Contract};
 
@@ -20,6 +20,8 @@ use crate::memory::{Memory, certain, never};
 use crate::pieces::pieces;
 use crate::pointer::Base;
 use crate::recursive::ends;
+use crate::relevant::MANY;
+use crate::shared::Who;
 use crate::symbols::Symbols;
 use crate::value::Value;
 
@@ -191,8 +193,39 @@ pub(crate) fn whole(package: &Package, program: &Program, contracts: &Contracts)
 }
 
 /// Checks one program, and that it keeps its contract if there is one. Nothing
-/// about the inputs is assumed but what the contract requires.
+/// about the inputs is assumed but what the contract requires. If several tasks
+/// may call it, this has to hold for each of them.
 pub fn check<'a>(
+    package: &'a Package,
+    program: &'a Program,
+    contracts: &'a Contracts<'a>,
+    options: &'a Options,
+) -> Report {
+    let tasks = contracts.about(&program.instance).map_or(1, |c| c.by.len().max(1));
+    let mut all = check_as(package, program, contracts, options);
+    for acting in 1..tasks {
+        if all.verdict != Verdict::Proved {
+            break;
+        }
+        let one = check_as(package, program, &contracts.acted_by(acting), options);
+        let new = |a: &(AssumeReason, String, u32)| !all.assumptions.contains(a);
+        let assumptions: Vec<_> = one.assumptions.into_iter().filter(new).collect();
+        all.assumptions.extend(assumptions);
+        all.relies_on.extend(one.relies_on);
+        all.relies_on.sort_unstable();
+        all.relies_on.dedup();
+        if one.verdict == Verdict::Proved {
+            all.findings.extend(one.findings);
+        } else {
+            all.findings = one.findings;
+        }
+        (all.verdict, all.unsupported) = (one.verdict, one.unsupported);
+    }
+    all
+}
+
+/// The same for one of the tasks.
+fn check_as<'a>(
     package: &'a Package,
     program: &'a Program,
     contracts: &'a Contracts<'a>,
@@ -371,6 +404,9 @@ enum Answered {
     Unknown(String),
 }
 
+/// How long a short try takes at most.
+const SHORT: Duration = Duration::from_secs(2);
+
 /// With how many steps from a question to the facts it is asked first.
 pub(crate) const NEAR: [usize; 2] = [1, 2];
 
@@ -403,7 +439,9 @@ impl Attempt<'_> {
         };
         let end = (start..start + GROUP).take_while(next).last().map_or(start + 1, |n| n + 1);
         let open: Vec<usize> = (start..end).filter(|n| !settled[*n]).collect();
-        if open.len() > 1 {
+        // Rules are easier one by one.
+        let rules = matches!(first.what, What::Stays { .. });
+        if open.len() > 1 && !rules {
             let fails = open.iter().map(|n| encode::all(&self.questions[*n].more));
             let together = Question {
                 what: first.what.clone(),
@@ -413,6 +451,10 @@ impl Attempt<'_> {
                 learned: self.questions[end - 1].learned,
                 more: vec![encode::any(&fails.collect::<Vec<_>>())],
             };
+            // Each by itself can be much easier.
+            let time = options.limits.time.min(Duration::from_millis(1000));
+            let limits = Limits { time, ..options.limits };
+            let options = &Options { limits, ..options.clone() };
             if let Answered::No = self.ask(&together, &[], options) {
                 open.into_iter().for_each(|n| settled[n] = true);
             }
@@ -426,13 +468,30 @@ impl Attempt<'_> {
         let own = &self.execution.facts[..question.facts];
         // Whatever is left out can only keep something from being proved.
         let all: Vec<Bool> = own.iter().chain(facts).cloned().collect();
+        let easy: Vec<Bool> = all.into_iter().filter(|f| !symbols.spells(f)).collect();
+        let claims = symbols.names.truths(question.more.iter().chain(small));
+        let said = question.more.iter().chain(small);
+        if symbols.settled.get()
+            && !symbols.are_doubted(&claims)
+            && let Some(fewer) = symbols.names.plain(&easy, said)
+            && let Answered::No = self.ask_with(&fewer, &[], question, small, options)
+        {
+            return Answered::No;
+        }
+        let easy: Vec<Bool> = easy.into_iter().filter(|f| !symbols.is_beside(f, &claims)).collect();
         for steps in NEAR {
             let said = question.more.iter().chain(small);
-            if let Some(fewer) = symbols.names.choose(&all, said, steps)
+            if let Some(fewer) = symbols.names.choose(&easy, said, steps)
                 && let Answered::No = self.ask_with(&fewer, &[], question, small, options)
             {
                 return Answered::No;
             }
+        }
+        if easy.len() < MANY
+            && easy.len() < own.len() + facts.len()
+            && let Answered::No = self.ask_with(&easy, &[], question, small, options)
+        {
+            return Answered::No;
         }
         let said = own.iter().chain(&question.more).chain(small);
         if let Some(fewer) = symbols.names.choose(facts, said, usize::MAX)
@@ -446,22 +505,48 @@ impl Attempt<'_> {
     /// The same for a promise that may be long. If it is too hard as a whole, it
     /// is proved part by part.
     fn ask_parts(&self, question: &Question, options: &Options) -> Answered {
+        // Each part of a rule is easier, since fewer facts are about it.
+        let first = matches!(question.what, What::Stays { .. });
+        if first && let Some(answered) = self.ask_pieces(question, options) {
+            return answered;
+        }
         let whole = self.ask(question, &[], options);
         let Answered::Unknown(_) = whole else { return whole };
         if !matches!(question.what, What::Case(_)) {
             return whole;
         }
         // Without parts there is nothing more to try, and it stays open.
-        let Some(parts) = pieces(&question.more) else { return whole };
-        for more in parts {
+        self.ask_pieces(question, options).unwrap_or(whole)
+    }
+
+    fn ask_pieces(&self, question: &Question, options: &Options) -> Option<Answered> {
+        for more in pieces(&question.more)? {
             let part = Question { more, ..question.clone() };
             match self.ask(&part, &[], options) {
                 Answered::No => {}
                 // What breaks a part breaks the whole.
-                other => return other,
+                other => return Some(other),
             }
         }
-        Answered::No
+        Some(Answered::No)
+    }
+
+    /// What Z3 says. Where several tasks use an object, the same question can
+    /// take a second or forever, by chance, and be easy in another setup. So
+    /// one gets a short try, the other half of the time, and then the first one
+    /// all of it.
+    fn answer(&self, query: &Query, limits: Limits) -> Answer {
+        if limits.time > 2 * SHORT && !self.execution.tracked.is_empty() {
+            let short = Limits { time: SHORT / 2, ..limits };
+            let answer = Query::new(&query.assertions()).ask(short);
+            let Answer::Unknown(_) = answer else { return answer };
+            // Its examples are often too strange to be run.
+            let answer = query.ask_generally(Limits { time: limits.time / 2, ..limits });
+            if let Answer::Unsatisfiable = answer {
+                return answer;
+            }
+        }
+        query.ask(limits)
     }
 
     fn ask_with(
@@ -472,8 +557,13 @@ impl Attempt<'_> {
         small: &[Bool],
         options: &Options,
     ) -> Answered {
-        let query = Query::new(facts.iter().chain(own).chain(&question.more).chain(small));
-        let answer = query.ask(options.limits);
+        // That others do nothing is only for examples. It is one of the things
+        // that they may do, so nothing is lost without it.
+        let symbols = self.execution.symbols;
+        let loud = (small.is_empty() && symbols.shared.get()).then(|| symbols.quiet.not());
+        let all = facts.iter().chain(own).chain(&question.more).chain(small).chain(&loud);
+        let query = Query::new(all);
+        let answer = self.answer(&query, options.limits);
         if options.cross_check && !matches!(answer, Answer::Unknown(_)) {
             let satisfiable = matches!(answer, Answer::Satisfiable(_));
             match query.ask_cvc5(options.limits) {
@@ -513,8 +603,9 @@ impl<'a> Task<'a> {
         let cannot =
             |reason| Unsupported { reason, instance: self.program.instance.clone(), source: None };
         let mut execution = Execution::new(symbols, self.contracts, self.options, loops);
-        let Arguments { terms: args, memory } = inputs(symbols, self.program)?;
+        let Arguments { terms: args, mut memory } = inputs(symbols, self.program)?;
         execution.made = memory.own.len();
+        execution.track(self.contract, &args, &mut memory).map_err(cannot)?;
         let scope = Scope::new(symbols, &args).in_memory(&memory, &memory);
         let given = self.contract.iter().flat_map(|c| &c.given).map(|r| &r.truth);
         let required = self.contract.iter().flat_map(|c| &c.requires).map(|(_, t)| t);
@@ -524,7 +615,17 @@ impl<'a> Task<'a> {
         symbols.separate(&execution.facts, self.options.limits, self.options.cross_check);
         symbols.limit(&execution.facts, self.options.limits, self.options.cross_check);
         let always = Bool::from_bool(true);
-        let exits = execution.run(self.program, args.clone(), always, memory.clone())?;
+        execution.are_apart().map_err(cannot)?;
+        let mut exits = execution.run(self.program, args.clone(), always, memory.clone())?;
+        // What it promises has to be true whenever the caller goes on.
+        for t in execution.tracked.clone().iter().filter(|t| t.task.is_some()) {
+            if let Some((when, _, after)) = &mut exits.returned {
+                execution.others(t, Who::Others, when, after).map_err(cannot)?;
+            }
+            for r in &mut exits.raised {
+                execution.others(t, Who::Others, &r.when, &mut r.memory).map_err(cannot)?;
+            }
+        }
 
         let obligations = execution.obligations.iter().map(|o| Question {
             what: o.what.clone(),
@@ -587,12 +688,22 @@ impl<'a> Task<'a> {
                 let ends = ends.chain(exits.raised.iter().map(|r| (&r.when, &r.memory)));
                 let mut bad = vec![];
                 for (when, after) in ends {
-                    for change in self.wrongly_changed(contract, &scope, after).map_err(cannot)? {
+                    let changes = self.wrongly_changed(contract, &scope, after, &execution);
+                    for change in changes.map_err(cannot)? {
                         bad.push(Bool::and(&[when, &change]));
                     }
                 }
                 if !bad.is_empty() {
                     ask(What::Changes, vec![encode::any(&bad)]);
+                }
+                for t in &execution.tracked {
+                    let ends = exits.returned.iter().map(|(when, _, after)| (when, after));
+                    let ends = ends.chain(exits.raised.iter().map(|r| (&r.when, &r.memory)));
+                    for (when, after) in ends {
+                        if let Some(lost) = execution.loses(t, &memory, after).map_err(cannot)? {
+                            ask(What::Held(t.common.ty.clone()), vec![when.clone(), lost]);
+                        }
+                    }
                 }
             }
         }
@@ -606,35 +717,45 @@ impl<'a> Task<'a> {
         contract: &Contract,
         scope: &Scope,
         after: &Memory,
+        execution: &Execution,
     ) -> Encoded<Vec<Bool>> {
         let symbols = scope.symbols;
         let mut allowed = vec![];
         for (place, ty) in changed(contract) {
             let size = ty.size(self.package).ok_or("a change of something without a size")?;
-            allowed.push((scope.value(&place)?, size));
+            allowed.push((scope.value(&place)?, Int::from_u64(size)));
+        }
+        // The bytes in a ring belong to the object.
+        for (t, _) in allowed
+            .iter()
+            .filter_map(|(place, size)| execution.within(place.pointer(), size.as_u64()?).ok())
+            .flatten()
+            .collect::<Vec<_>>()
+        {
+            allowed.extend(execution.ring_of(&t, scope.before)?);
         }
         let mut bad = vec![];
         let mut next = &after.log;
         while let Some(write) = next {
             next = &write.earlier;
-            if write.is_by_others() {
+            if write.whose.foreign {
                 continue;
             }
-            let end = &write.offset.value + write.cell.bytes;
+            let end = &write.offset.value + write.size();
             let mut inside = vec![];
             for (place, size) in &allowed {
                 for way in &place.pointer().ways {
                     let Base::Given(region) = &way.base else { continue };
                     let far =
                         way.offset.distance(&write.offset).and_then(|n| u64::try_from(n).ok());
-                    let within = match far {
-                        Some(far) => {
-                            let end = far.checked_add(write.cell.bytes);
-                            Bool::from_bool(end.is_some_and(|end| end <= *size))
+                    let within = match (far, write.bytes(), size.as_u64()) {
+                        (Some(far), Some(bytes), Some(size)) => {
+                            let end = far.checked_add(bytes);
+                            Bool::from_bool(end.is_some_and(|end| end <= size))
                         }
-                        None => Bool::and(&[
+                        _ => Bool::and(&[
                             write.offset.value.ge(&way.offset.value),
-                            end.le(&way.offset.value + *size),
+                            end.le(&way.offset.value + size),
                         ]),
                     };
                     let mut all = vec![way.when.clone(), within];
@@ -664,7 +785,7 @@ impl<'a> Task<'a> {
                             let way = &place.pointer().ways[0];
                             let from =
                                 way.offset.known.as_ref().and_then(|n| u64::try_from(n).ok());
-                            let end = from.map(|from| from + size);
+                            let end = from.zip(size.as_u64()).map(|(from, size)| from + size);
                             way.base == Base::Own(*n)
                                 && from.is_some_and(|from| from <= *at)
                                 && end.is_some_and(|end| at + cell.bytes <= end)
@@ -693,10 +814,10 @@ impl<'a> Task<'a> {
         symbols.unfold = AROUND as u32 + 2;
         let Ok(attempt) = self.attempt(&symbols, Loops::Unroll(AROUND)) else { return };
         let small = symbols.small();
-        let small: Vec<&[Bool]> = match small.first() {
-            Some(first) => vec![first],
-            None => vec![&[]],
-        };
+        let mut small = vec![small.first().cloned().unwrap_or_default()];
+        if let Some(quiet) = self.quietly(&attempt.execution) {
+            small.insert(0, [&small[0][..], &[quiet]].concat());
+        }
         for &i in open {
             let finding = &mut findings[i];
             let alike = |q: &&Question| {
@@ -809,6 +930,8 @@ impl<'a> Task<'a> {
             these.push_back(value.clone());
         }
         interpreter.contracts = self.contracts.clone();
+        let ghosts = attempt.execution.tracked.iter().map(|t| t.ghost(model));
+        interpreter.ghosts = ghosts.collect::<Option<_>>().ok_or_else(unreadable)?;
         let end = interpreter.run(self.program, values.clone());
         let start = &interpreter.start;
         let allowed =
@@ -858,6 +981,10 @@ impl<'a> Task<'a> {
             (What::Claim { id, claim, .. }, End::Broken { id: i, claim: n, .. }) => {
                 (i, n) == (id, claim)
             }
+            (What::Step(ty), End::Misstep { ty: t, .. }) => t == ty,
+            (What::Stays { ty, rule }, End::Unkept { ty: t, rule: n, .. }) => (t, n) == (ty, rule),
+            (What::Race(ty), End::Race { ty: t, .. }) => t == ty,
+            (What::Held(ty), End::Returned(_) | End::Raised { .. }) => ran.loses(ty),
             (What::Raises(wanted), End::Raised { kind, .. }) => {
                 kind == wanted
                     && self.allowing(kind).all(|case| given.holds(&case.when) == Ok(false))

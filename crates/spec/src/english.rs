@@ -22,6 +22,18 @@ pub fn contract(c: &Contract, used: &[&Define], definitions: &Definitions) -> Re
     if let Some(reason) = &c.assumed {
         lines.push(format!("Nothing proves this contract. It is assumed because: {reason}"));
     }
+    match &c.by[..] {
+        [] => {}
+        [by] => lines.push(format!("Only the task `{}` calls it.", by.name)),
+        [first @ .., last] => {
+            let first: Vec<_> = first.iter().map(|by| by.name.as_str()).collect();
+            lines.push(format!(
+                "The tasks `{}` and `{}` may call it, also at the same time.",
+                first.join("`, `"),
+                last.name
+            ));
+        }
+    }
     for l in &c.lets {
         lines.push(format!("Here `{}` stands for {}.", l.name, value(&l.value)));
     }
@@ -79,8 +91,59 @@ pub fn a_loop(l: &Loop, used: &[&Define], definitions: &Definitions) -> Restatem
 pub fn a_type(t: &Type, used: &[&Define], definitions: &Definitions) -> Restatement {
     let line =
         |e| format!("For every `{}` that a function is given or returns, {}.", t.name, truth(e));
+    let mut lines = vec![];
+    let each = |all: &[crate::syntax::Name]| {
+        let all: Vec<_> = all.iter().map(|one| format!("`{}`", one.name)).collect();
+        all.join(" and ")
+    };
+    if !t.tasks.is_empty() {
+        lines.push(format!(
+            "Several tasks may use a `{}` at the same time, but only one as each of these: {}.",
+            t.name,
+            each(&t.tasks)
+        ));
+    }
+    if let Some(s) = &t.stream {
+        lines.push(format!(
+            "`{}` stands for all bytes that will ever pass through it. Only proofs know them.",
+            s.name
+        ));
+    }
+    for p in &t.positions {
+        lines.push(format!(
+            "`{}` is a count that never wraps around and only moves forward. The code keeps {}, \
+             the rest after dividing it by {}.",
+            p.name,
+            value(&p.rest),
+            value(&p.every)
+        ));
+    }
+    lines.extend(t.always.iter().map(line));
+    if let Some(r) = &t.ring {
+        let size = match &r.memory.kind {
+            ExprKind::Call(name, args) if name == "memory" && args.len() == 2 => value(&args[1]),
+            _ => "their number".into(),
+        };
+        lines.push(format!(
+            "While it is in use, {} exist and hold {}: byte `i` of the stream is at `i` modulo \
+             {size}.",
+            value(&r.memory),
+            value(&r.holds)
+        ));
+    }
+    for s in &t.changes {
+        let fields: Vec<_> = s.fields.iter().map(value).collect();
+        let only = match &s.only {
+            Some(e) => format!(", and only so that {}", truth(e)),
+            None => String::new(),
+        };
+        lines.push(format!("The task `{}` may change {}{only}.", s.task, fields.join(" and ")));
+    }
+    if !t.tasks.is_empty() {
+        lines.push("While it is in use, nobody changes anything else in it.".into());
+    }
     Restatement {
-        contract: t.always.iter().map(line).collect(),
+        contract: lines,
         definitions: used.iter().map(|d| definition(d, definitions)).collect(),
     }
 }
@@ -181,18 +244,27 @@ fn truth(e: &Expr) -> String {
         ExprKind::Not(a) => format!("it is not so that ({})", truth(a)),
         ExprKind::Compare(first, rest) => comparison(first, rest),
         ExprKind::Call(name, args) if name == "readable" && args.len() == 2 => {
-            format!(
-                "the {} bytes at {} exist and have been written",
-                value(&args[1]),
-                value(&args[0])
-            )
+            let (exist, have) =
+                if is_one(&args[1]) { ("exists", "has") } else { ("exist", "have") };
+            format!("{} {exist} and {have} been written", bytes(&args[0], &args[1]))
+        }
+        ExprKind::Call(name, args) if name == "writable" && args.len() == 2 => {
+            let exist = if is_one(&args[1]) { "exists" } else { "exist" };
+            format!("{} {exist} but may never have been written", bytes(&args[0], &args[1]))
+        }
+        ExprKind::Call(name, args) if name == "holds" && args.len() == 1 => {
+            format!("{} are at their places in its ring", value(&args[0]))
         }
         ExprKind::Call(name, args) if name == "apart" && args.len() == 4 => format!(
-            "the {} bytes at {} and the {} bytes at {} have none in common",
-            value(&args[1]),
-            value(&args[0]),
-            value(&args[3]),
-            value(&args[2])
+            "{} and {} have none in common",
+            bytes(&args[0], &args[1]),
+            bytes(&args[2], &args[3])
+        ),
+        ExprKind::Call(name, args) if name == "apart" && args.len() == 3 => format!(
+            "{} {} no part of {}",
+            bytes(&args[1], &args[2]),
+            if is_one(&args[2]) { "is" } else { "are" },
+            value(&args[0])
         ),
         ExprKind::Call(name, args) if name == "apart" && args.len() == 2 => {
             format!("{} and {} have no bytes in common", value(&args[0]), value(&args[1]))
@@ -202,8 +274,37 @@ fn truth(e: &Expr) -> String {
     }
 }
 
+fn is_one(e: &Expr) -> bool {
+    constant(e).is_some_and(|n| n == BigInt::from(1))
+}
+
+/// The bytes at `at`, `count` of them.
+fn bytes(at: &Expr, count: &Expr) -> String {
+    match is_one(count) {
+        true => format!("the byte at {}", value(at)),
+        false => format!("the {} bytes at {}", value(count), value(at)),
+    }
+}
+
+/// That memory holds a part of a stream.
+fn holding(first: &Expr, rest: &[(Comparison, Expr)]) -> Option<String> {
+    let [(Comparison::Equal, last)] = rest else { return None };
+    let (memory, part) =
+        if matches!(first.kind, ExprKind::Slice(..)) { (last, first) } else { (first, last) };
+    let ExprKind::Slice(data, from, _) = &part.kind else { return None };
+    Some(match &memory.kind {
+        ExprKind::Call(name, args) if name == "memory" && args.len() == 2 && is_one(&args[1]) => {
+            format!("{} is byte {} of {}", value(memory), value(from), value(data))
+        }
+        _ => format!("{} are {}", value(memory), value(part)),
+    })
+}
+
 fn comparison(first: &Expr, rest: &[(Comparison, Expr)]) -> String {
     use Comparison::*;
+    if let Some(text) = holding(first, rest) {
+        return text;
+    }
     // `0 < x < 10` is easier to read as a range.
     if let [(a, middle), (b, last)] = rest
         && let (Some(x), Some(y)) = (constant(first), constant(last))
@@ -279,8 +380,14 @@ fn value(e: &Expr) -> String {
         ExprKind::If(condition, a, b) => {
             format!("{} if {}, and {} otherwise", value(a), truth(condition), value(b))
         }
+        ExprKind::Slice(data, from, to) => format!(
+            "the bytes of {} from {} up to but not including {}",
+            value(data),
+            value(from),
+            value(to)
+        ),
         ExprKind::Call(name, args) if name == "memory" && args.len() == 2 => {
-            format!("the {} bytes at {}", value(&args[1]), value(&args[0]))
+            bytes(&args[0], &args[1])
         }
         _ => format!("`{}`", written(e)),
     }
@@ -333,6 +440,10 @@ pub fn canonical(item: &Item) -> String {
         }
         Item::Contract(c) => {
             let mut text = format!("contract {}{}\n", c.function, params(&c.params));
+            if !c.by.is_empty() {
+                let by: Vec<_> = c.by.iter().map(|by| by.name.as_str()).collect();
+                text += &format!("by {}\n", by.join(", "));
+            }
             for l in &c.lets {
                 text += &format!("let {} = {}\n", l.name, written(&l.value));
             }
@@ -369,7 +480,25 @@ pub fn canonical(item: &Item) -> String {
         }
         Item::Type(t) => {
             let mut text = format!("type {}\n", t.name);
+            if !t.tasks.is_empty() {
+                let tasks: Vec<_> = t.tasks.iter().map(|task| task.name.as_str()).collect();
+                text += &format!("tasks {}\n", tasks.join(", "));
+            }
+            t.stream.iter().for_each(|s| text += &format!("stream {}\n", s.name));
+            for p in &t.positions {
+                let (rest, every) = (written(&p.rest), written(&p.every));
+                text += &format!("position {} is {rest} every {every}\n", p.name);
+            }
             t.always.iter().for_each(|e| text += &format!("always {}\n", written(e)));
+            if let Some(r) = &t.ring {
+                text += &format!("ring {} holds {}\n", written(&r.memory), written(&r.holds));
+            }
+            for s in &t.changes {
+                let fields: Vec<_> = s.fields.iter().map(written).collect();
+                text += &format!("{} changes {}", s.task, fields.join(", "));
+                s.only.iter().for_each(|e| text += &format!(" where {}", written(e)));
+                text.push('\n');
+            }
             text
         }
         Item::Requirement(r) => {
@@ -417,6 +546,9 @@ pub fn written(e: &Expr) -> String {
         }
         ExprKind::Old(name) => format!("old {name}"),
         ExprKind::Element(data, index) => format!("{}[{}]", part(data, 9), written(index)),
+        ExprKind::Slice(data, from, to) => {
+            format!("{}[{} .. {}]", part(data, 9), written(from), written(to))
+        }
         ExprKind::If(condition, a, b) => {
             format!("if {} then {} else {}", written(condition), written(a), written(b))
         }

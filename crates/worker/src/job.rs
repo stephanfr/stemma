@@ -206,6 +206,10 @@ fn program_detail(package: &Package, view: View, report: &Report) -> Json {
     let place = |instance: &str, source: u32| {
         json!([instance, places::position(package, view, instance, source)])
     };
+    let called = |ty: &str| {
+        let known = package.types.iter().find(|d| d.name == ty);
+        known.map_or(ty, |d| &d.source_name).to_string()
+    };
     let mut findings = vec![];
     for f in &report.findings {
         let what = match &f.what {
@@ -222,6 +226,12 @@ fn program_detail(package: &Package, view: View, report: &Report) -> Json {
             What::Kept(i) => json!({ "kept": i }),
             What::Changes => json!({ "changes": true }),
             What::Case(i) => json!({ "case": i }),
+            What::Step(ty) => json!({ "step": called(ty) }),
+            What::Stays { ty, rule } => {
+                json!({ "stays": ty, "called": called(ty), "number": rule })
+            }
+            What::Race(ty) => json!({ "race": called(ty) }),
+            What::Held(ty) => json!({ "held": called(ty) }),
         };
         let mut finding = match &f.outcome {
             Outcome::Proved => continue,
@@ -277,7 +287,10 @@ fn counterexample(package: &Package, c: &Counterexample) -> Json {
         | End::Unmet { .. }
         | End::Broken { .. }
         | End::NoObject { .. }
-        | End::Ruleless { .. } => "stops there".into(),
+        | End::Ruleless { .. }
+        | End::Misstep { .. }
+        | End::Unkept { .. }
+        | End::Race { .. } => "stops there".into(),
         End::Impossible => "cannot run".into(),
         End::Unsupported(what) => format!("cannot be run: {what}"),
     };

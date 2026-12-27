@@ -405,6 +405,18 @@ fn one(op: Op, index: &[u32], a: &Nat) -> Option<Term> {
     })
 }
 
+/// What a remainder is after a few subtractions. Solvers are bad at finding this
+/// out for a divisor that is not a constant.
+fn near(x: &Int, y: &Int, rest: &Int, symbols: &Symbols) {
+    let positive = y.gt(zero());
+    symbols.learn(positive.implies(Bool::and(&[rest.ge(zero()), rest.lt(y)])));
+    for times in 0..3 {
+        let (low, high) = (y * Int::from_i64(times), y * Int::from_i64(times + 1));
+        let here = Bool::and(&[&positive, &x.ge(&low), &x.lt(high)]);
+        symbols.learn(here.implies(rest.eq(x - low)));
+    }
+}
+
 fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
     use Term::Bool as B;
     let width = a.width;
@@ -452,7 +464,17 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
             };
             match &b.known {
                 Some(n) if n.bits() > 0 => below(value, a.bound),
-                _ => nat(y.eq(zero()).ite(&by_zero, &value)),
+                _ => {
+                    let value = match op {
+                        Op::Urem => {
+                            let rest = symbols.define("rest", value);
+                            near(x, y, &rest, symbols);
+                            rest
+                        }
+                        _ => value,
+                    };
+                    nat(y.eq(zero()).ite(&by_zero, &value))
+                }
             }
         }
         Op::Sdiv | Op::Srem => {

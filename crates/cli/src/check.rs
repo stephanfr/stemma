@@ -13,7 +13,7 @@ use stemma_engine::{
 use stemma_spec::checked;
 use stemma_spec::syntax::Met;
 
-use crate::diff::ending;
+use crate::diff::{ending, type_name};
 use crate::helpers::{FLAG, Helpers, answer};
 use crate::replay::Replay;
 use crate::specs::Specs;
@@ -471,6 +471,23 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
                 at = specs.claim(instance, id, *claim);
                 let when = if *first { "when the loop begins" } else { "each time around" };
                 format!("The claim about the loop holds {when}")
+            }
+            What::Step(ty) => {
+                let ty = type_name(package, ty);
+                format!("The atomic operation changes {ty} only as its type allows this task")
+            }
+            What::Stays { ty, rule } => {
+                let rule = specs.rule(&contracts.objects[ty.as_str()][*rule]);
+                let ty = type_name(package, ty);
+                format!("After the atomic operation, {ty} keeps the rule in {rule}")
+            }
+            What::Race(ty) => {
+                let ty = type_name(package, ty);
+                format!("No other task can use these bytes of {ty} at the same time")
+            }
+            What::Held(ty) => {
+                let ty = type_name(package, ty);
+                format!("The ring of {ty} keeps all bytes that were at their places in it")
             }
             What::Case(i) => {
                 at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);

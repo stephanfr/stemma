@@ -62,6 +62,8 @@ pub struct Contract {
     /// The function's full name in the source language.
     pub function: String,
     pub params: Vec<Param>,
+    /// The tasks that may call it, if its objects are in use by several.
+    pub by: Vec<Name>,
     pub lets: Vec<Let>,
     pub requires: Vec<Expr>,
     /// The objects that it may change.
@@ -89,7 +91,48 @@ pub struct Loop {
 pub struct Type {
     pub at: Place,
     pub name: String,
+    /// Those that may use an object at the same time, one task as each.
+    pub tasks: Vec<Name>,
+    /// All bytes that will ever pass through an object, for proofs only.
+    pub stream: Option<Name>,
+    pub positions: Vec<Position>,
     pub always: Vec<Expr>,
+    pub ring: Option<Ring>,
+    /// Once an object is in use, nothing else in it changes.
+    pub changes: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name {
+    pub at: Place,
+    pub name: String,
+}
+
+/// A count that never wraps around and only moves forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub at: Place,
+    pub name: String,
+    /// What the code keeps of it: the rest after dividing it by `every`.
+    pub rest: Expr,
+    pub every: Expr,
+}
+
+/// `ring memory(p, n) holds data[a .. b]`: byte `i` is at `i mod n`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ring {
+    pub at: Place,
+    pub memory: Expr,
+    pub holds: Expr,
+}
+
+/// What a task may change while others use the object, and in which way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub at: Place,
+    pub task: String,
+    pub fields: Vec<Expr>,
+    pub only: Option<Expr>,
 }
 
 /// Something that another document asks for, such as a standard.
@@ -174,6 +217,8 @@ pub enum ExprKind {
     Calculate(Arithmetic, Box<Expr>, Box<Expr>),
     /// `data[i]`
     Element(Box<Expr>, Box<Expr>),
+    /// `data[a .. b]`: from `a` up to but not including `b`.
+    Slice(Box<Expr>, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `sum of value for low <= name < high`
     Sum(Box<Sum>),
@@ -227,7 +272,7 @@ impl Expr {
             | ExprKind::Or(a, b)
             | ExprKind::Calculate(_, a, b)
             | ExprKind::Element(a, b) => vec![a, b],
-            ExprKind::If(a, b, c) => vec![a, b, c],
+            ExprKind::If(a, b, c) | ExprKind::Slice(a, b, c) => vec![a, b, c],
             ExprKind::Sum(sum) => vec![&sum.value, &sum.low, &sum.high],
             ExprKind::Compare(a, rest) => {
                 std::iter::once(&**a).chain(rest.iter().map(|(_, e)| e)).collect()
@@ -236,7 +281,7 @@ impl Expr {
     }
 
     /// The names in it, and how many arguments each is given.
-    fn uses<'a>(&'a self, into: &mut Vec<(&'a str, usize)>) {
+    pub(crate) fn uses<'a>(&'a self, into: &mut Vec<(&'a str, usize)>) {
         match &self.kind {
             ExprKind::Name(name) => into.push((name, 0)),
             ExprKind::Call(name, args) => into.push((name, args.len())),
@@ -270,11 +315,20 @@ impl Item {
                 l.lets.iter().for_each(|l| l.value.uses(&mut names));
                 l.keeps.iter().for_each(|e| e.uses(&mut names));
             }
-            Item::Type(t) => t.always.iter().for_each(|e| e.uses(&mut names)),
+            Item::Type(t) => t.expressions().for_each(|e| e.uses(&mut names)),
             // It names functions, not definitions.
             Item::Requirement(_) => {}
         }
         names
+    }
+}
+
+impl Type {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let positions = self.positions.iter().flat_map(|p| [&p.rest, &p.every]);
+        let ring = self.ring.iter().flat_map(|r| [&r.memory, &r.holds]);
+        let changes = self.changes.iter().flat_map(|c| c.fields.iter().chain(&c.only));
+        positions.chain(&self.always).chain(ring).chain(changes)
     }
 }
 

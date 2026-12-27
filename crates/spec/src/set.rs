@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use stemma_core::ast::Package;
 
-use crate::checked::{Contract, Loop, Rule};
+use crate::checked::{Contract, Loop, Rule, Shared};
 use crate::resolve::{
-    Definitions, contract, definition, knows, knows_type, loops, objects, type_rules, valid,
+    Definitions, contract, definition, knows, knows_type, loops, objects, shared, type_rules, valid,
 };
 use crate::syntax::{Item, Requirement};
 use crate::{Error, Place};
@@ -21,6 +21,8 @@ pub struct Set<O> {
     pub types: Vec<(O, String, Vec<Place>)>,
     /// What these say about each object of a type, by its name in the package.
     pub objects: HashMap<String, Vec<Rule>>,
+    /// The types whose objects several tasks use at the same time.
+    pub shared: HashMap<String, Shared>,
     /// What the functions without a contract are checked for: that they work
     /// with every valid argument. No caller relies on these.
     pub valid: Vec<Contract>,
@@ -60,6 +62,7 @@ impl<O: Clone> Set<O> {
             loops: vec![],
             types: vec![],
             objects: HashMap::new(),
+            shared: HashMap::new(),
             valid: vec![],
             unclear: vec![],
             requirements: vec![],
@@ -83,7 +86,9 @@ impl<O: Clone> Set<O> {
                             let message = format!("`{name}` has rules in two places");
                             return Err((origin.clone(), Error { at: t.at, message }));
                         }
-                        let places = t.always.iter().map(|e| e.at).collect();
+                        let more = t.positions.iter().map(|p| p.at);
+                        let more = more.chain(t.ring.iter().map(|r| r.at));
+                        let places = t.always.iter().map(|e| e.at).chain(more).collect();
                         set.types.push((origin.clone(), name, places));
                     }
                 },
@@ -132,6 +137,7 @@ impl<O: Clone> Set<O> {
         }
         // What is wrong with one of them was found above.
         set.objects = objects(&definitions, package).unwrap_or_default();
+        set.shared = shared(&definitions, package).unwrap_or_default();
         let valid = valid(&definitions, package);
         for p in &package.programs {
             if known.contains_key(&p.instance) || !tried.insert(&p.instance) {

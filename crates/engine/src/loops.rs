@@ -24,6 +24,7 @@ use crate::memory::{
     Cell, Cells, Content, Found, Write, certain, groups, never, overlapping, same_log,
 };
 use crate::pointer::{Base, Pointer, Way};
+use crate::shared::{Common, RING, Who};
 use crate::symbols::{Region, Symbols};
 use crate::whole::Nat;
 
@@ -50,6 +51,9 @@ pub(crate) struct Learned {
     met: BTreeSet<Hope>,
     /// Other tasks may run in each iteration.
     shared: bool,
+    /// Objects that several tasks use and that it is about, by number, with the
+    /// fields that it changes itself.
+    common: BTreeMap<usize, BTreeSet<u64>>,
     /// How far pointers and numbers move in each iteration.
     paces: BTreeMap<Moving, u64>,
 }
@@ -88,6 +92,8 @@ enum Hope {
     /// so wide, has grown by at most one in each iteration before, and by one
     /// more if the variable is not 0 or false.
     Grown(usize, u64, u32, Option<String>),
+    /// This position of an object that several tasks use is where it was.
+    Still(usize, usize),
 }
 
 /// The objects that a program is given or makes for itself, by the variable that
@@ -100,7 +106,10 @@ pub(crate) fn objects<'a>(package: &Package, program: &'a Program) -> Vec<(&'a s
         _ => None,
     });
     let made = program.locals.iter().filter(|v| v.ty == Type::Ptr);
-    let made = made.filter_map(|v| Some((&*v.name, local_object(package, program, &v.name)?)));
+    let made = made.filter_map(|v| match local_object(package, program, &v.name)? {
+        Type::Rec(name) => Some((&*v.name, name)),
+        _ => None,
+    });
     given.chain(made).collect()
 }
 
@@ -121,6 +130,8 @@ struct Stored {
 
 /// The most iterations that are followed one by one for a proof.
 const FEW: usize = 8;
+/// The same for one in which other tasks change what it looks at.
+const FEW_SHARED: usize = 2;
 
 /// So many are tried as the end of something that moves.
 const ENDS: usize = 8;
@@ -213,6 +224,8 @@ impl Learned {
                 }
             }
         }
+        let counts = entry.memory.counts.keys().filter(|(id, _)| self.common.contains_key(id));
+        all.extend(counts.map(|(id, index)| Hope::Still(*id, *index)));
         for (i, object) in objects.iter().enumerate() {
             let Some(Term::Ptr(pointer)) = entry.variables.get(object.variable) else { continue };
             let given = object.given && !self.given.is_empty();
@@ -295,11 +308,26 @@ impl Learned {
     }
 
     /// Notes a write to given memory, and says whether that is new.
-    fn writes(&mut self, write: &Write, known: &[Rc<Region>]) -> Encoded<bool> {
+    fn writes(
+        &mut self,
+        write: &Write,
+        known: &[Rc<Region>],
+        common: &[Rc<Common>],
+    ) -> Encoded<bool> {
         if write.is_by_others() {
             return Ok(!std::mem::replace(&mut self.shared, true));
         }
         let (region, offset, bytes) = (&write.region, &write.offset, write.cell.bytes);
+        if let Some(id) = write.whose.common {
+            let new = !self.common.contains_key(&id);
+            let own = self.common.entry(id).or_default();
+            // Bytes of the ring have no place in the object.
+            let place = match (write.bytes(), common.iter().find(|c| c.id == id)) {
+                (Some(_), Some(c)) => c.offset.distance(offset).and_then(|n| u64::try_from(n).ok()),
+                _ => None,
+            };
+            return Ok(!write.whose.foreign && own.insert(place.unwrap_or(RING)) || new);
+        }
         // Others might be different ones in each iteration.
         if !known.iter().any(|r| Rc::ptr_eq(r, region)) || !region.is_in_object(offset, bytes) {
             return Err("a loop that writes to given memory at a place that changes".into());
@@ -505,7 +533,13 @@ impl<'a> Execution<'a> {
         mut state: State<'a>,
     ) -> Run<Option<Leaving<'a>>> {
         let mut all = Leaving::default();
-        for _ in 0..FEW {
+        let counts = state.memory.counts.clone();
+        for n in 0..FEW {
+            // What waits for other tasks, or tries again after them, seldom has
+            // a limit.
+            if n == FEW_SHARED && state.memory.counts != counts {
+                return Ok(None);
+            }
             let mut ways = self.follow(shape, Some(head), state)?;
             all.ends(&mut ways);
             all.left.append(&mut ways.left);
@@ -553,6 +587,7 @@ impl<'a> Execution<'a> {
         }
         let objects = self.objects(shape, &assigned);
         let regions = self.symbols.regions.borrow().clone();
+        let common = self.symbols.common.borrow().clone();
         let (ends, flags) = self.landmarks(shape, head, &entry, &assigned);
         // How many iterations there were before this one.
         let turn = Int::fresh_const("turn");
@@ -569,7 +604,15 @@ impl<'a> Execution<'a> {
         loop {
             let mark = self.mark();
             let start = self.any_iteration(&entry, &assigned, &learned);
-            let start = start.map_err(|reason| problem(shape, head, reason))?;
+            let mut start = start.map_err(|reason| problem(shape, head, reason))?;
+            for (id, fields) in &learned.common {
+                let Some(t) = self.tracked.iter().find(|t| t.common.id == *id).cloned() else {
+                    continue;
+                };
+                let when = start.when.clone();
+                self.others(&t, Who::Around(fields), &when, &mut start.memory)
+                    .map_err(|reason| problem(shape, head, reason))?;
+            }
             for (_, t) in self.claimed(shape, head) {
                 let holds = self.claim(shape, &start, t);
                 let holds = holds.map_err(|reason| problem(shape, head, reason))?;
@@ -589,7 +632,7 @@ impl<'a> Execution<'a> {
             }
             let mut hopes = vec![];
             for hope in learned.hopes(&entry, &objects, &ends, &flags) {
-                if learned.broken.contains(&hope) {
+                if learned.broken.contains(&hope) || self.is_moved(&hope) {
                     continue;
                 }
                 if !learned.met.contains(&hope) {
@@ -612,7 +655,7 @@ impl<'a> Execution<'a> {
             let mut again = false;
             if !ways.back.is_empty() {
                 let back = merge(std::mem::take(&mut ways.back));
-                again = changes(&start, &back, &mut learned, &regions)
+                again = changes(&start, &back, &mut learned, &regions, &common)
                     .map_err(|reason| problem(shape, head, reason))?;
                 let moved = |one: &Moving| {
                     let (from, to) = (self.place_of(one, &start), self.place_of(one, &back));
@@ -747,6 +790,10 @@ impl<'a> Execution<'a> {
                 };
                 return Ok(load(state)?.le(load(turn.entry)? + &turn.number + more));
             }
+            Hope::Still(id, index) => {
+                let count = |state: &State| state.memory.counts[&(*id, *index)].clone();
+                return Ok(count(state).eq(count(turn.entry)));
+            }
             Hope::Valid(object) => (&objects[*object], None),
             Hope::Rule(object, rule) => {
                 let object = &objects[*object];
@@ -763,6 +810,13 @@ impl<'a> Execution<'a> {
                 scope.in_memory(&state.memory, &state.memory).truth(rule)
             }
         }
+    }
+
+    /// Whether other tasks move this position whenever they like.
+    fn is_moved(&self, hope: &Hope) -> bool {
+        let Hope::Still(id, index) = hope else { return false };
+        let of = self.tracked.iter().find(|t| t.common.id == *id);
+        of.is_some_and(|t| t.others_move(*index))
     }
 
     /// Where a pointer leads, or a number.
@@ -1029,7 +1083,8 @@ impl<'a> Execution<'a> {
     /// The same for what is worth more time: with fewer facts first.
     fn shown_somehow(&self, truth: &Bool, state: &State<'a>) -> bool {
         let wrong = truth.not();
-        let all: Vec<Bool> = self.facts.iter().cloned().chain(self.symbols.facts()).collect();
+        let all = self.facts.iter().cloned().chain(self.symbols.facts());
+        let all: Vec<Bool> = all.filter(|f| !self.symbols.spells(f)).collect();
         let near = NEAR.iter().any(|steps| {
             let fewer = self.symbols.names.choose(&all, [&state.when, &wrong].into_iter(), *steps);
             fewer.is_some_and(|f| self.refuted(f.iter().chain([&state.when, &wrong]), 2000))
@@ -1038,13 +1093,13 @@ impl<'a> Execution<'a> {
     }
 
     /// Whether these cannot all be true.
-    fn refuted<'b>(&self, all: impl Iterator<Item = &'b Bool>, most: u64) -> bool {
+    pub(crate) fn refuted<'b>(&self, all: impl Iterator<Item = &'b Bool>, most: u64) -> bool {
         let limits = self.options.limits;
         // A guess that takes long is not worth it.
         let limits = Limits { time: limits.time.min(Duration::from_millis(most)), ..limits };
         let query = Query::new(all);
-        let r = matches!(query.ask(limits), Answer::Unsatisfiable);
-        r && (!self.options.cross_check || matches!(query.ask_cvc5(limits), Ok(Some(false))))
+        matches!(query.ask(limits), Answer::Unsatisfiable)
+            && (!self.options.cross_check || matches!(query.ask_cvc5(limits), Ok(Some(false))))
     }
 }
 
@@ -1104,12 +1159,13 @@ fn changes(
     after: &State,
     learned: &mut Learned,
     regions: &[Rc<Region>],
+    common: &[Rc<Common>],
 ) -> Encoded<bool> {
     let mut found = false;
     let mut log = &after.memory.log;
     while !same_log(&before.memory.log, log) {
         let write = log.as_ref().expect("what was there before is still in it");
-        found |= learned.writes(write, regions)?;
+        found |= learned.writes(write, regions, common)?;
         log = &write.earlier;
     }
     for (name, term) in &before.variables {

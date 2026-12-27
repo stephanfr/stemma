@@ -127,6 +127,11 @@ fn code(package: &Package, program: &Program) -> HashMap<String, Option<[u8; 32]
     found
 }
 
+/// What a type is called in the source.
+pub fn type_name<'a>(package: &'a Package, ty: &'a str) -> &'a str {
+    package.types.iter().find(|d| d.name == ty).map_or(ty, |d| &d.source_name)
+}
+
 pub fn ending(package: &Package, end: &End) -> String {
     match end {
         End::Returned(value) => format!("returns {value}"),
@@ -152,6 +157,20 @@ pub fn ending(package: &Package, end: &End) -> String {
         End::Ruleless { callee, rule, source } => format!(
             "breaks rule {} of what {callee} is given at {}",
             rule + 1,
+            place(package, *source)
+        ),
+        End::Misstep { ty, source } => format!(
+            "changes {} in a way that its type does not allow at {}",
+            type_name(package, ty),
+            place(package, *source)
+        ),
+        End::Unkept { ty, rule, source } => {
+            let (rule, ty) = (rule + 1, type_name(package, ty));
+            format!("breaks rule {rule} of {ty} at {}", place(package, *source))
+        }
+        End::Race { ty, source } => format!(
+            "uses bytes of {} that another task may use at the same time at {}",
+            type_name(package, ty),
             place(package, *source)
         ),
         End::Impossible => "cannot run".into(),

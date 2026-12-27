@@ -2,8 +2,9 @@
 //! contracts say about a run.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use stemma_core::ast::{ByteOrder, Package, Referred, Refers, Type};
 use stemma_spec::checked::Contract;
 
@@ -18,8 +19,25 @@ pub struct Store {
     changed: HashMap<u64, Vec<Byte>>,
     /// Every write to a block: its ID, where it starts and where it ends.
     pub writes: Vec<(u64, u64, u64)>,
+    /// The objects that several tasks use.
+    pub ghosts: Vec<Ghost>,
     order: ByteOrder,
     pointer: u64,
+}
+
+/// What such an object has only in proofs.
+#[derive(Debug, Clone)]
+pub struct Ghost {
+    pub pointer: Pointer,
+    /// The type's name in the package.
+    pub ty: String,
+    /// Its positions, in their order.
+    pub counts: Vec<BigInt>,
+    /// Those bytes of its stream that matter.
+    pub stream: Arc<HashMap<BigInt, u8>>,
+    /// Whether the task that runs adds bytes to its ring, or takes them out.
+    pub adds: bool,
+    pub takes: bool,
 }
 
 #[derive(Clone)]
@@ -86,6 +104,7 @@ impl Store {
             own: vec![],
             changed: HashMap::new(),
             writes: vec![],
+            ghosts: vec![],
             order: package.header.byte_order,
             pointer: u64::from(package.header.pointer_width / 8),
         }
@@ -110,6 +129,11 @@ impl Store {
                 self.own.push(Own { align, live: true, bytes });
             }
         }
+    }
+
+    /// The object of this type that a pointer leads to.
+    pub fn ghost(&self, pointer: &Pointer, ty: &str) -> Option<&Ghost> {
+        self.ghosts.iter().find(|g| g.pointer == *pointer && g.ty == ty)
     }
 
     /// The size of what a pointer points into, and whether it is still there.

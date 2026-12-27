@@ -10,7 +10,7 @@ use stemma_core::ast::*;
 use stemma_spec::checked::{self, Outcome};
 
 use crate::contract::{Computed, Contracts, Given};
-use crate::store::{Byte, Own, Store};
+use crate::store::{Byte, Ghost, Own, Store};
 use crate::value::{Base, Pointer, Value, signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,23 @@ pub enum End {
         claim: usize,
         source: u32,
     },
+    /// An atomic operation made a change that the type does not allow this task.
+    Misstep {
+        ty: String,
+        source: u32,
+    },
+    /// After such a change, the object does not keep a rule of its type.
+    Unkept {
+        ty: String,
+        /// Counted from 0.
+        rule: usize,
+        source: u32,
+    },
+    /// Another task may use the same bytes at the same time.
+    Race {
+        ty: String,
+        source: u32,
+    },
     /// An `assume` was false, or a function returned what its contract rules
     /// out: this run cannot happen.
     Impossible,
@@ -79,6 +96,11 @@ pub struct Interpreter<'a> {
     pub contracts: Contracts<'a>,
     /// Statements left before a run is given up.
     pub steps: u64,
+    /// What is known of the objects that other tasks use too, when a run
+    /// starts. In a run, the others do nothing.
+    pub(crate) ghosts: Vec<Ghost>,
+    /// The task that the function belongs to.
+    by: Option<&'a str>,
     /// The memory, also after a run.
     pub(crate) memory: Store,
     /// The memory as the run found it.
@@ -124,6 +146,8 @@ impl<'a> Interpreter<'a> {
             chosen: HashMap::new(),
             contracts: Contracts::new(),
             steps: u64::MAX,
+            ghosts: vec![],
+            by: None,
             memory: Store::new(package),
             start: Store::new(package),
         }
@@ -133,6 +157,9 @@ impl<'a> Interpreter<'a> {
         self.memory = Store::new(self.package);
         let refers = program.params.iter().filter_map(|p| p.refers.as_ref());
         self.memory.make_places(self.package, refers);
+        self.memory.ghosts = self.ghosts.clone();
+        let contract = self.contracts.about(&program.instance);
+        self.by = contract.and_then(|c| self.contracts.task(c));
         self.start = self.memory.clone();
         match self.call(program, args, &mut vec![]) {
             Ok(value) => End::Returned(self.made(program).unwrap_or(value)),
@@ -190,6 +217,8 @@ impl<'a> Interpreter<'a> {
                     }
                     StatementKind::Load { target, ty, pointer } => {
                         let pointer = self.pointer(&frame, pointer)?;
+                        let size = sure(self.memory.size_of(ty))?;
+                        self.no_race(&pointer, size, false, statement.source)?;
                         let value = match sure(self.memory.load(&pointer, ty))? {
                             Some(value) => value,
                             // Anything could be there.
@@ -201,6 +230,7 @@ impl<'a> Interpreter<'a> {
                         let pointer = self.pointer(&frame, pointer)?;
                         let value = self.eval(&frame, value)?;
                         let bytes = sure(self.memory.bytes(ty, &value))?;
+                        self.no_race(&pointer, bytes.len() as u64, true, statement.source)?;
                         self.memory.write(&pointer, &bytes);
                     }
                     // No other task runs, which is one of the things that can
@@ -232,7 +262,10 @@ impl<'a> Interpreter<'a> {
                         };
                         if let Some(new) = new {
                             let bytes = sure(self.memory.bytes(&a.ty, &new))?;
+                            let before = self.memory.clone();
                             self.memory.write(&pointer, &bytes);
+                            let size = bytes.len() as u64;
+                            self.changed(&pointer, size, &before, statement.source)?;
                         }
                         if let (Some(target), Some(old)) = (&a.target, old) {
                             frame.variables.insert(target, old);
@@ -255,6 +288,8 @@ impl<'a> Interpreter<'a> {
                         let Some(bytes) = self.memory.read(&from, count) else {
                             return unsupported("a copy from outside of memory");
                         };
+                        self.no_race(&from, count, false, statement.source)?;
+                        self.no_race(&to, count, true, statement.source)?;
                         self.memory.write(&to, &bytes);
                     }
                     StatementKind::Fill { destination, byte, count } => {
@@ -264,6 +299,7 @@ impl<'a> Interpreter<'a> {
                         if count > 1 << 24 {
                             return unsupported("so much memory");
                         }
+                        self.no_race(&to, count, true, statement.source)?;
                         self.memory.write(&to, &vec![Byte::Number(byte); count as usize]);
                     }
                     StatementKind::Free { pointer } => {
@@ -397,6 +433,14 @@ impl<'a> Interpreter<'a> {
             let bytes = bytes.unwrap_or_else(|| vec![Byte::Number(0); size as usize]);
             self.memory.write(&pointer, &bytes);
         }
+        // What it did to objects that others use too kept to their rules.
+        for n in 0..self.memory.ghosts.len() {
+            self.moved(n, &before)?;
+            if self.memory.ghosts[n].counts != before.ghosts[n].counts && self.unkept(n)?.is_some()
+            {
+                return Err(Stop::End(End::Impossible));
+            }
+        }
         let after = self.memory.clone();
         given.after = &after;
         // The rules of types hold for what it returns and changes.
@@ -434,6 +478,161 @@ impl<'a> Interpreter<'a> {
                 Ok(result)
             }
         }
+    }
+
+    /// Such an object, as an argument for what its type says.
+    fn shared(&self, n: usize) -> Value {
+        Value::Ptr(self.memory.ghosts[n].pointer.clone())
+    }
+
+    /// Counts how far the positions of an object have moved.
+    fn moved(&mut self, n: usize, before: &Store) -> Run<()> {
+        let args = [self.shared(n)];
+        let is = self.contracts.shared[&*self.memory.ghosts[n].ty];
+        let (old, new) =
+            (Given::new(&args, before, before), Given::new(&args, &self.memory, &self.memory));
+        let mut counts = self.memory.ghosts[n].counts.clone();
+        for (count, p) in counts.iter_mut().zip(&is.positions) {
+            let mut far = sure(new.count(&p.rest))? - sure(old.count(&p.rest))?;
+            if far.sign() == Sign::Minus {
+                far += sure(old.count(&p.every))?;
+            }
+            *count += far;
+        }
+        self.memory.ghosts[n].counts = counts;
+        Ok(())
+    }
+
+    /// The first rule that an object does not keep.
+    fn unkept(&self, n: usize) -> Run<Option<usize>> {
+        let args = [self.shared(n)];
+        let given = Given::new(&args, &self.memory, &self.memory);
+        let rules = self.contracts.objects.get(&*self.memory.ghosts[n].ty).copied();
+        for (rule, r) in rules.unwrap_or_default().iter().enumerate() {
+            if !sure(given.holds(&r.truth))? {
+                return Ok(Some(rule));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the last run took a byte of the stream from its place in the ring
+    /// of such an object, though its place was not given up.
+    pub(crate) fn loses(&self, ty: &str) -> bool {
+        let one = |old: &Ghost| {
+            let ring = self.contracts.shared[ty].ring.as_ref()?;
+            let args = [Value::Ptr(old.pointer.clone())];
+            let before = Given::new(&args, &self.start, &self.start);
+            let after = Given::new(&args, &self.memory, &self.memory);
+            let place = before.pointer(&ring.memory.pointer).ok()?;
+            let size = before.count(&ring.memory.size).ok()?;
+            let mut number = after.count(&ring.from).ok()?;
+            let end = before.count(&ring.from).ok()? + &size;
+            while number < end {
+                let far = u64::try_from(&number % &size).ok()?;
+                let here = Pointer { offset: place.offset + far, ..place.clone() };
+                let own = old.stream.get(&number).map(|b| vec![Byte::Number(*b)]);
+                let there = |store: &Store| own.is_some() && store.read(&here, 1) == own;
+                if there(&self.start) && !there(&self.memory) {
+                    return Some(());
+                }
+                number += 1;
+            }
+            None
+        };
+        let mut both = self.start.ghosts.iter().zip(&self.memory.ghosts);
+        both.any(|(old, new)| new.adds && new.ty == ty && one(old).is_some())
+    }
+
+    /// An atomic operation has written so many bytes.
+    fn changed(&mut self, at: &Pointer, size: u64, before: &Store, source: u32) -> Run<()> {
+        for n in 0..self.memory.ghosts.len() {
+            let ghost = &self.memory.ghosts[n];
+            let ty = ghost.ty.clone();
+            let place = &ghost.pointer;
+            let far = at.offset.checked_sub(place.offset).filter(|_| place.base == at.base);
+            let whole = Type::Rec(ty.clone()).size(self.package).unwrap_or(0);
+            let Some(far) = far.filter(|far| far + size <= whole) else { continue };
+            let args = [self.shared(n)];
+            let is = self.contracts.shared[&*ty];
+            let mine = |s: &&checked::Step| {
+                let bytes = s.ty.size(self.package).unwrap_or(0);
+                Some(is.tasks[s.task].as_str()) == self.by
+                    && s.offset <= far
+                    && far + size <= s.offset + bytes
+            };
+            let same = before.read(at, size) == self.memory.read(at, size);
+            let fine = match is.steps.iter().find(mine) {
+                _ if same => true,
+                None => false,
+                Some(checked::Step { only: None, .. }) => true,
+                Some(checked::Step { only: Some(only), .. }) => {
+                    sure(Given::new(&args, before, &self.memory).holds(only))?
+                }
+            };
+            if !fine {
+                return Err(Stop::End(End::Misstep { ty, source }));
+            }
+            self.moved(n, before)?;
+            if let Some(rule) = self.unkept(n)? {
+                return Err(Stop::End(End::Unkept { ty, rule, source }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads or writes bytes that no other task may use at the same time.
+    fn no_race(&self, at: &Pointer, size: u64, writes: bool, source: u32) -> Run<()> {
+        let end = at.offset.saturating_add(size);
+        for (n, ghost) in self.memory.ghosts.iter().enumerate() {
+            let is = self.contracts.shared[&*ghost.ty];
+            let race = || Err(Stop::End(End::Race { ty: ghost.ty.clone(), source }));
+            let other = |s: &&checked::Step| Some(is.tasks[s.task].as_str()) != self.by;
+            if ghost.pointer.base == at.base {
+                let meets = |from: u64, bytes: u64| {
+                    let from = ghost.pointer.offset + from;
+                    from < end && at.offset < from + bytes
+                };
+                let whole = Type::Rec(ghost.ty.clone()).size(self.package).unwrap_or(0);
+                let field =
+                    |s: &checked::Step| meets(s.offset, s.ty.size(self.package).unwrap_or(0));
+                if writes && meets(0, whole) || is.steps.iter().filter(other).any(field) {
+                    return race();
+                }
+            }
+            let Some(ring) = &is.ring else { continue };
+            let args = [self.shared(n)];
+            let given = Given::new(&args, &self.memory, &self.memory);
+            let first = sure(given.pointer(&ring.memory.pointer))?;
+            let bytes = sure(given.count(&ring.memory.size))?;
+            if first.base != at.base || bytes.sign() != Sign::Plus {
+                continue;
+            }
+            let (from, to) = (sure(given.count(&ring.from))?, sure(given.count(&ring.to))?);
+            for place in at.offset..end {
+                let Some(q) = place.checked_sub(first.offset) else { continue };
+                if BigInt::from(q) >= bytes {
+                    break;
+                }
+                // The first byte of the stream from the start on that belongs
+                // there.
+                let mut far = (BigInt::from(q) - &from) % &bytes;
+                if far.sign() == Sign::Minus {
+                    far += &bytes;
+                }
+                let held = &from + far < to;
+                let fine = match (ghost.adds, writes) {
+                    (true, true) => !held,
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => held && ghost.takes,
+                };
+                if !fine {
+                    return race();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Tests what is claimed about a loop that starts over.

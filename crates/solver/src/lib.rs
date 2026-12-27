@@ -72,6 +72,22 @@ impl Query {
         result
     }
 
+    pub fn assertions(&self) -> Vec<Bool> {
+        self.solver.get_assertions()
+    }
+
+    /// Asks in Z3's general setup, instead of the one that it picks by the look
+    /// of the question. Some questions are only easy in one of the two.
+    pub fn ask_generally(&self, limits: Limits) -> Answer {
+        let general = Query::new(&self.assertions());
+        let mut params = Params::new();
+        params.set_bool("auto_config", false);
+        match general.solver.set_params(&params) {
+            Ok(()) => general.ask(limits),
+            Err(error) => Answer::Unknown(format!("the setup was not accepted: {error:?}")),
+        }
+    }
+
     pub fn ask(&self, limits: Limits) -> Answer {
         let Some(time) = limits.left() else { return Answer::Unknown("timeout".into()) };
         let mut params = Params::new();
@@ -104,7 +120,17 @@ impl Query {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let text = format!("(set-logic ALL)\n{}", self.solver.to_smt2());
+        /// Longer than this, a question is written in another way.
+        const LONG: usize = 4 << 20;
+        let mut text = self.solver.to_smt2();
+        if text.len() > LONG {
+            // What is said more than once is only written once inside of a
+            // single assertion. Many of them can be a hundred times as long.
+            // It is not done for all, since each new term can change what Z3
+            // tries first, and with it the examples that it finds.
+            text = Query::new(&[Bool::and(&self.assertions())]).solver.to_smt2();
+        }
+        let text = format!("(set-logic ALL)\n{text}");
         // Dropped after writing, which ends cvc5's input.
         child.stdin.take().expect("stdin is piped").write_all(text.as_bytes())?;
         let output = child.wait_with_output()?;

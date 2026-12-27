@@ -1,7 +1,7 @@
 //! What is known about the unknowns of a proof, whatever path is taken: the
 //! ranges of numbers, the bytes behind pointers, and what sums mean.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -13,10 +13,11 @@ use stemma_solver::z3::{FuncDecl, Sort};
 use stemma_solver::{Answer, Limits, Query};
 
 use crate::encode::{Encoded, Term, bv};
-use crate::memory::{self, Log, Memory};
+use crate::memory::{self, Log, Memory, Source};
 use crate::pointer::{Base, Pointer};
 use crate::recursive::Uses;
 use crate::relevant::Names;
+use crate::shared::{Common, Part};
 use crate::whole::{Nat, power};
 
 /// In bytes. Each one is a fact in every query.
@@ -59,6 +60,24 @@ pub struct Symbols<'a> {
     pub quiet: Bool,
     /// For conditions that are about no memory.
     pub empty: Memory,
+    /// Objects that several tasks use, by number.
+    pub(crate) common: RefCell<Vec<Rc<Common>>>,
+    /// Set once it is known which of these there are, and memory has their
+    /// positions.
+    pub(crate) settled: Cell<bool>,
+    /// The place that is looked at now, if it only stands for one where a claim
+    /// may be wrong.
+    here: RefCell<Option<Int>>,
+    /// The claims for which there are such places.
+    doubts: RefCell<HashMap<Int, HashSet<Bool>>>,
+    /// What was only learned for the sake of such a place.
+    doubted: RefCell<HashMap<Bool, Int>>,
+    /// Names of numbers that are hard to calculate with.
+    defined: RefCell<HashMap<Int, Int>>,
+    /// What says which numbers these are. Most questions are easier without it.
+    spelled: RefCell<HashSet<Bool>>,
+    /// Where a position is in a ring of some size.
+    pub(crate) places: OnceCell<FuncDecl>,
     next: Cell<u32>,
 }
 
@@ -78,6 +97,9 @@ pub struct Region {
     /// starts, and what its address is a multiple of. Otherwise 0.
     pub room: u64,
     pub align: u64,
+    /// Whether it was found on the way, such as behind the result of a call. It
+    /// may well be one that is known already.
+    found: bool,
     /// Nothing was ever written here but what a log says.
     empty: bool,
     /// What a constant holds, or nothing.
@@ -93,12 +115,21 @@ pub struct Region {
     /// The places whose bytes were asked for.
     asked: RefCell<Vec<Int>>,
     claims: RefCell<Vec<AllWritten>>,
+    /// If these are bytes that a call may have changed: what it left alone.
+    pub(crate) carried: OnceCell<Carried>,
     /// The objects that have no byte in common with this one, by the addresses
     /// of their regions here. All of them live as long as the symbols.
     apart: RefCell<Vec<*const Region>>,
     /// Objects that have no byte in common with so many bytes from a place here.
     outside: RefCell<Vec<(*const Region, Int, Int)>>,
+    /// Bytes from a place here that have none in common with so many bytes from
+    /// a place in another region.
+    parted: RefCell<Vec<Parted>>,
 }
+
+/// Where the bytes here start, and how many there are, and the same for the
+/// others in their region.
+type Parted = ((Int, Int), *const Region, (Int, Int));
 
 /// A sum up to a place, with the term for `place!0`.
 #[derive(Clone)]
@@ -116,6 +147,42 @@ struct AllWritten {
     from: Int,
     count: Int,
     log: Log,
+    /// If they are also a part of a stream.
+    part: Option<Part>,
+}
+
+/// What a call or other tasks that may change the bytes in a ring do not do to
+/// them.
+pub(crate) struct Carried {
+    /// What was there before.
+    pub old: Source,
+    pub size: Int,
+    /// Those that are not lost, if they were at their places.
+    pub part: Part,
+    /// Whether all of these are known to be at their places. Then nothing has to
+    /// be said about the stream.
+    pub all: bool,
+}
+
+impl Carried {
+    fn says(&self, region: &Region, at: &Int, symbols: &Symbols) {
+        // Written in the same way each time, so that nothing is asked twice.
+        let there = (&self.old.offset.value + at).simplify();
+        let written = memory::written_at(&self.old.region, &there, &self.old.log, symbols);
+        let old = memory::byte_at(&self.old.region, &there, &self.old.log, symbols);
+        let inside = Bool::and(&[&at.ge(0), &at.lt(&self.size), &written]);
+        let still = region.written.apply(&[at]).as_bool().expect("a truth value");
+        symbols.learn(inside.implies(&still));
+        if self.all {
+            let held = Bool::and(&[&inside, &self.part.reaches(at, &self.size)]);
+            let same = symbols.byte(region, at).eq(old.expect("a byte"));
+            return symbols.learn(held.implies(same));
+        }
+        let own = self.part.of.byte(&self.part.index(at, &self.size), symbols);
+        let held = old.expect("a byte").eq(&own);
+        let held = Bool::and(&[&inside, &self.part.reaches(at, &self.size), &held]);
+        symbols.learn(held.implies(symbols.byte(region, at).eq(&own)));
+    }
 }
 
 /// What is known about a region from the start.
@@ -125,12 +192,36 @@ pub struct Known {
     pub align: u64,
     pub filled: Vec<(u64, u64)>,
     pub empty: bool,
+    pub found: bool,
     pub constant: Vec<u8>,
 }
 
 impl AllWritten {
+    fn is(&self, from: &Int, count: &Int, log: &Log) -> bool {
+        self.from == *from && self.count == *count && memory::same_log(&self.log, log)
+    }
+
     fn covers(&self, at: &Int) -> Bool {
-        Bool::and(&[&at.ge(&self.from), &at.lt(&self.from + &self.count)])
+        let inside = Bool::and(&[&at.ge(&self.from), &at.lt(&self.from + &self.count)]);
+        match &self.part {
+            None => inside,
+            Some(part) => Bool::and(&[&inside, &part.reaches(&(at - &self.from), &self.count)]),
+        }
+    }
+
+    /// What it says about a place that it covers.
+    fn says(&self, region: &Region, at: &Int, symbols: &Symbols) -> Bool {
+        let written = memory::written_at(region, at, &self.log, symbols);
+        let Some(part) = &self.part else { return written };
+        let regions = symbols.regions.borrow().clone();
+        let region = regions.iter().find(|r| std::ptr::eq(&***r, region));
+        let Some(region) = region.cloned().or_else(|| part.local.clone()) else {
+            return written;
+        };
+        // Bytes always have a value of this kind.
+        let byte = memory::byte_at(&region, at, &self.log, symbols).expect("a byte");
+        let index = part.index(&(at - &self.from), &self.count);
+        Bool::and(&[&written, &byte.eq(part.of.byte(&index, symbols))])
     }
 }
 
@@ -163,6 +254,14 @@ impl<'a> Symbols<'a> {
             shared: Cell::new(false),
             quiet: Bool::fresh_const("quiet"),
             empty: Memory::default(),
+            common: RefCell::default(),
+            settled: Cell::new(false),
+            here: RefCell::default(),
+            doubts: RefCell::default(),
+            doubted: RefCell::default(),
+            defined: RefCell::default(),
+            spelled: RefCell::default(),
+            places: OnceCell::new(),
             next: Cell::new(0),
         }
     }
@@ -177,9 +276,72 @@ impl<'a> Symbols<'a> {
     }
 
     pub fn learn(&self, fact: Bool) {
+        let here = self.here.borrow().clone();
         if self.known.borrow_mut().insert(fact.clone()) {
+            if let Some(here) = here {
+                self.doubted.borrow_mut().insert(fact.clone(), here);
+            }
             self.facts.borrow_mut().push(fact);
+        } else if here.is_none() {
+            self.doubted.borrow_mut().remove(&fact);
         }
+    }
+
+    /// Says something about a place, which may only be there for some claims.
+    fn at_place(&self, at: &Int, say: impl FnOnce()) {
+        let doubtful = self.doubts.borrow().contains_key(at);
+        let before = self.here.replace(doubtful.then(|| at.clone()));
+        say();
+        self.here.replace(before);
+    }
+
+    /// Whether one of these is a claim that may be wrong at some place.
+    pub(crate) fn are_doubted(&self, claims: &HashSet<Bool>) -> bool {
+        self.doubts.borrow().values().any(|of| !of.is_disjoint(claims))
+    }
+
+    /// Whether a fact is about a place where some claim may be wrong, and none
+    /// of these is that claim. Then it does not help to prove them.
+    pub(crate) fn is_beside(&self, fact: &Bool, claims: &HashSet<Bool>) -> bool {
+        let (doubted, doubts) = (self.doubted.borrow(), self.doubts.borrow());
+        let of = doubted.get(fact).and_then(|at| doubts.get(at));
+        of.is_some_and(|of| of.is_disjoint(claims))
+    }
+
+    /// A name for a number that some bytes are, if they are in an object that
+    /// several tasks use. Sums with large factors are hard to calculate with.
+    pub(crate) fn named(&self, region: &Region, value: Int, width: u32) -> Int {
+        let of = |c: &Rc<Common>| matches!(&c.base, Base::Given(r) if std::ptr::eq(Rc::as_ptr(r), region));
+        if width == 8 || !self.common.borrow().iter().any(of) {
+            return value;
+        }
+        let name = self.define("field", value);
+        self.learn(name.ge(0));
+        self.learn(name.lt(crate::whole::power(width)));
+        name
+    }
+
+    /// A name for a number that is hard to calculate with, in proofs about what
+    /// several tasks use. What else is known about it is for the caller to say.
+    pub(crate) fn define(&self, what: &str, value: Int) -> Int {
+        if self.common.borrow().is_empty() {
+            return value;
+        }
+        if let Some(name) = self.defined.borrow().get(&value) {
+            return name.clone();
+        }
+        let name = Int::fresh_const(what);
+        let is = name.eq(&value);
+        self.spelled.borrow_mut().insert(is.clone());
+        self.learn(is);
+        self.defined.borrow_mut().insert(value, name.clone());
+        name
+    }
+
+    /// Whether a fact only says what a name was given to. Leaving it out can
+    /// only keep something from being proved.
+    pub(crate) fn spells(&self, fact: &Bool) -> bool {
+        self.spelled.borrow().contains(fact)
     }
 
     pub(crate) fn name(&self, what: &str) -> String {
@@ -207,7 +369,8 @@ impl<'a> Symbols<'a> {
 
     /// An unknown region.
     pub fn region(&self, name: &str) -> Rc<Region> {
-        self.region_of(name, Known::default())
+        let found = self.settled.get();
+        self.region_of(name, Known { found, ..Known::default() })
     }
 
     /// The region that a given object is in. It may be larger than the object.
@@ -252,6 +415,7 @@ impl<'a> Symbols<'a> {
             align: global.align,
             filled: vec![(0, global.size)],
             empty: false,
+            found: false,
             constant: bytes.clone(),
         };
         let start = Nat::constant(64, &BigUint::ZERO);
@@ -330,6 +494,7 @@ impl<'a> Symbols<'a> {
             room: known.room,
             align: known.align,
             filled: known.filled,
+            found: known.found,
             empty: known.empty,
             constant: known.constant,
             owns,
@@ -338,8 +503,10 @@ impl<'a> Symbols<'a> {
             written: FuncDecl::new(part("written"), &[&int], &Sort::bool()),
             asked: RefCell::default(),
             claims: RefCell::default(),
+            carried: OnceCell::new(),
             apart: RefCell::default(),
             outside: RefCell::default(),
+            parted: RefCell::default(),
         });
         self.learn(region.id.ge(1));
         self.learn(region.address.ge(1));
@@ -412,9 +579,23 @@ impl<'a> Symbols<'a> {
             return Bool::from_bool(false);
         }
         let written = region.written.apply(&[at]).as_bool().expect("a truth value");
+        let new = !region.asked.borrow().contains(at);
+        match self.here.borrow().as_ref() {
+            None => {
+                self.doubts.borrow_mut().remove(at);
+            }
+            Some(here) if here != at => {
+                let mut doubts = self.doubts.borrow_mut();
+                let of = doubts.get(here).cloned().unwrap_or_default();
+                if new || doubts.contains_key(at) {
+                    doubts.entry(at.clone()).or_default().extend(of);
+                }
+            }
+            Some(_) => {}
+        }
         // A claim about copied bytes asks about the place that they came from,
         // which can go on forever. Whatever is left out here is only missing.
-        if self.using.get() < DEEP && !region.asked.borrow().contains(at) {
+        if self.using.get() < DEEP && new {
             region.asked.borrow_mut().push(at.clone());
             let here = region.filled.iter().map(|(from, size)| {
                 let (from, end) = (region.start.further(*from), region.start.further(from + size));
@@ -428,6 +609,23 @@ impl<'a> Symbols<'a> {
             for claim in &claims {
                 self.use_claim(region, claim, at);
             }
+            if region.found {
+                // What is known of a stream may be known of this place, by another
+                // pointer that was found.
+                let regions = self.regions.borrow().clone();
+                let holds =
+                    |r: &&Rc<Region>| r.found && r.claims.borrow().iter().any(|c| c.part.is_some());
+                for other in regions.iter().filter(holds) {
+                    self.written(other, at);
+                }
+            }
+            if let Some(carried) = region.carried.get() {
+                self.at_place(at, || {
+                    self.using.set(self.using.get() + 1);
+                    carried.says(region, at, self);
+                    self.using.set(self.using.get() - 1);
+                });
+            }
         }
         written
     }
@@ -439,10 +637,12 @@ impl<'a> Symbols<'a> {
         {
             return;
         }
-        self.using.set(self.using.get() + 1);
-        let written = memory::written_at(region, at, &claim.log, self);
-        self.using.set(self.using.get() - 1);
-        self.learn(Bool::and(&[&claim.holds, &claim.covers(at)]).implies(&written));
+        self.at_place(at, || {
+            self.using.set(self.using.get() + 1);
+            let written = claim.says(region, at, self);
+            self.using.set(self.using.get() - 1);
+            self.learn(Bool::and(&[&claim.holds, &claim.covers(at)]).implies(&written));
+        });
     }
 
     /// The most that a number of bytes can be, if that is known.
@@ -486,6 +686,27 @@ impl<'a> Symbols<'a> {
                 }
             }
         }
+        // Whether two ranges of bytes surely have none in common.
+        let parted = |a: &Region, (f, m): &(Int, Int), b: &Region, (g, n): &(Int, Int)| {
+            let common =
+                Bool::and(&[&a.id.eq(&b.id), &m.gt(0), &n.gt(0), &f.lt(g + n), &g.lt(f + m)]);
+            let agrees = |q: &Query| matches!(q.ask_cvc5(limits), Ok(Some(false)));
+            query.with(&common, |q| matches!(q.ask(limits), Answer::Unsatisfiable))
+                && (!cross_check || query.with(&common, agrees))
+        };
+        if self.common.borrow().is_empty() {
+            return;
+        }
+        let ranges = regions.iter().flat_map(|r| r.ranges().into_iter().map(move |n| (r, n)));
+        let ranges: Vec<_> = ranges.collect();
+        for (i, (a, x)) in ranges.iter().enumerate() {
+            for (b, y) in ranges[..i].iter().filter(|(b, _)| !Rc::ptr_eq(a, b)) {
+                if parted(a, x, b, y) {
+                    a.parted.borrow_mut().push((x.clone(), Rc::as_ptr(b), y.clone()));
+                    b.parted.borrow_mut().push((y.clone(), Rc::as_ptr(a), x.clone()));
+                }
+            }
+        }
     }
 
     /// Finds out how many bytes there can be at most where the function relies
@@ -497,7 +718,9 @@ impl<'a> Symbols<'a> {
         let general = self.facts();
         let query = Query::new(general.iter().chain(facts));
         for region in self.regions.borrow().iter() {
-            for claim in region.claims.borrow().iter().filter(|c| c.count.as_u64().is_none()) {
+            let claims = region.claims.borrow();
+            let open = |c: &&AllWritten| c.count.as_u64().is_none() && c.part.is_none();
+            for claim in claims.iter().filter(open) {
                 let within = |most: u64| {
                     let more = claim.count.gt(Int::from_u64(most));
                     query.with(&more, |q| matches!(q.ask(limits), Answer::Unsatisfiable))
@@ -527,10 +750,24 @@ impl<'a> Symbols<'a> {
     /// since solvers answer them badly: if it holds, it is used for each byte
     /// that is asked about, and if not, there is one that was not written.
     pub fn all_written(&self, region: &Region, from: &Int, count: &Int, log: &Log) -> Bool {
-        if let Some(holds) = self.claimed(region, from, count, log) {
-            return holds;
+        self.all_are(region, from, count, log, None)
+    }
+
+    /// The same, and whether they are a part of a stream.
+    pub(crate) fn all_are(
+        &self,
+        region: &Region,
+        from: &Int,
+        count: &Int,
+        log: &Log,
+        part: Option<Part>,
+    ) -> Bool {
+        let same = |c: &&AllWritten| c.is(from, count, log) && c.part == part;
+        if let Some(claim) = region.claims.borrow().iter().find(same) {
+            return claim.holds.clone();
         }
         let claim = AllWritten {
+            part,
             holds: Bool::fresh_const("written"),
             from: from.clone(),
             count: count.clone(),
@@ -542,11 +779,18 @@ impl<'a> Symbols<'a> {
         }
         region.claims.borrow_mut().push(claim.clone());
         let missing = Int::fresh_const("missing");
-        let written = memory::written_at(region, &missing, log, self);
-        let absent = Bool::and(&[&claim.covers(&missing), &written.not()]);
-        self.learn(Bool::or(&[&claim.holds, &absent]));
-        // Other claims have to say something about this place too.
-        self.written(region, &missing);
+        let mut of = HashSet::from([claim.holds.clone()]);
+        if let Some(here) = self.here.borrow().as_ref() {
+            of.extend(self.doubts.borrow().get(here).cloned().unwrap_or_default());
+        }
+        self.doubts.borrow_mut().insert(missing.clone(), of);
+        self.at_place(&missing, || {
+            let written = claim.says(region, &missing, self);
+            let absent = Bool::and(&[&claim.covers(&missing), &written.not()]);
+            self.learn(Bool::or(&[&claim.holds, &absent]));
+            // Other claims have to say something about this place too.
+            self.written(region, &missing);
+        });
         claim.holds
     }
 
@@ -554,8 +798,7 @@ impl<'a> Symbols<'a> {
     /// before.
     pub fn claimed(&self, region: &Region, from: &Int, count: &Int, log: &Log) -> Option<Bool> {
         let known = region.claims.borrow();
-        let same =
-            |c: &&AllWritten| c.from == *from && c.count == *count && memory::same_log(&c.log, log);
+        let same = |c: &&AllWritten| c.is(from, count, log) && c.part.is_none();
         known.iter().find(same).map(|c| c.holds.clone())
     }
 
@@ -650,6 +893,25 @@ impl Region {
         self.outside.borrow().iter().any(same)
     }
 
+    /// The bytes that something is claimed about, if their number is not
+    /// constant: where they start, and how many there are.
+    pub fn ranges(&self) -> Vec<(Int, Int)> {
+        let mut all: Vec<(Int, Int)> = vec![];
+        for c in self.claims.borrow().iter().filter(|c| c.count.as_u64().is_none()) {
+            let range = (c.from.clone(), c.count.clone());
+            if !all.contains(&range) {
+                all.push(range);
+            }
+        }
+        all
+    }
+
+    /// Whether these two ranges have no byte in common.
+    pub fn is_parted(&self, here: &(Int, Int), other: &Region, there: &(Int, Int)) -> bool {
+        let same = |(a, r, b): &Parted| std::ptr::eq(*r, other) && a == here && b == there;
+        self.parted.borrow().iter().any(same)
+    }
+
     /// Whether these bytes are surely inside of the object that it was made for.
     pub fn is_in_object(&self, offset: &Nat, count: u64) -> bool {
         let at = self.start.distance(offset);
@@ -695,7 +957,15 @@ impl Region {
             let written = truth(&self.written.apply(&[&at]).as_bool()?)?
                 || filled(i)
                 || held.iter().any(|c| truth(&c.covers(&at)) == Some(true));
-            let byte = whole(&self.bytes.apply(&[&at]).as_int()?).unwrap_or(0) as u8;
+            // Nothing was said about most places. Bytes of a stream are the same
+            // ones there.
+            let part = held.iter().find_map(|c| Some((c, c.part.as_ref()?)));
+            let part = part.filter(|(c, _)| truth(&c.covers(&at)) == Some(true));
+            let byte = match part {
+                Some((c, part)) => part.of.peek(&part.index(&(&at - &c.from), &c.count)),
+                None => self.bytes.apply(&[&at]).as_int()?,
+            };
+            let byte = whole(&byte).and_then(|b| b.try_into().ok()).unwrap_or(0);
             bytes.push(written.then_some(byte));
         }
         let mut pointers: Vec<(u64, crate::value::Pointer)> = vec![];

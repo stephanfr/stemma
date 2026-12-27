@@ -1203,11 +1203,13 @@ private:
     if (!is_simple(a)) {
       if (!regions.contains(&a))
         return;
-      // A claim about a loop can name a variable of a class.
+      // A claim about a loop can name a variable of a class, or a number.
+      const llvm::Type &kept = *a.getAllocatedType();
       ir::Type pointer;
       pointer.mutable_ptr();
       declare(name_of(a), pointer,
-              found == source_names.end() || !a.getAllocatedType()->isStructTy()
+              found == source_names.end() ||
+                      !(kept.isStructTy() || kept.isIntegerTy())
                   ? ""
                   : found->second);
       if (!regions.at(&a).begin)
@@ -2435,13 +2437,60 @@ private:
           "cpp.overlapping-copy", where);
   }
 
+  /// A copy of as many bytes as the program finds out. Where they are only
+  /// matters if there are any.
+  void copy_some(const llvm::MemCpyInst &i, uint32_t where) {
+    const llvm::Value &to = *i.getRawDest(), &from = *i.getRawSource();
+    if (writes_constant(to, where))
+      return;
+    const ir::Expr count = operand(*i.getLength(), i);
+    const auto either = [](ir::Expr x, ir::Expr y) {
+      return apply(ir::OP_OR, {std::move(x), std::move(y)});
+    };
+    const auto must = [&](ir::Expr holds, const char *id) {
+      check(either(apply(ir::OP_EQ, {count, bits(64, 0)}), std::move(holds)),
+            id, where);
+    };
+    const auto usable = [&](const llvm::Value &pointer, uint64_t align) {
+      must(not_null(pointer, i), "cpp.null-pointer");
+      must(apply(ir::OP_LIVE, {operand(pointer, i)}), "cpp.lifetime");
+      must(apply(ir::OP_IN_BOUNDS, {operand(pointer, i), count}),
+           "cpp.out-of-bounds");
+      if (align > 1)
+        must(apply(ir::OP_ALIGNED, {operand(pointer, i), bits(64, align)}),
+             "cpp.misaligned");
+    };
+    usable(to, i.getDestAlign().valueOrOne().value());
+    usable(from, i.getSourceAlign().valueOrOne().value());
+    const auto part = [&](ir::Op op, const llvm::Value &of) {
+      return apply(op, {operand(of, i)});
+    };
+    const auto before = [&](const llvm::Value &first,
+                            const llvm::Value &second) {
+      return apply(ir::OP_ULE,
+                   {apply(ir::OP_BVADD, {part(ir::OP_OFFSET, first), count}),
+                    part(ir::OP_OFFSET, second)});
+    };
+    must(either(either(apply(ir::OP_NE, {part(ir::OP_REGION, to),
+                                         part(ir::OP_REGION, from)}),
+                       apply(ir::OP_EQ, {part(ir::OP_OFFSET, to),
+                                         part(ir::OP_OFFSET, from)})),
+                either(before(to, from), before(from, to))),
+         "cpp.overlapping-copy");
+    ir::Copy &made = *statement(where).mutable_copy();
+    *made.mutable_destination() = operand(to, i);
+    *made.mutable_source() = operand(from, i);
+    *made.mutable_count() = count;
+  }
+
   /// A copy of an object, or of the bytes that the source asks for.
   void copy(const llvm::MemCpyInst &i) {
     const uint32_t where = source(i);
     const auto *length = constant(i.getLength());
-    if (!length || i.isVolatile())
-      return gap("cpp.memory", "it copies a number of bytes that varies",
-                 where);
+    if (i.isVolatile() || !i.getLength()->getType()->isIntegerTy(64))
+      return gap("cpp.memory", "it makes a volatile copy", where);
+    if (!length)
+      return copy_some(i, where);
     const uint64_t bytes = length->getZExtValue();
     const llvm::Value &to = *i.getRawDest(), &from = *i.getRawSource();
     if (!bytes || writes_constant(to, where))

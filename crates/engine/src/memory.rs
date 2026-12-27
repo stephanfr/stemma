@@ -16,6 +16,7 @@ use stemma_solver::z3::ast::{Ast, Bool, Int};
 
 use crate::encode::{Encoded, Term, all};
 use crate::pointer::{Base, Pointer, Way, aligned, within};
+use crate::shared::Part;
 use crate::symbols::{Region, Symbols};
 use crate::whole::{Nat, int};
 
@@ -24,6 +25,9 @@ pub struct Memory {
     /// By number.
     pub own: BTreeMap<usize, Own>,
     pub log: Log,
+    /// The positions of objects that several tasks use, by the number of the
+    /// object and of the position.
+    pub counts: BTreeMap<(usize, usize), Int>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,11 +86,62 @@ pub struct Write {
     pub cell: Cell,
     /// If this is no write, but a moment when other tasks may have run.
     others: Option<Rc<Others>>,
+    /// How many bytes there are, if that is not constant. The cell then has no
+    /// end.
+    count: Option<Int>,
+    /// Bytes that these are all among: from where, and how many.
+    among: Option<(Int, Int)>,
+    pub whose: Whose,
     /// How many there are, with this one.
     length: usize,
 }
 
+/// What a write has to do with objects that several tasks use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Whose {
+    /// It is to this one, or its ring, and follows its rules.
+    pub common: Option<usize>,
+    /// The function did not do it.
+    pub foreign: bool,
+}
+
 impl Write {
+    /// The same write after others.
+    fn after(&self, earlier: Log, when: Bool) -> Log {
+        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+        Some(Rc::new(Write {
+            earlier,
+            when,
+            region: self.region.clone(),
+            offset: self.offset.clone(),
+            cell: self.cell.clone(),
+            others: self.others.clone(),
+            count: self.count.clone(),
+            among: self.among.clone(),
+            whose: self.whose,
+            length,
+        }))
+    }
+
+    /// How many bytes are written.
+    pub fn size(&self) -> Int {
+        self.count.clone().unwrap_or_else(|| Int::from_u64(self.cell.bytes))
+    }
+
+    /// The same if it is constant.
+    pub fn bytes(&self) -> Option<u64> {
+        self.count.is_none().then_some(self.cell.bytes)
+    }
+
+    /// Whether it has surely nothing to do with these bytes of a region.
+    fn is_clear_of(&self, region: &Region, bytes: &(Int, Int)) -> bool {
+        let object = self.count.is_none()
+            && self.region.is_in_object(&self.offset, self.cell.bytes)
+            && region.is_outside(&bytes.0, &bytes.1, &self.region);
+        let range = |among| region.is_parted(bytes, &self.region, among);
+        object || self.among.as_ref().is_some_and(range)
+    }
+
     /// Whether this stands for whatever other tasks did. They can have changed
     /// all memory that the function was given, but they end no object's life,
     /// and what had a value still has one.
@@ -504,6 +559,12 @@ fn relation(write: &Write, region: &Region, offset: &Nat, count: u64) -> Relatio
     {
         return Relation::Apart;
     }
+    if write.count.is_some() {
+        let apart = write.among.as_ref().is_some_and(|(from, size)| {
+            region.is_in_object(offset, count) && write.region.is_outside(from, size, region)
+        });
+        return if apart { Relation::Apart } else { Relation::Open };
+    }
     // They are both inside of their regions, so nothing wraps around.
     let Some(far) = write.offset.distance(offset) else { return Relation::Open };
     let around = (BigUint::from(1u8) << 64) - &far;
@@ -518,6 +579,10 @@ fn relation(write: &Write, region: &Region, offset: &Nat, count: u64) -> Relatio
 
 /// When a write is to the region.
 fn hits(write: &Write, region: &Region) -> Bool {
+    // Constants stay, whatever other tasks do.
+    if region.is_constant() && write.whose.foreign {
+        return no();
+    }
     match std::ptr::eq(&*write.region, region) {
         true => write.when.clone(),
         false => both(&write.when, &region.id.eq(&write.region.id)),
@@ -552,13 +617,31 @@ fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
         }
     }
     // Whatever nothing is missing from stays the same log.
-    writes[..from].iter().rev().fold(kept.clone(), |earlier, write| {
-        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
-        let (when, region) = (write.when.clone(), write.region.clone());
-        let (offset, cell) = (write.offset.clone(), write.cell.clone());
-        let others = write.others.clone();
-        Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }))
-    })
+    writes[..from]
+        .iter()
+        .rev()
+        .fold(kept.clone(), |earlier, write| write.after(earlier, write.when.clone()))
+}
+
+/// The same for bytes whose number is not constant, going by what is known to
+/// be separate from them.
+fn about(region: &Region, bytes: &(Int, Int), log: &Log) -> Log {
+    let mut writes = vec![];
+    let mut kept = log;
+    let mut from = 0;
+    let mut next = log;
+    while let Some(write) = next {
+        next = &write.earlier;
+        if write.is_clear_of(region, bytes) {
+            (kept, from) = (next, writes.len());
+        } else {
+            writes.push(write);
+        }
+    }
+    writes[..from]
+        .iter()
+        .rev()
+        .fold(kept.clone(), |earlier, write| write.after(earlier, write.when.clone()))
 }
 
 /// A value in memory that the function was given.
@@ -607,7 +690,7 @@ fn given(
             }
             Relation::Open => {
                 let far = &offset.value - &write.offset.value;
-                let size = Int::from_u64(write.cell.bytes);
+                let size = write.size();
                 let whole = matches!(&write.cell.content, Content::Value(t, _) if t == ty);
                 let (inside, skip) = match whole {
                     true => (far.eq(Int::from_i64(0)), Skip::Constant(0)),
@@ -653,7 +736,8 @@ fn original(region: &Region, offset: &Nat, ty: &Type, symbols: &Symbols) -> Enco
                 let byte = symbols.byte(region, &offset.further(i));
                 if lower == 0 { byte } else { byte * weight(lower) }
             });
-            Term::Nat(Nat::new(*width, each.reduce(|a, b| a + b).expect("at least one byte")))
+            let value = each.reduce(|a, b| a + b).expect("at least one byte");
+            Term::Nat(Nat::new(*width, symbols.named(region, value, *width)))
         }
         _ => unreachable!("it has a size"),
     };
@@ -673,7 +757,8 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
             log = &write.earlier;
             continue;
         }
-        if region.is_outside(&from.value, count, &write.region)
+        if write.count.is_none()
+            && region.is_outside(&from.value, count, &write.region)
             && write.region.is_in_object(&write.offset, write.cell.bytes)
         {
             log = &write.earlier;
@@ -755,7 +840,7 @@ fn byte_written(region: &Region, from: &Nat, by: u64, log: &Log, symbols: &Symbo
             }
             Relation::Open => {
                 let far = &at - &write.offset.value;
-                let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
+                let inside = Bool::and(&[&far.ge(0), &far.lt(write.size())]);
                 later.push((
                     both(&hit, &inside),
                     write.cell.written(&Skip::Some(far), &one, symbols),
@@ -783,7 +868,7 @@ pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bo
         let one = Int::from_i64(1);
         // Mostly a constant, and then there is no need to ask where it is.
         let far = (at - &write.offset.value).simplify();
-        if let Some(far) = far.as_i64() {
+        if let (Some(far), None) = (far.as_i64(), &write.count) {
             let Some(far) = u64::try_from(far).ok().filter(|far| *far < write.cell.bytes) else {
                 continue;
             };
@@ -794,7 +879,7 @@ pub fn written_at(region: &Region, at: &Int, log: &Log, symbols: &Symbols) -> Bo
             later.push((hit, written));
             continue;
         }
-        let inside = Bool::and(&[&far.ge(0), &far.lt(Int::from_u64(write.cell.bytes))]);
+        let inside = Bool::and(&[&far.ge(0), &far.lt(write.size())]);
         let written = write.cell.written(&Skip::Some(far), &one, symbols);
         later.push((both(&hit, &inside), written));
     }
@@ -810,7 +895,7 @@ impl Own {
     /// The same bytes in the way that given memory is kept: as what was there at
     /// first, which is nothing, and what was written to it. Only so can one read
     /// and write at a place that is not constant, such as an element of an array.
-    fn as_given(&self, owns: Vec<usize>, symbols: &Symbols) -> Source {
+    pub(crate) fn as_given(&self, owns: Vec<usize>, symbols: &Symbols) -> Source {
         if let Some(Cell { bytes, content: Content::Kept(source), written }) = self.cells.get(&0)
             && *bytes == self.size
             && certain(written)
@@ -875,7 +960,7 @@ impl Own {
 }
 
 /// A place in an object that starts somewhere in its region.
-fn sum(start: &Nat, offset: &Nat) -> Nat {
+pub(crate) fn sum(start: &Nat, offset: &Nat) -> Nat {
     match &start.known {
         Some(n) => offset.plus(n),
         None => Nat::new(64, &start.value + &offset.value),
@@ -899,6 +984,10 @@ fn either(condition: &Bool, new: Cell, old: Cells) -> Cell {
     let new = Rc::new(Cells::from([(0, new)]));
     Cell { bytes, content: Content::Either(condition.clone(), new, old.into(), 0), written: yes() }
 }
+
+/// Bytes of a region that what is meant is among: where they start, and how many
+/// there are.
+pub type Within = (Rc<Region>, (Int, Int));
 
 impl Memory {
     pub fn load(&self, pointer: &Pointer, ty: &Type, symbols: &Symbols) -> Encoded<Found> {
@@ -1016,10 +1105,60 @@ impl Memory {
     }
 
     fn note(&mut self, when: Bool, region: Rc<Region>, offset: Nat, cell: Cell) {
+        self.note_for(Whose::default(), when, region, offset, cell);
+    }
+
+    /// Notes a write to an object that several tasks use.
+    pub fn note_for(
+        &mut self,
+        whose: Whose,
+        when: Bool,
+        region: Rc<Region>,
+        offset: Nat,
+        cell: Cell,
+    ) {
         let earlier = self.log.take();
         let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
-        let others = None;
-        self.log = Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }));
+        let (others, count, among) = (None, None, None);
+        self.log = Some(Rc::new(Write {
+            earlier,
+            when,
+            region,
+            offset,
+            cell,
+            others,
+            count,
+            among,
+            whose,
+            length,
+        }));
+    }
+
+    /// Notes a write of so many bytes, a number that need not be constant. They
+    /// are what the cell starts with, and all among those that are given last.
+    pub fn note_some(
+        &mut self,
+        whose: Whose,
+        when: Bool,
+        (region, offset, count): (Rc<Region>, Nat, Int),
+        cell: Cell,
+        among: Option<(Int, Int)>,
+    ) {
+        let earlier = self.log.take();
+        let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
+        let (others, count) = (None, Some(count));
+        self.log = Some(Rc::new(Write {
+            earlier,
+            when,
+            region,
+            offset,
+            cell,
+            others,
+            count,
+            among,
+            whose,
+            length,
+        }));
     }
 
     /// Other tasks may have run. Nobody but the program knows its own memory.
@@ -1037,6 +1176,9 @@ impl Memory {
                 written: yes(),
             },
             others: Some(Rc::default()),
+            count: None,
+            among: None,
+            whose: Whose { common: None, foreign: true },
             length,
         }));
     }
@@ -1118,12 +1260,95 @@ impl Memory {
         symbols: &Symbols,
         surely: &dyn Fn(&Bool) -> bool,
     ) -> Encoded<()> {
+        if count.known.is_none() {
+            return self.copy_some(to, (from, &[]), &count.value, symbols, surely);
+        }
         let count = known(count, "a number of bytes to copy")?;
         if count == 0 {
             return Ok(());
         }
         let pieces = self.pieces(from, count, symbols)?;
         self.put(to, &pieces, count, symbols, surely)
+    }
+
+    /// The same for a number of bytes that is not constant. Those in the given
+    /// regions are all among the ranges that come with them.
+    pub fn copy_some(
+        &mut self,
+        to: &Pointer,
+        (from, among): (&Pointer, &[Within]),
+        count: &Int,
+        symbols: &Symbols,
+        surely: &dyn Fn(&Bool) -> bool,
+    ) -> Encoded<()> {
+        const ENDLESS: u64 = u64::MAX;
+        let mut found: Option<Cell> = None;
+        for way in &from.ways {
+            let source = match &way.base {
+                // There is nothing to copy then.
+                Base::Null => continue,
+                Base::Given(region) => {
+                    let known = among.iter().find(|(r, _)| Rc::ptr_eq(r, region));
+                    let log = known.map(|(_, bytes)| about(region, bytes, &self.log));
+                    let log = log.unwrap_or_else(|| self.log.clone());
+                    Source { region: region.clone(), offset: way.offset.clone(), log }
+                }
+                Base::Own(n) => {
+                    let owns = self.own.keys().copied().collect();
+                    let source = self.own[n].as_given(owns, symbols);
+                    Source { offset: sum(&source.offset, &way.offset), ..source }
+                }
+            };
+            let written = way.when.clone();
+            let cell = Cell { bytes: ENDLESS, content: Content::Kept(source), written };
+            found = Some(match found {
+                None => cell,
+                Some(other) => {
+                    let one = |cell| Rc::new(Cells::from([(0, cell)]));
+                    let content = Content::Either(way.when.clone(), one(cell), one(other), 0);
+                    Cell { bytes: ENDLESS, content, written: yes() }
+                }
+            });
+        }
+        let nothing = Cell { bytes: ENDLESS, content: Content::zeros(), written: no() };
+        let cell = found.unwrap_or(nothing);
+        let size = Nat::new(64, count.clone());
+        let there = [self.live(to), self.in_bounds(to, &size)];
+        let sure = there.iter().all(|b| certain(b) || surely(b));
+        for way in &to.ways {
+            let region = match &way.base {
+                Base::Null => continue,
+                Base::Given(region) => region,
+                Base::Own(_) => {
+                    return Err("a number of bytes to copy that is not constant".into());
+                }
+            };
+            let inside = within(&way.offset, count, &region.size.value);
+            let when = match sure {
+                true => way.when.clone(),
+                false => both(&way.when, &both(&region.live, &inside)),
+            };
+            let place = (region.clone(), way.offset.clone(), count.clone());
+            self.note_some(Whose::default(), when, place, cell.clone(), None);
+        }
+        Ok(())
+    }
+
+    /// Says whose the last write is.
+    pub fn mark(&mut self, whose: Whose) {
+        if let Some(last) = self.log.as_mut().and_then(Rc::get_mut) {
+            last.whose = whose;
+        }
+    }
+
+    /// Notes that the bytes last copied to given memory are all among these.
+    pub fn all_among(&mut self, region: &Rc<Region>, from: &Int, count: &Int) {
+        if let Some(last) = self.log.as_mut().and_then(Rc::get_mut)
+            && last.count.is_some()
+            && Rc::ptr_eq(&last.region, region)
+        {
+            last.among = Some((from.clone(), count.clone()));
+        }
     }
 
     pub fn fill(
@@ -1236,6 +1461,50 @@ impl Memory {
         Bool::or(&[&count.le(0), &all(&there)])
     }
 
+    /// Whether so many bytes are there, and may be written to. They need not have
+    /// a value yet.
+    pub fn writable(&self, pointer: &Pointer, count: &Int) -> Bool {
+        let size = Nat::new(64, count.clone());
+        let constant = |way: &&Way| matches!(&way.base, Base::Given(r) if r.is_constant());
+        let constant = pointer.ways.iter().filter(constant).map(|way| way.when.not());
+        let there = [self.live(pointer), self.in_bounds(pointer, &size)];
+        let there: Vec<Bool> = there.into_iter().chain(constant).filter(|b| !certain(b)).collect();
+        Bool::or(&[&count.le(0), &all(&there)])
+    }
+
+    /// Whether so many bytes are there and a part of a stream.
+    pub(crate) fn has_part(
+        &self,
+        pointer: &Pointer,
+        count: &Int,
+        part: Part,
+        symbols: &Symbols,
+    ) -> Bool {
+        let one = |way: &Way| {
+            let (region, from, log) = match &way.base {
+                Base::Null => return Ok(no()),
+                Base::Given(region) => (region.clone(), way.offset.clone(), &self.log),
+                Base::Own(n) => {
+                    let owns = self.own.keys().copied().collect();
+                    let Source { region, offset, log } = self.own[n].as_given(owns, symbols);
+                    let from = sum(&offset, &way.offset);
+                    let part = Part { local: Some(region.clone()), ..part.clone() };
+                    return Ok(symbols.all_are(&region, &from.value, count, &log, Some(part)));
+                }
+            };
+            let bytes = (from.value.clone(), count.clone());
+            let log = about(&region, &bytes, log);
+            Ok(symbols.all_are(&region, &from.value, count, &log, Some(part.clone())))
+        };
+        let there = [
+            self.live(pointer),
+            self.in_bounds(pointer, &Nat::new(64, count.clone())),
+            pointer.truth(one).expect("always known"),
+        ];
+        let there: Vec<Bool> = there.into_iter().filter(|b| !certain(b)).collect();
+        Bool::or(&[&count.le(0), &all(&there)])
+    }
+
     /// The memory that the program made and that one can get to from here.
     pub fn reached(&self, pointers: Vec<Pointer>) -> Vec<usize> {
         let mut waiting = pointers;
@@ -1269,6 +1538,13 @@ impl Memory {
     pub fn choose(self, condition: &Bool, mut other: Memory) -> Memory {
         let mut merged =
             Memory { log: chosen(condition, self.log, other.log), ..Memory::default() };
+        for (one, a) in self.counts {
+            let count = match other.counts.get(&one) {
+                Some(b) if *b != a => condition.ite(&a, b),
+                _ => a,
+            };
+            merged.counts.insert(one, count);
+        }
         for (n, a) in self.own {
             let Some(b) = other.own.remove(&n) else {
                 merged.own.insert(n, a);
@@ -1319,11 +1595,7 @@ fn chosen(condition: &Bool, a: Log, b: Log) -> Log {
     for (writes, side) in [(right, &otherwise), (left, condition)] {
         for w in writes.into_iter().rev() {
             let earlier = merged.take();
-            let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
-            let (when, region) = (both(side, &w.when), w.region.clone());
-            let (offset, cell) = (w.offset.clone(), w.cell.clone());
-            let others = w.others.clone();
-            merged = Some(Rc::new(Write { earlier, when, region, offset, cell, others, length }));
+            merged = w.after(earlier, both(side, &w.when));
         }
     }
     merged
@@ -1369,4 +1641,13 @@ fn together(condition: &Bool, a: Own, b: Own) -> Own {
         cells.insert(start, cell);
     }
     Own { live: pick(condition, &a.live, &b.live), cells, size: a.size, align: a.align }
+}
+
+/// A byte of given memory, going by the log.
+pub fn byte_at(region: &Rc<Region>, at: &Int, log: &Log, symbols: &Symbols) -> Encoded<Int> {
+    let place = Nat::new(64, at.clone());
+    match given(region, &place, &Type::Bv(8), log, symbols)?.value {
+        Term::Nat(n) => Ok(n.value),
+        _ => unreachable!("a byte"),
+    }
 }

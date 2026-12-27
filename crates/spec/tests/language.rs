@@ -591,8 +591,14 @@ fn errors_about_objects_say_what_is_wrong() {
             "type Range\nalways old low == low".into(),
             "2:8: `old` only has a meaning in what a loop keeps, and in what a function returns or leaves",
         ),
-        ("type Range\nreturns 1".into(), "2:1: expected `always`, not `returns`"),
-        ("type Range\nlet a = 1".into(), "2:1: expected `always`, not `let`"),
+        (
+            "type Range\nreturns 1".into(),
+            "2:1: expected `always`, `tasks`, `stream`, `position`, `ring` or the name of a task, not `returns`",
+        ),
+        (
+            "type Range\nlet a = 1".into(),
+            "2:1: expected `always`, `tasks`, `stream`, `position`, `ring` or the name of a task, not `let`",
+        ),
         (
             "type Range\nalways true\ntype Range\nalways true".into(),
             "3:6: `Range` has rules in two places",
@@ -644,7 +650,13 @@ fn errors_about_objects_say_what_is_wrong() {
         ),
         (
             format!("{p} requires apart(p, n, p) unspecified"),
-            "1:60: `apart` takes two objects, or two pairs of a pointer and a number of bytes",
+            "1:66: this is a pointer: `apart` also needs to know how many bytes there are, as in \
+             `apart(p, m, q, n)`",
+        ),
+        (
+            format!("{p} requires apart(p) unspecified"),
+            "1:60: `apart` takes two objects, two pairs of a pointer and a number of bytes, or an \
+             object and such a pair",
         ),
         (
             format!("{p} requires apart(p, p) unspecified"),
@@ -732,8 +744,176 @@ fn objects_read_as_english() {
             "It may change `a`, and nothing else.",
             "If `uint32(a.low)` equals 0, once it is done, `a` equals `old b`.",
             "In all other cases, once it is done, `a.high` equals `old a.high`.",
-            "Whoever calls it must make sure that the `n` bytes at `p` and the 1 bytes at `p + n` have none in common.",
+            "Whoever calls it must make sure that the `n` bytes at `p` and the byte at `p + n` have none in common.",
             "Always, it returns `p + n`.",
         ]
     );
+}
+
+fn with_shared() -> Package {
+    stemma_core::read_text(include_str!("../../../tests/core/shared.core")).unwrap()
+}
+
+/// The type `Ring` of the package, with one line replaced or added.
+fn ring(from: &str, to: &str) -> String {
+    let ring = "type Ring
+  tasks writer, reader
+  stream data
+  position start is uint32(first) every 2 * uint32(size)
+  position end is uint32(next) every 2 * uint32(size)
+  ring memory(bytes, uint32(size)) holds data[start .. end]
+  reader changes first
+  writer changes next";
+    assert!(from.is_empty() || ring.contains(from), "{from}");
+    match from {
+        "" => format!("{ring}{to}\n"),
+        _ => format!("{}\n", ring.replacen(from, to, 1)),
+    }
+}
+
+#[test]
+fn errors_about_shared_objects_say_what_is_wrong() {
+    let package = with_shared();
+    let contract = |clauses: &str| {
+        format!("{}contract fixed.take(r: Ring&)\n  changes r\n{clauses}", ring("", ""))
+    };
+    let returns = |what: &str| contract(&format!("  by reader\n  returns some b where {what}"));
+    let changes = |what: &str| ring("reader changes first", &format!("reader changes {what}"));
+    let always = |what: &str| ring("", &format!("\n  always {what}"));
+    let part = "r.data[r.start .. r.start + 1]";
+    let alone = "that memory is a part of a stream can only be said by itself or joined to others with `and`, and not in a condition";
+    let kinds = "expected `always`, `tasks`, `stream`, `position`, `ring` or the name of a task";
+    let cases = [
+        (ring("  tasks writer, reader\n", ""), format!("6:3: {kinds}, not `reader`")),
+        (ring("writer, reader", "writer, writer"), "2:17: there are two tasks `writer`".into()),
+        (ring("writer, reader", "writer, ring"), "2:17: `ring` has a fixed meaning here".into()),
+        (ring("", "\n  stream more"), "9:10: a type can only have one stream so far".into()),
+        (
+            ring("", "\n  ring memory(bytes, 1) holds data[start .. end]"),
+            "9:3: a type can only have one ring so far".into(),
+        ),
+        (ring("", "\n  helper changes first"), format!("9:3: {kinds}, not `helper`")),
+        (ring("stream data", "stream size"), "6:42: nothing here is called `data`".into()),
+        (ring("position end is", "position end"), "5:16: expected `is`, not `uint32`".into()),
+        (
+            ring("data[start .. end]", "data"),
+            "6:42: a ring holds a part of the stream, such as `data[start .. end]`".into(),
+        ),
+        (
+            changes("size"),
+            "7:18: `size` cannot change, since a position or the ring is measured by it".into(),
+        ),
+        (changes("first, first"), "7:25: this says twice how `reader` changes it".into()),
+        (changes("uint32(first)"), "7:18: this is not a field".into()),
+        (
+            changes("first where uint32(next) >= 1"),
+            "7:37: `next` can change at any time, so this cannot be about it".into(),
+        ),
+        (always("uint32(size) < missing"), "9:25: nothing here is called `missing`".into()),
+        (
+            contract("  by helper\n  unspecified"),
+            "11:6: there is no task `helper`, only `reader`, `writer`".into(),
+        ),
+        (
+            contract("  by reader, helper\n  unspecified"),
+            "11:14: there is no task `helper`, only `reader`, `writer`".into(),
+        ),
+        (
+            contract("  by reader, reader\n  unspecified"),
+            "11:14: this names `reader` twice".into(),
+        ),
+        (
+            returns("holds(r.start)"),
+            "12:30: `holds` takes a part of a stream, such as `data[a .. b]`, but this is a number".into(),
+        ),
+        (returns(&format!("r.start == 1 or holds({part})")), format!("12:24: {alone}")),
+        (
+            returns("writable(r.bytes, 1)"),
+            "12:24: `writable` can only stand after `requires` or `always`, by itself or joined to others with `and`".into(),
+        ),
+        (
+            ring("  ring memory(bytes, uint32(size)) holds data[start .. end]\n", "")
+                + &format!("contract fixed.take(r: Ring&)\n  by reader\n  requires holds({part})\n  unspecified"),
+            "10:12: nothing says that a ring holds a part of this stream".into(),
+        ),
+        (
+            "contract fixed.take(r: Ring&)\n  by reader\n  changes r\n  unspecified".into(),
+            "2:6: nothing says that several tasks use what this function is given; that takes `tasks` in the rules of a type".into(),
+        ),
+        (returns("uint8(b) == r.data"), "12:36: `uint8` cannot be compared with a stream".into()),
+        (
+            returns(&format!("{part} == {part}")),
+            "12:58: a part of a stream cannot be compared with a part of a stream".into(),
+        ),
+        (
+            returns(&format!("memory(r.bytes, 1) != {part}")),
+            "12:46: memory and a part of a stream can only be compared with `==`".into(),
+        ),
+        (returns(&format!("r.start == 1 or memory(r.bytes, 1) == {part}")), format!("12:24: {alone}")),
+        (returns(&format!("not memory(r.bytes, 1) == {part}")), format!("12:24: {alone}")),
+        (returns("r.start == r.missing"), "12:35: `Ring` has no field `missing`".into()),
+        (returns("r.low == 1"), "12:24: `Ring` has no field `low`".into()),
+    ];
+    for (text, message) in cases {
+        assert_eq!(error_in(&package, &text), Some(message), "{text}");
+    }
+    for text in [
+        ring("", ""),
+        contract("  by reader\n  unspecified"),
+        contract("  by reader, writer\n  unspecified"),
+        contract(&format!("  by reader\n  requires holds({part})\n  unspecified")),
+        contract("  by reader\n  requires writable(r.bytes, 8)\n  unspecified"),
+        returns(&format!("r.start == 1 and holds({part})")),
+        returns(&format!("memory(r.bytes, 1) == {part}")),
+        returns("old r.start <= r.start == uint32(r.first)"),
+        ring("tasks writer, reader", "tasks reader, writer"),
+        changes("first where uint32(first) >= uint32(old first)"),
+    ] {
+        assert_eq!(error_in(&package, &text), None, "{text}");
+    }
+}
+
+#[test]
+fn shared_objects_read_as_english() {
+    let text = ring(
+        "reader changes first",
+        "reader changes first where uint32(first) >= uint32(old first)",
+    ) + "contract fixed.full(r: Ring&, p: const uint8_t*, n: uint32)
+          by writer, reader
+          changes r
+          requires apart(r, p, 1) and memory(p, 1) == r.data[r.end .. r.end + 1]
+          requires writable(p, n) and holds(r.data[r.end .. r.end + n])
+          requires memory(p, n) == r.data[r.end .. r.end + n]
+          leaves r.end == old r.end + 1";
+    let items = parse(&text, START).unwrap();
+    let definitions = Definitions::new(&items).unwrap();
+    let [Item::Type(t), Item::Contract(c)] = &items[..] else { unreachable!() };
+    let mut said = english::a_type(t, &[], &definitions).contract;
+    said.extend(english::contract(c, &[], &definitions).contract);
+    assert_eq!(
+        said,
+        [
+            "Several tasks may use a `Ring` at the same time, but only one as each of these: `writer` and `reader`.",
+            "`data` stands for all bytes that will ever pass through it. Only proofs know them.",
+            "`start` is a count that never wraps around and only moves forward. The code keeps `uint32(first)`, the rest after dividing it by `2 * uint32(size)`.",
+            "`end` is a count that never wraps around and only moves forward. The code keeps `uint32(next)`, the rest after dividing it by `2 * uint32(size)`.",
+            "While it is in use, the `uint32(size)` bytes at `bytes` exist and hold the bytes of `data` from `start` up to but not including `end`: byte `i` of the stream is at `i` modulo `uint32(size)`.",
+            "The task `reader` may change `first`, and only so that `uint32(first)` is at least `uint32(old first)`.",
+            "The task `writer` may change `next`.",
+            "While it is in use, nobody changes anything else in it.",
+            "The tasks `writer` and `reader` may call it, also at the same time.",
+            "Whoever calls it must make sure that the byte at `p` is no part of `r` and the byte at `p` is byte `r.end` of `r.data`.",
+            "Whoever calls it must make sure that the `n` bytes at `p` exist but may never have been written and the bytes of `r.data` from `r.end` up to but not including `r.end + n` are at their places in its ring.",
+            "Whoever calls it must make sure that the `n` bytes at `p` are the bytes of `r.data` from `r.end` up to but not including `r.end + n`.",
+            "It may change `r`, and nothing else.",
+            "Always, once it is done, `r.end` equals `old r.end + 1`.",
+        ]
+    );
+    // The fixed form says the same.
+    for item in &items {
+        let form = english::canonical(item);
+        let again = parse(&form, START).unwrap();
+        assert_eq!(english::canonical(&again[0]), form);
+        assert!(form.contains("writer"), "{form}");
+    }
 }
