@@ -7,7 +7,7 @@ Every IPv4 packet starts with a header, which RFC 791 describes. It says how lon
 The parser is given a `byte_view`: a pointer and a number of bytes. Behind every view there really are that many bytes, and all of them have been written.
 
 ```stemma
-type minimaltcpip::byte_view
+type minstd::byte_view
   always readable(data_, length_)
 ```
 
@@ -78,7 +78,7 @@ define shows(header: minimaltcpip::ipv4_header, start: pointer, data: sequence o
 A view of no bytes at all points nowhere:
 
 ```stemma
-define covers(view: minimaltcpip::byte_view, start: pointer, length: int) =
+define covers(view: minstd::byte_view, start: pointer, length: int) =
   uint64(view.length_) == length and (length == 0 or view.data_ == start)
 ```
 
@@ -102,7 +102,7 @@ This holds for data of any length and with any content.
 The second parser takes a frame as it came from the network card. A frame has a buffer of 1,514 bytes, of which the first `length_` are in use.
 
 ```stemma
-type minimaltcpip::byte_buffer<1514>
+type minstd::byte_buffer<1514>
   always uint64(length_) <= 1514
   always readable(bytes_.elements_, length_)
 ```

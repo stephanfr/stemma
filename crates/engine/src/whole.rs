@@ -495,7 +495,8 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
         }
         // No bit is set in both.
         Op::Bvor | Op::Bvxor if a.zeros >= b.bound || b.zeros >= a.bound => {
-            below(x + y, a.bound.max(b.bound))
+            let sum = Nat::below(width, x + y, a.bound.max(b.bound));
+            Term::Nat(Nat { zeros: a.zeros.min(b.zeros), ..sum })
         }
         Op::Bvand | Op::Bvor | Op::Bvxor => {
             let (a, mask) = match (&a.known, &b.known) {

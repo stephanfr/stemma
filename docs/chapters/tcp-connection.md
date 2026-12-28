@@ -95,7 +95,7 @@ While the stack works on a connection, no other task changes its ordinary fields
 A segment, and whoever sends one, are never a part of the connection. The text of a segment and its SACK blocks lie in a packet, and not in the list of ranges that the connection writes to while it reads them. This list takes 792 bytes.
 
 ```stemma
-define outside(c: minimaltcpip::tcp_connection_block, v: minimaltcpip::byte_view) =
+define outside(c: minimaltcpip::tcp_connection_block, v: minstd::byte_view) =
   apart(c.receive_buffer_.ranges_.elements_.elements_ + (2^64 - 88), 792, v.data_, v.length_)
 define separate(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
   outside(c, s.payload_) and outside(c, s.sack_)

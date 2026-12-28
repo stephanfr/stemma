@@ -214,7 +214,7 @@ release() {
       --config "$out/ingest.json" --out "$out/facts" --work "$out/work" "${specs[@]}" >"$out/facts.txt"
     grep -E '^[0-9]+ (functions|branches) ' "$out/facts.txt"
   done
-  grep -q '^in _ZN12minimaltcpip11ipv4_header5parseENS_9byte_viewE$' build/release/minimaltcpip/facts.txt
+  grep -q '^in _ZN12minimaltcpip11ipv4_header5parseEN6minstd9byte_viewE$' build/release/minimaltcpip/facts.txt
 
   step "Release builds: the projects' own tests, with Clang and GCC"
   # Nothing is decided in minimalstdlib, so its audit build is the plain one.

@@ -19,9 +19,9 @@ using minimaltcpip::ipv4_header;
 #define BUILD(name)                                                            \
   namespace name {                                                             \
   ipv4_header::parse_result parse(byte_view) __asm__(                          \
-      #name "__ZN12minimaltcpip11ipv4_header5parseENS_9byte_viewE");           \
+      #name "__ZN12minimaltcpip11ipv4_header5parseEN6minstd9byte_viewE");      \
   uint16_t checksum(byte_view) __asm__(                                        \
-      #name "__ZN12minimaltcpip17internet_checksumENS_9byte_viewE");           \
+      #name "__ZN12minimaltcpip17internet_checksumEN6minstd9byte_viewE");      \
   }
 BUILD(plain)
 BUILD(facts)

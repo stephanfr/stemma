@@ -16,8 +16,8 @@ checked = ["-Og", "-fno-inline", "-fextend-variable-liveness=none"]
 release = ["-O2"]
 
 [commits]
-minimaltcpip = "53dee45bf27b716cc8ae9246e02bf82520ae55da"
-minimalstdlib = "61339dc0f5bcc6c3f99b39e6343a49bf19e95c3e"
+minimaltcpip = "50883a967fe12ab6285977d84427f6e469284eb4"
+minimalstdlib = "f1f51469fce2b678f81a09df4c336adea97ce291"
 minimalclib = "c6a565909101a173214be6f93d2f3bf45f9d30e9"
 minimalstdio = "f518ff60c223926e08b0f1467a673ad205f69ff2"
 

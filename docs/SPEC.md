@@ -131,7 +131,7 @@ A parameter that is a reference stands for the object it refers to, and `this` f
 ## What always holds for a type
 
 ```text
-type minimaltcpip::byte_view
+type minstd::byte_view
   always readable(data_, length_)
 ```
 

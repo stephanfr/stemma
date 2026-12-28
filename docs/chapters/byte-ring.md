@@ -165,7 +165,7 @@ contract minimaltcpip::byte_ring::next(this, most: uint64)
 A ring is given its memory, which may hold nothing yet. It uses no more than 2^30 bytes of it, and is empty at first.
 
 ```stemma
-type minimaltcpip::byte_region
+type minstd::byte_region
   always writable(data_, length_)
 
 contract minimaltcpip::byte_ring::byte_ring(this, storage: byte_region)

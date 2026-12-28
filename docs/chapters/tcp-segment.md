@@ -158,7 +158,7 @@ define mss_from(mss: minstd::optional<unsigned short>, data: sequence of uint8, 
 define shift_from(shift: minstd::optional<unsigned char>, data: sequence of uint8, at: int) =
   if at == 0 then not shift.has_value_ else shift.has_value_ and uint8(shift.value_) == data[at + 2]
 
-define sack_from(sack: minimaltcpip::byte_view, start: pointer, data: sequence of uint8, at: int) =
+define sack_from(sack: minstd::byte_view, start: pointer, data: sequence of uint8, at: int) =
   if at == 0 then uint64(sack.length_) == 0
   else covers(sack, start + at + 2, data[at + 1] - 2)
 

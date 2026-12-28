@@ -148,6 +148,14 @@ symbol "fixed.pour" function "fixed.pour"
   signature "fixed.pour(uint32_t)"
   at "x" 1:1-1:2
   hash "0000000000000000000000000000000000000000000000000000000000000201"
+symbol "broken.four" function "broken.four"
+  signature "broken.four(const uint8_t*, size_t)"
+  at "x" 92:1-92:2
+  hash "0000000000000000000000000000000000000000000000000000000000000301"
+symbol "fixed.four" function "fixed.four"
+  signature "fixed.four(const uint8_t*, size_t)"
+  at "x" 93:1-93:2
+  hash "0000000000000000000000000000000000000000000000000000000000000302"
 symbol "broken.bounds/0" loop "for" in "broken.bounds"
   signature "for"
   at "x" 1:3-1:9
@@ -849,4 +857,40 @@ program "fixed.pour" symbol "fixed.pour" {
     goto head  @3
   block done:
     return {}  @4
+}
+program "broken.four" symbol "broken.four" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  a: bv8, b: bv8, c: bv8, d: bv8
+  block entry:
+    if ult(n, 4:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 4:bv64)  check bounds  @1
+    assert initialized(p, 4:bv64)  check written  @1
+    a := load bv8, ptr_add(p, 3:bv64)  @1
+    b := load bv8, ptr_add(p, 2:bv64)  @1
+    c := load bv8, ptr_add(p, 1:bv64)  @1
+    d := load bv8, p  @1
+    return bvor(bvor(bvor(shl(zext<32>(a), 24:bv32), shl(zext<32>(b), 16:bv32)), shl(zext<32>(c), 8:bv32)), zext<32>(d))  @2
+  block empty:
+    return 0:bv32  @1
+}
+program "fixed.four" symbol "fixed.four" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  a: bv8, b: bv8, c: bv8, d: bv8
+  block entry:
+    if ult(n, 4:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 4:bv64)  check bounds  @1
+    assert initialized(p, 4:bv64)  check written  @1
+    a := load bv8, p  @1
+    b := load bv8, ptr_add(p, 1:bv64)  @1
+    c := load bv8, ptr_add(p, 2:bv64)  @1
+    d := load bv8, ptr_add(p, 3:bv64)  @1
+    return bvor(bvor(bvor(shl(zext<32>(a), 24:bv32), shl(zext<32>(b), 16:bv32)), shl(zext<32>(c), 8:bv32)), zext<32>(d))  @2
+  block empty:
+    return 0:bv32  @1
 }

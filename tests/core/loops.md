@@ -188,3 +188,18 @@ loop 1 of fixed.pour(c: Cup&, n: uint32)
   keeps uint32(i) <= n
   keeps uint32(c.level) == uint32(uint32(old c.level) + uint32(i))
 ```
+
+Four bytes put together with shifts and `or`, the most significant one first. The broken one reads them in the opposite order.
+
+```stemma
+contract broken.four(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 4:  returns uint32(2^24 * data[0] + 2^16 * data[1] + 2^8 * data[2] + data[3])
+  otherwise:    returns 0
+contract fixed.four(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 4:  returns uint32(2^24 * data[0] + 2^16 * data[1] + 2^8 * data[2] + data[3])
+  otherwise:    returns 0
+```
