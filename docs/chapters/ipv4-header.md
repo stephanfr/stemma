@@ -22,6 +22,23 @@ define be16(data: sequence of uint8, at: int) = 256 * data[at] + data[at + 1]
 define be32(data: sequence of uint8, at: int) = 65536 * be16(data, at) + be16(data, at + 2)
 ```
 
+A view reads numbers like this at any place. Of a number that runs past the end, the bytes that are not there count as zeros.
+
+```stemma
+define or_zero(data: sequence of uint8, at: int) = if at < size(data) then data[at] else 0
+
+contract minstd::byte_view::be16(this, offset: uint64)
+  let data = memory(this.data_, this.length_)
+  when offset + 2 <= size(data):  returns uint16(be16(data, offset))
+  otherwise:                      returns uint16(256 * or_zero(data, offset))
+
+contract minstd::byte_view::be32(this, offset: uint64)
+  let data = memory(this.data_, this.length_)
+  when offset + 4 <= size(data):  returns uint32(be32(data, offset))
+  otherwise:
+    returns uint32(2^24 * or_zero(data, offset) + 2^16 * or_zero(data, offset + 1) + 2^8 * or_zero(data, offset + 2))
+```
+
 The first byte holds two numbers: the version in its upper half, and in its lower half the length of the header, counted in units of 4 bytes. The length of the whole packet follows at byte 2.
 
 ```stemma

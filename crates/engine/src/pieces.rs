@@ -4,17 +4,22 @@
 //! one expression. To break the promise is to break one part of it, so a solver
 //! can also be asked about each part alone.
 
+use std::collections::VecDeque;
+
 use stemma_solver::z3::DeclKind;
 use stemma_solver::z3::ast::{Ast, Bool, Dynamic};
 
 /// So many at most. What is left then stays in one piece.
 const MOST: usize = 64;
 
+/// Terms that are settled, and others that may still be split, each with whether
+/// it has to hold.
+type Piece = (Vec<Bool>, Vec<(Bool, bool)>);
+
 /// Questions that each ask for a part: these can all be true at once only if
 /// they can in one of the pieces. Only what is denied is split. `None` if that
 /// is a single one.
 pub fn pieces(all: &[Bool]) -> Option<Vec<Vec<Bool>>> {
-    let mut done = vec![];
     let mut kept = vec![];
     let mut denied = vec![];
     for b in all.iter().flat_map(conjuncts) {
@@ -23,11 +28,28 @@ pub fn pieces(all: &[Bool]) -> Option<Vec<Vec<Bool>>> {
             None => kept.push(b),
         }
     }
-    // Each has what is settled, and what may still be split.
-    let mut waiting = vec![(kept, denied)];
-    while let Some((mut settled, mut open)) = waiting.pop() {
-        let Some((term, holds)) = open.pop() else {
-            done.push(settled);
+    // The promise comes last, and is split first. Otherwise the conditions for
+    // getting there, or those in it, could use up all pieces and leave most of
+    // it in one.
+    let promise = denied.pop();
+    let promised = divide(vec![(kept, promise.into_iter().collect())], true);
+    let all = promised.into_iter().map(|(settled, open)| {
+        let open = denied.iter().cloned().chain(open).collect();
+        (settled, open)
+    });
+    let done: Vec<_> = divide(all.collect(), false).into_iter().map(|(all, _)| all).collect();
+    (done.len() > 1).then_some(done)
+}
+
+/// Splits everything, or only what is denied and leaves the rest open. All take
+/// turns, so that no part with many of its own keeps another one whole.
+fn divide(pieces: Vec<Piece>, only_denied: bool) -> Vec<Piece> {
+    let mut done = vec![];
+    let mut waiting = VecDeque::from(pieces);
+    while let Some((mut settled, mut open)) = waiting.pop_front() {
+        let next = open.iter().rposition(|(_, holds)| !(only_denied && *holds));
+        let Some((term, holds)) = next.map(|n| open.remove(n)) else {
+            done.push((settled, open));
             continue;
         };
         let ways = match done.len() + waiting.len() < MOST {
@@ -37,15 +59,15 @@ pub fn pieces(all: &[Bool]) -> Option<Vec<Vec<Bool>>> {
         match ways {
             None => {
                 settled.push(if holds { term } else { term.not() });
-                waiting.push((settled, open));
+                waiting.push_front((settled, open));
             }
-            Some(ways) => waiting.extend(ways.into_iter().rev().map(|way| {
+            Some(ways) => waiting.extend(ways.into_iter().map(|way| {
                 let open = open.iter().cloned().chain(way).collect();
                 (settled.clone(), open)
             })),
         }
     }
-    (done.len() > 1).then_some(done)
+    done
 }
 
 fn kind(b: &Bool) -> Option<DeclKind> {
@@ -118,5 +140,27 @@ mod tests {
         assert!(matches!(answer, Answer::Unsatisfiable));
         // What is not denied is no promise.
         assert!(super::pieces(&[Bool::or(&[&a, &b])]).is_none());
+    }
+
+    /// Conditions with many cases do not keep the promise from being split.
+    #[test]
+    fn the_promise_is_split_first() {
+        let new = |name: &str, n: usize| Bool::new_const(format!("{name}{n}"));
+        let case = |n| Bool::and(&[&new("a", n), &new("b", n), &new("c", n)]);
+        let path: Vec<Bool> = (0..6).map(|n| case(n).not()).collect();
+        let promised: Vec<Bool> = (0..12).map(|n| new("p", n)).collect();
+        // The first part of the promise has such conditions itself.
+        let long = (0..100)
+            .fold(new("q", 0), |rest, n| Bool::and(&[&new("r", n), &new("s", n).implies(rest)]));
+        let promise = Bool::and(&[Bool::and(&path).implies(long), Bool::and(&promised)]);
+        let asked: Vec<Bool> = path.iter().cloned().chain([promise.not()]).collect();
+        let pieces = pieces(&asked).unwrap();
+        assert!(pieces.len() < 2 * MOST, "{}", pieces.len());
+        for p in &promised {
+            assert!(pieces.iter().any(|piece| piece.contains(&p.not())), "{p:?}");
+        }
+        let any: Vec<Bool> = pieces.iter().map(|p| Bool::and(p)).collect();
+        let differ = Bool::or(&any).iff(Bool::and(&asked)).not();
+        assert!(matches!(Query::new([&differ]).ask(Limits::default()), Answer::Unsatisfiable));
     }
 }
