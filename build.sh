@@ -141,7 +141,7 @@ targets() {
       proved_chapters both 7 ipv4-header internet-checksum
       # The ring that two tasks use at once, the flag to wake one of them, and the
       # buffers around both. This is by Z3 alone, too.
-      proved_chapters z3 42 tcp-send-buffer tcp-receive-buffer byte-ring wake-flag \
+      proved_chapters z3 43 tcp-send-buffer tcp-receive-buffer byte-ring wake-flag \
         ipv4-header internet-checksum
       # cvc5 cannot answer most of the questions about a whole connection. This
       # also reports how each requirement of RFC 9293 stands.

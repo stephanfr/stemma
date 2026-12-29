@@ -2,7 +2,7 @@
 
 What a connection has received waits in a buffer until the application reads it. The stack adds bytes at one end, the application takes them out at the other one, and both can be at work at the same time. Segments can also arrive out of order. Then the stack puts their bytes where they belong, past a gap, and keeps a list of these ranges until the gap is filled.
 
-The buffer is a [byte ring](byte-ring.md) and a [wake flag](wake-flag.md). All that is said there holds here too. This chapter does not cover the two functions `read` and `write` yet.
+The buffer is a [byte ring](byte-ring.md) and a [wake flag](wake-flag.md). All that is said there holds here too. This chapter does not cover the function `write` yet.
 
 ```stemma
 type minimaltcpip::tcp_receive_buffer<>
@@ -78,6 +78,25 @@ contract minimaltcpip::tcp_receive_buffer<>::finish(this)
 contract minimaltcpip::tcp_receive_buffer<>::finished(this)
   by application, stack
   returns some r where (not r or uint32(this.finished_) != 0) and (r or uint32(old this.finished_) == 0)
+```
+
+## Reading
+
+`read` hands out the oldest bytes that have not been read, in one piece and at most 2048 of them, and gives up those that the read before handed out. They are the right bytes of the stream, and they stay where they are until the next read: the contract says that they lie in the ring, and nobody writes over them there before the application gives them up.
+
+A read that finds nothing has set the flag, and looked again **after** that. So the application can go to sleep, and the stack will see the flag once it has added something. This also means that a read never comes back empty if there were bytes when it was called, since only the application takes any out.
+
+```stemma
+contract minimaltcpip::tcp_receive_buffer<>::read(this)
+  by application
+  changes this
+  returns some b where
+    uint64(b.length_) <= 2048 and
+    this.ring_.start == old this.ring_.read and this.ring_.read == old this.ring_.read + uint64(b.length_) and
+    (uint64(b.length_) == 0 or b.data_ == this.ring_.storage_.data_ + slot(uint32(old this.ring_.read_), uint64(this.ring_.storage_.length_))) and
+    (uint64(b.length_) == 0 or slot(uint32(old this.ring_.read_), uint64(this.ring_.storage_.length_)) + uint64(b.length_) <= uint64(this.ring_.storage_.length_)) and
+    memory(b.data_, b.length_) == this.ring_.data[old this.ring_.read .. old this.ring_.read + uint64(b.length_)] and
+    (uint64(b.length_) > 0 or waits(this.reader_waiting_.set_, this.ring_.read < this.ring_.end))
 ```
 
 ## Waking the reader

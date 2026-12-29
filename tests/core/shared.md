@@ -374,3 +374,20 @@ contract fixed.rings(r: Room&)
   changes r
   returns some wake where wake or nobody_waits(r.bell.up, uint32(r.lamp.level) > 0)
 ```
+
+The keeper can also put up the bell when a second look finds the lamp out. If the visitor lights it between the two looks, the keeper goes to sleep without a bell. `read` of the TCP receive buffer once had this fault. Without the visitor nothing goes wrong, so there is no example that could be run, and the question stays open. The broken keeper puts up no bell at all after finding the lamp out, which goes wrong without a visitor too. The corrected keeper always puts up the bell after finding the lamp out, and looks again.
+
+```stemma
+contract broken.naps(r: Room&)
+  by keeper
+  changes r
+  returns some lit where lit or waits(r.bell.up, uint32(r.lamp.level) > 0)
+contract open.naps(r: Room&)
+  by keeper
+  changes r
+  returns some lit where lit or waits(r.bell.up, uint32(r.lamp.level) > 0)
+contract fixed.naps(r: Room&)
+  by keeper
+  changes r
+  returns some lit where lit or waits(r.bell.up, uint32(r.lamp.level) > 0)
+```

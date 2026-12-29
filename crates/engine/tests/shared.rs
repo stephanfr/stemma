@@ -42,7 +42,7 @@ fn reports(start: &str, cross_check: bool) -> Vec<Report> {
 #[test]
 fn broken_functions_are_refuted() {
     let reports = reports("broken.", false);
-    assert_eq!(reports.len(), 25);
+    assert_eq!(reports.len(), 26);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Refuted, "{report:?}");
     }
@@ -51,20 +51,23 @@ fn broken_functions_are_refuted() {
 #[test]
 fn corrected_twins_are_proved() {
     let reports = reports("fixed.", true);
-    assert_eq!(reports.len(), 29);
+    assert_eq!(reports.len(), 30);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Proved, "{report:?}");
     }
 }
 
-/// Whether this is right depends on whether the guest does something meanwhile.
+/// Whether these are right depends on whether somebody else does something
+/// meanwhile.
 #[test]
 fn what_others_may_do_is_not_an_error() {
     let reports = reports("open.", true);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].verdict, Verdict::Unknown, "{:?}", reports[0]);
-    let refuted = reports[0].findings.iter().any(|f| matches!(f.outcome, Outcome::Refuted(_)));
-    assert!(!refuted, "{:?}", reports[0]);
+    assert_eq!(reports.len(), 2);
+    for report in reports {
+        assert_eq!(report.verdict, Verdict::Unknown, "{report:?}");
+        let refuted = report.findings.iter().any(|f| matches!(f.outcome, Outcome::Refuted(_)));
+        assert!(!refuted, "{report:?}");
+    }
 }
 
 #[test]

@@ -252,6 +252,21 @@ symbol "fixed.sleeps" function "fixed.sleeps"
   at "x" 1:1-1:2
   hash "0000000000000000000000000000000000000000000000000000000000000031"
 
+symbol "broken.naps" function "broken.naps"
+  signature "broken.naps()"
+  at "x" 1:1-1:2
+  hash "000000000000000000000000000000000000000000000000000000000000004a"
+
+symbol "open.naps" function "open.naps"
+  signature "open.naps()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000048"
+
+symbol "fixed.naps" function "fixed.naps"
+  signature "fixed.naps()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000049"
+
 symbol "broken.rings" function "broken.rings"
   signature "broken.rings()"
   at "x" 1:1-1:2
@@ -992,6 +1007,62 @@ program "fixed.sleeps" symbol "fixed.sleeps" {
   block entry:
     atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
     x := atomic load seq_cst bv32, r  @1
+    return !(x == 0:bv32)  @1
+}
+program "broken.naps" symbol "broken.naps" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, r  @1
+    if x == 0:bv32 then done else lit  @1
+  block lit:
+    y := atomic load seq_cst bv32, r  @1
+    if y == 0:bv32 then bell else done  @1
+  block bell:
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    goto done  @1
+  block done:
+    return !(x == 0:bv32)  @1
+}
+program "open.naps" symbol "open.naps" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, r  @1
+    y := atomic load seq_cst bv32, r  @1
+    if y == 0:bv32 then bell else done  @1
+  block bell:
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    if x == 0:bv32 then again else done  @1
+  block again:
+    x := atomic load seq_cst bv32, r  @1
+    goto done  @1
+  block done:
+    return !(x == 0:bv32)  @1
+}
+program "fixed.naps" symbol "fixed.naps" {
+  params  r: ptr as "r" to rec Room
+  returns bool
+  raises  none
+  locals  x: bv32, y: bv32
+  block entry:
+    x := atomic load seq_cst bv32, r  @1
+    if x == 0:bv32 then again else lit  @1
+  block again:
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    x := atomic load seq_cst bv32, r  @1
+    goto done  @1
+  block lit:
+    y := atomic load seq_cst bv32, r  @1
+    if y == 0:bv32 then bell else done  @1
+  block bell:
+    atomic store seq_cst bv32, ptr_add(r, 4:bv64), 1:bv32  @1
+    goto done  @1
+  block done:
     return !(x == 0:bv32)  @1
 }
 program "broken.rings" symbol "broken.rings" {
