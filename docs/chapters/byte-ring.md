@@ -43,7 +43,7 @@ contract minimaltcpip::byte_ring::append(this, bytes: byte_view)
     uint64(n) <= uint64(bytes.length_) and this.end == old this.end + uint64(n)
 ```
 
-The receive buffer adds bytes in two steps, because segments can arrive out of order. It first puts them where they belong, `offset` bytes past the end, and moves the end once the gap before them is filled. In between, `holds` says that they are there. No function of the producer may write over them, which is proved for each one.
+The receive buffer adds bytes in two steps, because segments can arrive out of order. It first puts them where they belong, `offset` bytes past the end, and moves the end once the gap before them is filled. In between, `holds` says that they are there. No function of the producer may write over them, which is proved for each one. It leaves out bytes only if there is no room for them, or if the ring is sealed.
 
 ```stemma
 contract minimaltcpip::byte_ring::put_past_end(this, offset: uint64, bytes: byte_view)
@@ -54,6 +54,7 @@ contract minimaltcpip::byte_ring::put_past_end(this, offset: uint64, bytes: byte
   returns some n where
     this.end == old this.end and uint64(n) <= uint64(bytes.length_) and
     (uint64(n) == 0 or offset + uint64(n) <= this.start + uint64(this.storage_.length_) - this.end) and
+    (uint64(n) == uint64(bytes.length_) or uint32(this.end_) >= 2^31 or offset + uint64(n) >= old this.start + uint64(this.storage_.length_) - this.end) and
     holds(this.data[this.end + offset .. this.end + offset + uint64(n)])
 ```
 

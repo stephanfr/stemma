@@ -141,7 +141,7 @@ targets() {
       proved_chapters both 9 ipv4-header internet-checksum
       # The ring that two tasks use at once, the flag to wake one of them, and the
       # buffers around both. This is by Z3 alone, too.
-      proved_chapters z3 45 tcp-send-buffer tcp-receive-buffer byte-ring wake-flag \
+      proved_chapters z3 46 tcp-send-buffer tcp-receive-buffer byte-ring wake-flag \
         ipv4-header internet-checksum
       # cvc5 cannot answer most of the questions about a whole connection. This
       # also reports how each requirement of RFC 9293 stands.
@@ -173,6 +173,12 @@ targets() {
       # A finished stream could go on.
       wrong_chapter 's/uint32(finished_) == 1 or/uint32(finished_) == 0 or/' tcp-receive-buffer \
         tcp_receive_buffer::finish byte-ring wake-flag ipv4-header internet-checksum
+      # The ranges of a new buffer have values, but not the padding after them.
+      wrong_chapter 's/elements_ + 96, 20)/elements_ + 96, 24)/' tcp-receive-buffer \
+        tcp_receive_buffer::tcp_receive_buffer byte-ring wake-flag ipv4-header internet-checksum
+      # A ring that is sealed takes nothing, even if there is room.
+      wrong_chapter 's/uint64(n) == uint64(bytes.length_) or uint32(this.end_) >= 2^31 or offset/uint64(n) == uint64(bytes.length_) or offset/' \
+        byte-ring byte_ring::put_past_end ipv4-header internet-checksum
       # A FIN in FIN-WAIT-1 would end the connection before ours is acknowledged.
       wrong_chapter 's/fin_wait_1 then closing/fin_wait_1 then time_wait/' tcp-connection close_peers_side \
         sequence-numbers ipv4-header internet-checksum tcp-connection-parts

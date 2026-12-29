@@ -31,6 +31,10 @@ record Lamp "Lamp" size 4 align 4 {
 record Bell "Bell" size 4 align 4 {
   up: bv32 offset 0
 }
+record Shelf "Shelf" size 12 align 4 {
+  places: mem8 offset 0
+  state: bv32 offset 8
+}
 record Room "Room" size 12 align 4 {
   lamp: rec Lamp offset 0
   bell: rec Bell offset 4
@@ -361,6 +365,41 @@ symbol "fixed.wait/0" loop "for" in "fixed.wait"
   signature "for (;;)"
   at "x" 1:1-1:2
   hash "000000000000000000000000000000000000000000000000000000000000002b"
+
+symbol "broken.builds" function "broken.builds"
+  signature "broken.builds()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000100"
+
+symbol "fixed.builds" function "fixed.builds"
+  signature "fixed.builds()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000101"
+
+symbol "fixed.flash" function "fixed.flash"
+  signature "fixed.flash(Lamp&, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000102"
+
+symbol "fixed.signals" function "fixed.signals"
+  signature "fixed.signals(Room&)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000103"
+
+symbol "broken.signals" function "broken.signals"
+  signature "broken.signals(Room&)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000104"
+
+symbol "broken.blinks" function "broken.blinks"
+  signature "broken.blinks(Room&)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000105"
+
+symbol "broken.counts" function "broken.counts"
+  signature "broken.counts(Room&)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000106"
 
 source 1 "x" 1:1-1:2
 
@@ -1221,4 +1260,75 @@ program "fixed.fill" symbol "fixed.fill" {
     if a == 0:bv8 then done else head  @1
   block done:
     return i  @1
+}
+program "broken.builds" symbol "broken.builds" {
+  params  s: ptr to result rec Shelf
+  returns {}
+  raises  none
+  block entry:
+    fill s, 0:bv8, 4:bv64  @1
+    store bv32, ptr_add(s, 8:bv64), 0:bv32  @1
+    return {}  @1
+}
+program "fixed.builds" symbol "fixed.builds" {
+  params  s: ptr to result rec Shelf
+  returns {}
+  raises  none
+  block entry:
+    fill s, 0:bv8, 8:bv64  @1
+    store bv32, ptr_add(s, 8:bv64), 0:bv32  @1
+    return {}  @1
+}
+program "fixed.flash" symbol "fixed.flash" {
+  params  l: ptr as "l" to rec Lamp, to: bv32 as "to"
+  returns {}
+  raises  none
+  block entry:
+    atomic store seq_cst bv32, l, to  @1
+    atomic store seq_cst bv32, l, 0:bv32  @1
+    return {}  @1
+}
+program "fixed.signals" symbol "fixed.signals" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}, y: bv32
+  block entry:
+    x := call "fixed.flash"(r, 100:bv32)  @1
+    y := atomic load seq_cst bv32, r  @1
+    assert ule(y, 0:bv32)  check order  @1
+    return {}  @1
+}
+program "broken.signals" symbol "broken.signals" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}, y: bv32
+  block entry:
+    x := call "fixed.flash"(r, 101:bv32)  @1
+    y := atomic load seq_cst bv32, r  @1
+    assert ule(y, 0:bv32)  check order  @1
+    return {}  @1
+}
+program "broken.blinks" symbol "broken.blinks" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}, y: bv32
+  block entry:
+    x := call "fixed.flash"(r, 0:bv32)  @1
+    y := atomic load seq_cst bv32, r  @1
+    assert ule(y, 0:bv32)  check order  @1
+    return {}  @1
+}
+program "broken.counts" symbol "broken.counts" {
+  params  r: ptr as "r" to rec Room
+  returns {}
+  raises  none
+  locals  x: {}, y: bv32
+  block entry:
+    x := call "fixed.flash"(r, 100:bv32)  @1
+    y := atomic load seq_cst bv32, r  @1
+    assert ult(0:bv32, y)  check order  @1
+    return {}  @1
 }

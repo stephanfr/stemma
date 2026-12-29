@@ -1342,6 +1342,15 @@ impl<'a: 'd, 'd> Resolver<'a, 'd> {
         if let Some(known) = self.uses.get(name) {
             return Ok(Some(known.clone()));
         }
+        // It is the same for whoever asks first, such as the rules that hold
+        // at the end of a constructor.
+        let before = std::mem::replace(&mut self.when, Moment::Before);
+        let found = self.shared_anew(name, t);
+        self.when = before;
+        found
+    }
+
+    fn shared_anew(&mut self, name: &str, t: &'d syntax::Type) -> Result<Option<Shared>> {
         let extra = t.stream.is_some() || !t.positions.is_empty() || t.ring.is_some();
         if t.tasks.is_empty() {
             return match extra {

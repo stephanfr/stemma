@@ -4,7 +4,8 @@
 
 use num_bigint::{BigInt, BigUint};
 use stemma_core::Op;
-use stemma_solver::z3::ast::{Bool, Int};
+use stemma_solver::z3::DeclKind;
+use stemma_solver::z3::ast::{Ast, Bool, Int};
 
 use crate::encode::{Term, all, any};
 use crate::symbols::Symbols;
@@ -120,9 +121,7 @@ impl Nat {
             return vec![];
         }
         let not = condition.not();
-        let these = these.into_iter().map(|(when, n)| (Bool::and(&[condition, &when]), n));
-        let those = those.into_iter().map(|(when, n)| (Bool::and(&[&not, &when]), n));
-        few(these.chain(those))
+        few(where_so(condition, &not, these).into_iter().chain(where_so(&not, condition, those)))
     }
 
     /// What its lowest bits are like once something is added that ends with so
@@ -249,6 +248,36 @@ impl Nat {
         }
         Nat::below(self.width, sum.unwrap_or_else(zero), mask.bits() as u32)
     }
+}
+
+/// Which of these constants are left where something holds. A condition is often
+/// about the number itself, such as that it is large. Then it is one of the cases
+/// or some of them, and all others are ruled out.
+fn where_so(holds: &Bool, fails: &Bool, all: Vec<(Bool, BigUint)>) -> Vec<(Bool, BigUint)> {
+    let under_not = |b: &Bool| match b.is_app() && b.decl().kind() == DeclKind::Not {
+        true => b.children()[0].as_bool(),
+        false => None,
+    };
+    let mut holds = holds.clone();
+    while let Some(again) = under_not(&holds).and_then(|b| under_not(&b)) {
+        holds = again;
+    }
+    let is_one = |case: &Bool| all.iter().any(|(when, _)| when == case);
+    let cases = |b: &Bool| -> Vec<Bool> {
+        match !is_one(b) && b.is_app() && b.decl().kind() == DeclKind::Or {
+            true => b.children().iter().filter_map(|c| c.as_bool()).collect(),
+            false => vec![b.clone()],
+        }
+    };
+    let (yes, no) = (cases(&holds), under_not(&holds).unwrap_or_else(|| fails.clone()));
+    let no = cases(&no);
+    if yes.iter().all(is_one) {
+        return all.into_iter().filter(|(when, _)| yes.contains(when)).collect();
+    }
+    if no.iter().all(is_one) {
+        return all.into_iter().filter(|(when, _)| !no.contains(when)).collect();
+    }
+    all.into_iter().map(|(when, n)| (Bool::and(&[&holds, &when]), n)).collect()
 }
 
 /// The same constants, each only once. None if there are too many.
@@ -541,4 +570,27 @@ fn two(op: Op, a: &Nat, b: &Nat, symbols: &Symbols) -> Option<Term> {
         Op::SdivOverflows => B(Bool::and(&[x.eq(power(width - 1)), y.eq(power(width) - 1)])),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions_rule_out_constants() {
+        let [a, b, c, other] = ["a", "b", "c", "other"].map(Bool::new_const);
+        let all = || (1u32..).zip([&a, &b, &c]).map(|(n, w)| (w.clone(), n.into())).collect();
+        let left = |holds: &Bool| {
+            let found = where_so(holds, &holds.not(), all());
+            found.iter().map(|(_, n)| u32::try_from(n).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&b), [2]);
+        assert_eq!(left(&b.not()), [1, 3]);
+        assert_eq!(left(&b.not().not()), [2]);
+        assert_eq!(left(&Bool::or(&[&a, &c])), [1, 3]);
+        assert_eq!(left(&Bool::or(&[&a, &c]).not()), [2]);
+        // What says nothing about the number rules nothing out.
+        assert_eq!(left(&other), [1, 2, 3]);
+        assert_eq!(left(&Bool::or(&[&a, &other])), [1, 2, 3]);
+    }
 }

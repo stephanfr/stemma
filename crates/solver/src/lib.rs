@@ -88,6 +88,18 @@ impl Query {
         }
     }
 
+    /// Asks with other random choices. For an example, they can be the difference
+    /// between a second and forever.
+    pub fn ask_otherwise(&self, seed: u32, limits: Limits) -> Answer {
+        let other = Query::new(&self.assertions());
+        let mut params = Params::new();
+        params.set_u32("random_seed", seed);
+        match other.solver.set_params(&params) {
+            Ok(()) => other.ask(limits),
+            Err(error) => Answer::Unknown(format!("the setup was not accepted: {error:?}")),
+        }
+    }
+
     pub fn ask(&self, limits: Limits) -> Answer {
         let Some(time) = limits.left() else { return Answer::Unknown("timeout".into()) };
         let mut params = Params::new();

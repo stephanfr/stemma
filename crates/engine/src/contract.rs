@@ -10,7 +10,7 @@ use std::sync::Arc;
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::ast::{ByteOrder, Package, Referred, Refers, Type};
 use stemma_solver::z3::Model;
-use stemma_solver::z3::ast::{BV, Bool, Int};
+use stemma_solver::z3::ast::{Ast, BV, Bool, Int};
 use stemma_solver::z3::{FuncDecl, Sort};
 use stemma_solver::{Answer, Query};
 use stemma_spec::checked::{
@@ -21,7 +21,7 @@ use stemma_spec::{Place, limits};
 
 use crate::check::Options;
 use crate::encode::{self, Encoded, Term, bv};
-use crate::memory::{Memory, Own, Within};
+use crate::memory::{Memory, Own, Within, never};
 use crate::pointer;
 use crate::recursive::{self, Frame};
 use crate::shared::{Common, Part as Stretch};
@@ -340,9 +340,10 @@ impl<'a> Scope<'a> {
                 Term::Int(i) => Numeral::Unbounded(i),
                 _ => unreachable!("resolved"),
             },
-            Number::Add(a, b) => {
-                self.calculated((a, b), widest, |a, b| a.bvadd(b), |a, b| a + b)?
-            }
+            Number::Add(a, b) => match self.in_a_row(n)? {
+                Some(n) => Numeral::Unbounded(n),
+                None => self.calculated((a, b), widest, |a, b| a.bvadd(b), |a, b| a + b)?,
+            },
             Number::Subtract(a, b) => {
                 self.calculated((a, b), widest, |a, b| a.bvsub(b), |a, b| a - b)?
             }
@@ -384,6 +385,64 @@ impl<'a> Scope<'a> {
             Number::Again(args) => {
                 Numeral::Unbounded(self.again(args)?.as_int().expect("a number"))
             }
+        })
+    }
+
+    /// The value of a sum that spells out a number in memory by its bytes, such
+    /// as `data[4] + 2^8 * data[5]`: what a program would read there. To put one
+    /// together from its bytes is hard for solvers.
+    fn in_a_row(&self, n: &Number) -> Encoded<Option<Int>> {
+        if !self.symbols.whole {
+            return Ok(None);
+        }
+        let mut bytes: Vec<(BigInt, &Bytes, &Number)> = vec![];
+        let mut waiting = vec![n];
+        while let Some(n) = waiting.pop() {
+            let (weight, of) = match n {
+                Number::Add(a, b) => {
+                    waiting.extend([&**a, &**b]);
+                    continue;
+                }
+                Number::Multiply(a, b) => match self.number(a)? {
+                    Numeral::Constant(by) => (by, &**b),
+                    _ => return Ok(None),
+                },
+                n => (BigInt::from(1), n),
+            };
+            let Number::Of { signed: false, width: 8, value } = of else { return Ok(None) };
+            let Expr::Element(sequence, place) = &**value else { return Ok(None) };
+            bytes.push((weight, sequence, place));
+        }
+        let count = bytes.len() as u64;
+        bytes.sort_by(|a, b| a.0.cmp(&b.0));
+        if self.symbols.package.header.byte_order == ByteOrder::Big {
+            bytes.reverse();
+        }
+        let (_, sequence, first) = bytes[0];
+        let constant = |n: &Number| Ok::<_, String>(self.integer(n)?.simplify().as_u64());
+        let Some(from) = constant(first)? else { return Ok(None) };
+        for (i, (weight, of, place)) in (0..).zip(&bytes) {
+            let lower = match self.symbols.package.header.byte_order {
+                ByteOrder::Little => i,
+                ByteOrder::Big => count - 1 - i,
+            };
+            let next = *of == sequence && constant(place)? == Some(from + i);
+            if !next || *weight != BigInt::from(1) << (8 * lower) {
+                return Ok(None);
+            }
+        }
+        let inside = constant(&sequence.size)?.is_some_and(|size| from + count <= size);
+        if !matches!(count, 2 | 4 | 8) || !inside {
+            return Ok(None);
+        }
+        let place = self.value(&sequence.pointer)?;
+        let place = place.pointer().add(&Nat::constant(64, &from.into()), self.symbols);
+        let memory = self.memory(sequence.when);
+        let found = memory.load(&place, &Type::Bv(8 * count as u32), self.symbols)?;
+        // Bytes that were stored as something else are read one by one.
+        Ok(match found.value {
+            Term::Nat(n) if never(&found.strange) => Some(n.value),
+            _ => None,
         })
     }
 
@@ -466,7 +525,14 @@ impl<'a> Scope<'a> {
     fn element(&self, sequence: &Bytes, place: &Number) -> Encoded<Int> {
         let pointer = self.value(&sequence.pointer)?;
         let (size, place) = (self.integer(&sequence.size)?, self.integer(place)?);
+        // A constant that was calculated has to be seen as one.
+        let constant = place.simplify();
+        let place = if constant.as_i64().is_some() { constant } else { place };
         let zero = Int::from_i64(0);
+        let end = size.simplify().as_i64();
+        if place.as_i64().is_some_and(|n| n < 0 || end.is_some_and(|end| n >= end)) {
+            return Ok(zero);
+        }
         let memory = self.memory(sequence.when);
         let byte = memory.byte(pointer.pointer(), &place, self.symbols)?;
         Ok(Bool::and(&[&place.ge(0), &place.lt(&size)]).ite(&byte, &zero))

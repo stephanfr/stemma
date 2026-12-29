@@ -4,7 +4,7 @@
 //! one expression. To break the promise is to break one part of it, so a solver
 //! can also be asked about each part alone.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use stemma_solver::z3::DeclKind;
 use stemma_solver::z3::ast::{Ast, Bool, Dynamic};
@@ -39,6 +39,49 @@ pub fn pieces(all: &[Bool]) -> Option<Vec<Vec<Bool>>> {
     });
     let done: Vec<_> = divide(all.collect(), false).into_iter().map(|(all, _)| all).collect();
     (done.len() > 1).then_some(done)
+}
+
+/// One question for each way of the condition with the most of them. Together
+/// they ask for the same. `None` if no condition has several.
+pub fn ways(all: &[Bool]) -> Option<Vec<Vec<Bool>>> {
+    let all: Vec<Bool> = all.iter().flat_map(conjuncts).collect();
+    let ways = |b: &Bool| match (kind(b), parts(b)) {
+        (Some(DeclKind::Or), Some(parts)) => parts,
+        _ => vec![],
+    };
+    let most = (0..all.len()).max_by_key(|n| ways(&all[*n]).len())?;
+    let each = ways(&all[most]);
+    let one = |way: Bool| {
+        let mut all = all.clone();
+        all[most] = way;
+        all
+    };
+    (each.len() > 1).then(|| each.into_iter().map(one).collect())
+}
+
+/// More terms than this are not simplified. In what is nested deeply, a solver
+/// can make many times as many out of them.
+const SMALL: usize = 500;
+
+/// Whether it is easy to see that this never holds: all of it if it is small,
+/// and otherwise one of its small parts.
+pub fn is_never(b: &Bool) -> bool {
+    let never = |b: &Bool| is_small(b) && b.simplify().as_bool() == Some(false);
+    never(b) || conjuncts(b).iter().any(never)
+}
+
+pub fn is_small(b: &impl Ast) -> bool {
+    let mut seen = HashSet::new();
+    let mut waiting = vec![Dynamic::from_ast(b)];
+    while let Some(term) = waiting.pop() {
+        if seen.len() > SMALL {
+            return false;
+        }
+        if seen.insert(term.clone()) {
+            waiting.extend(term.children());
+        }
+    }
+    true
 }
 
 /// Splits everything, or only what is denied and leaves the rest open. All take
@@ -162,5 +205,37 @@ mod tests {
         let any: Vec<Bool> = pieces.iter().map(|p| Bool::and(p)).collect();
         let differ = Bool::or(&any).iff(Bool::and(&asked)).not();
         assert!(matches!(Query::new([&differ]).ask(Limits::default()), Answer::Unsatisfiable));
+    }
+
+    /// Together the ways ask for exactly what was asked before.
+    #[test]
+    fn ways_ask_the_same() {
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(Bool::new_const);
+        let asked = Bool::and(&[&Bool::or(&[&a, &b]), &Bool::or(&[&b.not(), &c, &d])]);
+        let ways = ways(std::slice::from_ref(&asked)).unwrap();
+        assert_eq!(ways.len(), 3, "{ways:?}");
+        let any: Vec<Bool> = ways.iter().map(|w| Bool::and(w)).collect();
+        let differ = Bool::or(&any).iff(&asked).not();
+        assert!(matches!(Query::new([&differ]).ask(Limits::default()), Answer::Unsatisfiable));
+        // There is only one way for all of these to hold.
+        assert!(super::ways(&[Bool::and(&[&a, &b]), c]).is_none());
+        assert!(super::ways(&[]).is_none());
+    }
+
+    #[test]
+    fn what_never_holds_is_seen() {
+        let [a, b] = ["a", "b"].map(Bool::new_const);
+        let long = (0..SMALL).fold(a.clone(), |rest, n| {
+            let new = Bool::new_const(format!("n{n}"));
+            Bool::or(&[&new, &rest.not()])
+        });
+        assert!(!is_small(&long) && is_small(&a));
+        let wrong = Bool::and(&[&b, &b.not()]);
+        assert!(is_never(&wrong));
+        // One small part of something long is enough.
+        assert!(is_never(&Bool::and(&[&long, &Bool::or(&[&b, &b.not()]).not()])));
+        for possible in [&a, &long, &Bool::or(&[&wrong, &a])] {
+            assert!(!is_never(possible), "{possible:?}");
+        }
     }
 }

@@ -203,3 +203,20 @@ contract fixed.four(p: const uint8_t*, n: uint64)
   when n >= 4:  returns uint32(2^24 * data[0] + 2^16 * data[1] + 2^8 * data[2] + data[3])
   otherwise:    returns 0
 ```
+
+Four bytes that are loaded at once. This target puts the least significant one first, and the broken one says that it is the last one.
+
+```stemma
+contract broken.little(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 4:  returns uint32(2^24 * data[0] + 2^16 * data[1] + 2^8 * data[2] + data[3])
+  otherwise:    returns 0
+contract fixed.little(p: const uint8_t*, n: uint64)
+  let data = memory(p, n)
+  requires readable(p, n)
+  when n >= 4:  returns uint32(data[0] + 2^8 * data[1] + 2^16 * data[2] + 2^24 * data[3])
+  otherwise:    returns 0
+```
+
+`broken.sixteen` and `fixed.sixteen` have no contract. They give 16 bytes to a function that reads each of them, and free them after that. The broken one has only written 3 of them. To show that, the loop is followed for a few rounds, which never get to its end.

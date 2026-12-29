@@ -2,7 +2,7 @@
 //! reading of what Core means: it shares no code with the query generator, so
 //! that each can catch mistakes in the other.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use num_bigint::{BigInt, BigUint, Sign};
 use stemma_core::Op;
@@ -102,6 +102,9 @@ pub struct Interpreter<'a> {
     pub(crate) ghosts: Vec<Ghost>,
     /// Functions with a contract whose code is run all the same.
     pub(crate) followed: BTreeSet<String>,
+    /// Which of those calls also have to give what the contract asks for, by the
+    /// path to each.
+    pub(crate) summed: HashSet<Vec<(String, usize)>>,
     /// What its contract claims about wake-ups.
     pub(crate) claims: Vec<Claim>,
     /// What the function was given.
@@ -155,6 +158,7 @@ impl<'a> Interpreter<'a> {
             steps: u64::MAX,
             ghosts: vec![],
             followed: BTreeSet::new(),
+            summed: HashSet::new(),
             claims: vec![],
             args: vec![],
             memory: Store::new(package),
@@ -337,7 +341,11 @@ impl<'a> Interpreter<'a> {
                         {
                             self.promised(name, &args, path, statement.source)
                         } else if let Some(&callee) = self.programs.get(&(name.as_str(), safety)) {
-                            self.call(callee, args, path)
+                            let asked = match self.summed.contains(path) {
+                                true => self.expected(name, &args, statement.source),
+                                false => Ok(()),
+                            };
+                            asked.and_then(|()| self.call(callee, args, path))
                         } else {
                             return unsupported(format!("{name} has no program"));
                         };
@@ -402,22 +410,15 @@ impl<'a> Interpreter<'a> {
         Ok(value)
     }
 
-    /// A call of a function with a contract. `path` leads to the call.
-    fn promised(
-        &mut self,
-        callee: &str,
-        args: &[Value],
-        path: &[(String, usize)],
-        source: u32,
-    ) -> Run<Value> {
+    /// Whether a call gives a function what its contract asks for.
+    fn expected(&mut self, callee: &str, args: &[Value], source: u32) -> Run<()> {
         let contract = self.contracts[callee];
-        let common = self.given_to(contract, args);
-        for n in &common {
-            self.look(*n)?;
+        for n in self.given_to(contract, args) {
+            self.look(n)?;
         }
-        let before = self.memory.clone();
+        let before = &self.memory;
         let by = self.acting(contract, args);
-        let mut given = Given::new(args, &before, &before);
+        let given = Given::new(args, before, before);
         for (param, (p, arg)) in contract.params.iter().zip(args).enumerate() {
             let (Some(refers), Value::Ptr(pointer)) = (&p.refers, arg) else { continue };
             let there = before.has_place(self.package, pointer, &refers.ty)
@@ -440,6 +441,23 @@ impl<'a> Interpreter<'a> {
                 return Err(Stop::End(End::Unmet { callee: callee.into(), condition, source }));
             }
         }
+        Ok(())
+    }
+
+    /// A call of a function with a contract. `path` leads to the call.
+    fn promised(
+        &mut self,
+        callee: &str,
+        args: &[Value],
+        path: &[(String, usize)],
+        source: u32,
+    ) -> Run<Value> {
+        self.expected(callee, args, source)?;
+        let contract = self.contracts[callee];
+        let common = self.given_to(contract, args);
+        let before = self.memory.clone();
+        let by = self.acting(contract, args);
+        let mut given = Given::new(args, &before, &before);
         let mut applies = None;
         for (i, case) in contract.cases.iter().enumerate() {
             if applies.is_none() && sure(given.holds(&case.when))? {

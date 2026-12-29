@@ -16,6 +16,7 @@ use stemma_spec::checked::Waits;
 
 use crate::encode::{Encoded, Term, bv};
 use crate::memory::{self, Log, Memory, Source};
+use crate::pieces::is_small;
 use crate::pointer::{Base, Pointer};
 use crate::recursive::Uses;
 use crate::relevant::Names;
@@ -72,6 +73,7 @@ pub struct Symbols<'a> {
     /// The place that is looked at now, if it only stands for one where a claim
     /// may be wrong.
     here: RefCell<Option<Int>>,
+    pub(crate) seen: crate::memory::Seen,
     /// The claims for which there are such places.
     doubts: RefCell<HashMap<Int, HashSet<Bool>>>,
     /// What was only learned for the sake of such a place.
@@ -80,6 +82,8 @@ pub struct Symbols<'a> {
     defined: RefCell<HashMap<Int, Int>>,
     /// What says which numbers these are. Most questions are easier without it.
     spelled: RefCell<HashSet<Bool>>,
+    /// Facts that say what a claim means for one byte, each with the claim.
+    used: RefCell<HashMap<Bool, Bool>>,
     /// Where a position is in a ring of some size.
     pub(crate) places: OnceCell<FuncDecl>,
     next: Cell<u32>,
@@ -262,10 +266,12 @@ impl<'a> Symbols<'a> {
             claimed: RefCell::default(),
             settled: Cell::new(false),
             here: RefCell::default(),
+            seen: Default::default(),
             doubts: RefCell::default(),
             doubted: RefCell::default(),
             defined: RefCell::default(),
             spelled: RefCell::default(),
+            used: RefCell::default(),
             places: OnceCell::new(),
             next: Cell::new(0),
         }
@@ -290,6 +296,12 @@ impl<'a> Symbols<'a> {
         } else if here.is_none() {
             self.doubted.borrow_mut().remove(&fact);
         }
+    }
+
+    /// The place that what is learned now is about, if it may only be there for
+    /// some claims.
+    pub(crate) fn doubt(&self) -> Option<Int> {
+        self.here.borrow().clone()
     }
 
     /// Says something about a place, which may only be there for some claims.
@@ -341,6 +353,26 @@ impl<'a> Symbols<'a> {
         self.learn(is);
         self.defined.borrow_mut().insert(value, name.clone());
         name
+    }
+
+    /// Leaves out what claims say about single bytes, if nothing else says
+    /// anything about those claims. They could just as well be wrong then.
+    pub(crate) fn without_idle(&self, facts: Vec<Bool>, said: &[&Bool]) -> Vec<Bool> {
+        let used = self.used.borrow();
+        let (uses, others): (Vec<Bool>, Vec<Bool>) =
+            facts.iter().cloned().partition(|f| used.contains_key(f));
+        let mut live = self.names.truths(others.iter().chain(said.iter().copied()));
+        let mut waiting = uses;
+        loop {
+            let (new, idle): (Vec<Bool>, Vec<Bool>) =
+                waiting.into_iter().partition(|f| live.contains(&used[f]));
+            if new.is_empty() {
+                let idle: HashSet<Bool> = idle.into_iter().collect();
+                return facts.into_iter().filter(|f| !idle.contains(f)).collect();
+            }
+            live.extend(self.names.truths(new.iter()));
+            waiting = idle;
+        }
     }
 
     /// Whether a fact only says what a name was given to. Leaving it out can
@@ -642,11 +674,21 @@ impl<'a> Symbols<'a> {
         {
             return;
         }
+        // In an object, it is often clear from how far they are apart.
+        if claim.count.as_u64().is_some()
+            && is_small(at)
+            && is_small(&claim.from)
+            && claim.covers(at).simplify().as_bool() == Some(false)
+        {
+            return;
+        }
         self.at_place(at, || {
             self.using.set(self.using.get() + 1);
             let written = claim.says(region, at, self);
             self.using.set(self.using.get() - 1);
-            self.learn(Bool::and(&[&claim.holds, &claim.covers(at)]).implies(&written));
+            let fact = Bool::and(&[&claim.holds, &claim.covers(at)]).implies(&written);
+            self.used.borrow_mut().insert(fact.clone(), claim.holds.clone());
+            self.learn(fact);
         });
     }
 

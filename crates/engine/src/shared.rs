@@ -24,7 +24,7 @@ use crate::contract::{Contracts, Part as Expr, Scope, extent, parts, visit};
 use crate::encode::{self, Encoded, Term, all};
 use crate::execute::{Execution, Loops, What};
 use crate::interpret::changed;
-use crate::memory::{self, Cell, Cells, Content, Memory, Source, Whose};
+use crate::memory::{self, Cell, Cells, Content, Log, Memory, Source, Whose, about};
 use crate::pointer::{Base, Pointer};
 use crate::store::{Claim, Ghost};
 use crate::symbols::{Carried, Known, Region, Symbols};
@@ -844,7 +844,9 @@ impl<'a> Execution<'a> {
             let new = symbols.contents("shared", 0, vec![]);
             if let Some((part, all)) = keeps.clone() {
                 let (region, offset) = (region.clone(), way.offset.clone());
-                let old = Source { region, offset, log: before.log.clone() };
+                // Writes to other objects would be looked through for each byte.
+                let log = about(&region, &(offset.value.clone(), size.clone()), &before.log);
+                let old = Source { region, offset, log };
                 let carried = Carried { old, size: size.clone(), part, all };
                 assert!(new.carried.set(carried).is_ok(), "it is new");
             }
@@ -1141,7 +1143,10 @@ impl<'a> Execution<'a> {
         for way in &place.pointer().ways {
             let Base::Given(region) = &way.base else { continue };
             let at = &way.offset.value + &any;
-            let held = |log| {
+            // One of the bytes in the ring, so writes to other objects do not matter.
+            let these = (way.offset.value.clone(), size.clone());
+            let held = |log: &Log| {
+                let log = &about(region, &these, log);
                 let byte = memory::byte_at(region, &at, log, symbols)?;
                 let written = memory::written_at(region, &at, log, symbols);
                 Ok::<_, String>(Bool::and(&[&written, &byte.eq(&own)]))
@@ -1291,6 +1296,11 @@ impl<'a> Execution<'a> {
             ));
         }
         Ok((found, fits.first().copied()))
+    }
+
+    /// Whether this function is a task that a contract is for.
+    pub(crate) fn may_act(&self, contract: &'a Contract, args: &[Term]) -> Encoded<bool> {
+        Ok(contract.by.is_empty() || !self.fitting(contract, args)?.1.is_empty())
     }
 
     /// The same objects, and every task of the callee that this function can be.

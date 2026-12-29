@@ -4,12 +4,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use stemma_core::Op;
 use stemma_core::ast::*;
 use stemma_core::graph;
-use stemma_solver::z3::ast::{Bool, Int};
+use stemma_solver::z3::DeclKind;
+use stemma_solver::z3::ast::{Ast, Bool, Int};
 use stemma_spec::checked::{Bytes, Contract, Outcome, Truth};
 
 use crate::check::Options;
@@ -19,7 +21,7 @@ use crate::interpret::{Site, changed, payload, promise, statement_name};
 use crate::loops::Learned;
 use crate::memory::{Cell, Memory, Own, Within, certain, never};
 use crate::pointer::{Base, Pointer, Way};
-use crate::shared::{Tracked, Use, Watch, Who, counts, stays};
+use crate::shared::{Tracked, Use, Watch, Who, claims, counts, stays};
 
 use crate::symbols::Symbols;
 use crate::whole::Nat;
@@ -229,6 +231,11 @@ pub struct Execution<'a> {
     pub(crate) breaks: RefCell<HashMap<(String, u64, usize), bool>>,
     /// The functions with a contract whose code was followed all the same.
     pub(crate) followed: BTreeSet<String>,
+    /// The facts that are about steps inside of a call that was summed up by its
+    /// contract.
+    pub(crate) inside: Vec<Range<usize>>,
+    /// The paths to those calls.
+    pub(crate) summed: HashSet<Vec<(String, usize)>>,
 }
 
 /// To go back to an earlier point.
@@ -237,6 +244,8 @@ pub(crate) struct Mark([usize; 7]);
 #[derive(Clone)]
 pub(crate) struct State<'a> {
     pub when: Bool,
+    /// If nothing gets here, as a call before never returned: when it would have.
+    pub gone: Option<Bool>,
     pub variables: HashMap<&'a str, Term>,
     /// Variables that have a value, but not one that is known here.
     pub lost: BTreeSet<&'a str>,
@@ -245,6 +254,11 @@ pub(crate) struct State<'a> {
 }
 
 impl<'a> State<'a> {
+    /// When something would get here if every call returned.
+    fn way(&self) -> &Bool {
+        self.gone.as_ref().unwrap_or(&self.when)
+    }
+
     pub fn set(&mut self, variable: &'a str, value: Term) {
         self.lost.remove(variable);
         self.variables.insert(variable, value);
@@ -342,6 +356,8 @@ impl<'a> Execution<'a> {
             args: vec![],
             breaks: RefCell::default(),
             followed: BTreeSet::new(),
+            inside: vec![],
+            summed: HashSet::new(),
         }
     }
 
@@ -385,15 +401,17 @@ impl<'a> Execution<'a> {
         self.inlined.insert(&program.instance);
         let names = program.params.iter().map(|p| p.name.as_str());
         let variables = names.zip(args).collect();
-        let start = State { when, variables, lost: BTreeSet::new(), raised: vec![], memory };
+        let lost = BTreeSet::new();
+        let start = State { when, gone: None, variables, lost, raised: vec![], memory };
         let ways = self.follow(&Shape::new(program), None, start)?;
         self.active.pop();
         self.entered.pop();
 
-        let returned = ways.returned.into_iter().reduce(|(a, x, m), (b, y, n)| {
-            let (value, memory) = (x.choose(&a, &y), m.choose(&a, n));
-            (Bool::or(&[a, b]), value, memory)
-        });
+        let returned = meet(
+            ways.returned,
+            |(when, ..)| when,
+            |(_, x, m), (_, y, n), first, both| (both, x.choose(first, &y), m.choose(first, n)),
+        );
         Ok(Exits { returned, raised: ways.raised })
     }
 
@@ -418,6 +436,12 @@ impl<'a> Execution<'a> {
                 false => self.block(shape, b, state)?,
             };
             leaving.ends(&mut ways);
+            // A loop that is followed one by one ends where it cannot go on. The
+            // iteration after its last one would be followed for nothing.
+            let stays = |to: &usize| body.is_none_or(|body| body.contains(to));
+            if self.around > 0 && ways.left.iter().any(|(to, _)| !stays(to)) {
+                ways.left.retain(|(to, state)| !stays(to) || !self.cannot_be(state));
+            }
             for (to, state) in ways.left {
                 if only == Some(to) {
                     leaving.back.push(state);
@@ -670,7 +694,7 @@ impl<'a> Execution<'a> {
                     let args = args.iter().map(|a| eval(&state, a)).collect::<Run<Vec<_>>>()?;
                     let safety = program.view != View::Contract;
                     self.path.push((block.name.clone(), i));
-                    let memory = std::mem::take(&mut state.memory);
+                    let memory = state.memory.clone();
                     let (exits, returns) = if let Some(&promised) =
                         self.contracts.get(name.as_str())
                         && !self.goes_into(promised, &args).map_err(at)?
@@ -697,11 +721,29 @@ impl<'a> Execution<'a> {
                         if self.active.len() > self.options.depth {
                             return Err(at("calls nested too deeply".into()));
                         }
-                        (self.run(callee, args, state.when.clone(), memory)?, &callee.returns)
+                        let promised = self.contracts.get(name.as_str()).copied();
+                        let summed = match promised {
+                            Some(c) if self.sums_up(c, &args).map_err(at)? => {
+                                let here = (program.instance.as_str(), source);
+                                let (args, memory) = (args.clone(), memory.clone());
+                                let exits = self.promised(c, args, &state.when, memory, here);
+                                Some(exits.map_err(at)?)
+                            }
+                            _ => None,
+                        };
+                        let from = self.facts.len();
+                        let mut exits = self.run(callee, args, state.when.clone(), memory)?;
+                        if let Some(summed) = summed {
+                            exits = summed;
+                            self.inside.push(from..self.facts.len());
+                            self.summed.insert(self.path.clone());
+                        }
+                        (exits, &callee.returns)
                     };
                     self.path.pop();
 
-                    if !exits.raised.is_empty() {
+                    let raises = !exits.raised.is_empty();
+                    if raises {
                         let here = exits.raised.into_iter().map(|r| Raised { source, ..r });
                         let here: Vec<Raised> = here.collect();
                         match raises_to {
@@ -714,6 +756,7 @@ impl<'a> Execution<'a> {
                                 });
                                 let caught = State {
                                     when: Bool::or(&any),
+                                    gone: None,
                                     raised: here,
                                     memory: memory.expect("at least one").1,
                                     variables: state.variables.clone(),
@@ -737,8 +780,13 @@ impl<'a> Execution<'a> {
                             return Ok(ways);
                         }
                         None => {
-                            // The block is still read to its end.
-                            state.when = Bool::from_bool(false);
+                            // The block is still read to its end, with the
+                            // memory from before the call.
+                            let when = std::mem::replace(&mut state.when, Bool::from_bool(false));
+                            if !raises && !never(&when) {
+                                self.facts.push(when.not());
+                                state.gone = Some(when);
+                            }
                             if let Some(target) = target {
                                 let term = Term::fresh(target, returns, symbols).map_err(at)?;
                                 state.set(target, term);
@@ -775,6 +823,7 @@ impl<'a> Execution<'a> {
             // other solvers do not know.
             if condition.as_bool() != Some(true) {
                 next.when = Bool::and(&[&state.when, condition]);
+                next.gone = state.gone.as_ref().map(|gone| Bool::and(&[gone, condition]));
             }
             ways.left.push((shape.index[to], next));
         };
@@ -796,7 +845,7 @@ impl<'a> Execution<'a> {
                     });
                 }
                 go(then, &condition);
-                go(otherwise, &condition.not());
+                go(otherwise, &opposite(&condition));
             }
             EndingKind::Switch { value, cases, otherwise } => {
                 let value = eval(&state, value)?;
@@ -999,6 +1048,18 @@ impl<'a> Execution<'a> {
             self.followed.insert(contract.instance.clone());
         }
         Ok(follows)
+    }
+
+    /// Whether a call that is followed into the code is summed up by its contract
+    /// all the same. Each step in it is checked, but what comes after the call
+    /// need not look at them again. Only wake-ups that this function promises
+    /// something about can depend on moments in there.
+    fn sums_up(&self, contract: &'a Contract, args: &[Term]) -> encode::Encoded<bool> {
+        Ok(!self.wary
+            && self.watched.is_empty()
+            && contract.assumed.is_none()
+            && claims(contract).is_empty()
+            && self.may_act(contract, args)?)
     }
 
     fn promise(
@@ -1277,25 +1338,96 @@ pub(crate) fn pointers(term: &Term) -> Vec<Pointer> {
     }
 }
 
+/// If two paths only differ in which way the last branch went: what holds on
+/// both, and when it is the first one.
+fn parted(a: &Bool, b: &Bool) -> Option<(Bool, Bool)> {
+    let parts = |b: &Bool| match &b.children()[..] {
+        [x, y] if b.decl().kind() == DeclKind::And => Some((x.as_bool()?, y.as_bool()?)),
+        _ => None,
+    };
+    // The first branch of all has no condition before it.
+    if a.not() == *b || b.not() == *a {
+        return Some((Bool::from_bool(true), a.clone()));
+    }
+    let ((x, c), (y, d)) = (parts(a)?, parts(b)?);
+    (x == y && (c.not() == d || d.not() == c)).then_some((x, c))
+}
+
+/// Not this, and a constant if this is one.
+fn opposite(b: &Bool) -> Bool {
+    b.as_bool().map_or_else(|| b.not(), |b| Bool::from_bool(!b))
+}
+
+/// One or the other, without the branches whose two ways are both in there.
+fn either(a: &Bool, b: &Bool) -> Bool {
+    let parts = |b: &Bool| match b.is_app() && b.decl().kind() == DeclKind::Or {
+        true => b.children().iter().filter_map(|c| c.as_bool()).collect(),
+        false => vec![b.clone()],
+    };
+    let mut all = [parts(a), parts(b)].concat();
+    let pair = |all: &[Bool]| {
+        let mut pairs = (1..all.len()).flat_map(|j| (0..j).map(move |i| (i, j)));
+        pairs.find_map(|(i, j)| Some((i, j, parted(&all[i], &all[j])?.0)))
+    };
+    while let Some((i, j, both)) = pair(&all) {
+        all.remove(j);
+        all[i] = both;
+    }
+    match &all[..] {
+        [one] => one.clone(),
+        all => Bool::or(all),
+    }
+}
+
+/// Several ways as one. Where those of a branch meet again, it no longer matters
+/// how it went. If that were still said, each branch would make the conditions of
+/// all that comes after it longer.
+fn meet<T>(
+    mut all: Vec<T>,
+    when: impl Fn(&T) -> &Bool,
+    join: impl Fn(T, T, &Bool, Bool) -> T,
+) -> Option<T> {
+    let pair = |all: &[T]| {
+        let mut pairs = (1..all.len()).flat_map(|j| (0..j).map(move |i| (i, j)));
+        pairs.find_map(|(i, j)| Some((i, j, parted(when(&all[i]), when(&all[j]))?)))
+    };
+    while let Some((i, j, (both, first))) = pair(&all) {
+        let (b, a) = (all.remove(j), all.remove(i));
+        all.insert(i, join(a, b, &first, both));
+    }
+    all.into_iter().reduce(|a, b| {
+        let first = when(&a).clone();
+        let both = either(&first, when(&b));
+        join(a, b, &first, both)
+    })
+}
+
 pub(crate) fn merge(states: Vec<State>) -> State {
-    let mut states = states.into_iter();
-    let first = states.next().expect("at least one path leads here");
-    states.fold(first, |mut a, b| {
-        for (name, there) in b.variables {
-            match a.variables.get_mut(name) {
-                Some(here) => *here = here.choose(&a.when, &there),
-                // Not assigned on every path, so it is not read from here on.
-                None => {
-                    a.variables.insert(name, there);
-                }
+    meet(states, State::way, joined).expect("at least one path leads here")
+}
+
+/// Two states as one, given when it is the first one, and when any of them.
+fn joined<'a>(mut a: State<'a>, b: State<'a>, first: &Bool, both: Bool) -> State<'a> {
+    match (&a.gone, &b.gone) {
+        (None, None) => {}
+        (None, Some(_)) => return State { when: both, ..a },
+        (Some(_), None) => return State { when: both, ..b },
+        (Some(_), Some(_)) => return State { gone: Some(both), ..a },
+    }
+    for (name, there) in b.variables {
+        match a.variables.get_mut(name) {
+            Some(here) => *here = here.choose(first, &there),
+            // Not assigned on every path, so it is not read from here on.
+            None => {
+                a.variables.insert(name, there);
             }
         }
-        a.lost.extend(b.lost);
-        a.raised.extend(b.raised);
-        a.memory = a.memory.choose(&a.when, b.memory);
-        a.when = Bool::or(&[a.when, b.when]);
-        a
-    })
+    }
+    a.lost.extend(b.lost);
+    a.raised.extend(b.raised);
+    a.memory = a.memory.choose(first, b.memory);
+    a.when = both;
+    a
 }
 
 pub(crate) fn eval(state: &State, e: &Expr, symbols: &Symbols) -> encode::Encoded<Term> {
@@ -1363,4 +1495,45 @@ pub(crate) fn eval(state: &State, e: &Expr, symbols: &Symbols) -> encode::Encode
         Expr::NullRef => return Err("a reference to an object".into()),
         Expr::Seq { .. } => return Err("a sequence".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stemma_solver::{Answer, Limits, Query};
+
+    /// The conditions of the ways through the code get no longer where branches
+    /// meet, and say the same.
+    #[test]
+    fn branches_meet_again() {
+        let same = |x: &Bool, y: &Bool| {
+            let differ = x.iff(y).not();
+            matches!(Query::new([&differ]).ask(Limits::default()), Answer::Unsatisfiable)
+        };
+        let [path, a, b] = ["path", "a", "b"].map(Bool::new_const);
+        let on = |c: &Bool| Bool::and(&[&path, c]);
+        assert_eq!(either(&on(&a), &on(&a.not())), path);
+        assert_eq!(either(&on(&a.not()), &on(&a)), path);
+        // The first way leaves in the middle of the other ones.
+        let inner = on(&a.not());
+        let (c, d) = (Bool::and(&[&inner, &b]), Bool::and(&[&inner, &b.not()]));
+        assert_eq!(either(&either(&on(&a), &c), &d), path);
+        // These are not the two ways of one branch.
+        for (x, y) in [(on(&a), on(&b)), (on(&a), Bool::and(&[&b, &a.not()])), (a.clone(), on(&b))]
+        {
+            assert!(parted(&x, &y).is_none(), "{x:?} {y:?}");
+            assert!(same(&either(&x, &y), &Bool::or(&[&x, &y])));
+        }
+        let values =
+            [(on(&a), 1), (Bool::and(&[&inner, &b]), 2), (Bool::and(&[&inner, &b.not()]), 3)];
+        let met = meet(
+            values.to_vec(),
+            |(when, _)| when,
+            |(_, x), (_, y), first, both| {
+                assert!(same(first, if x == 1 { &a } else { &b }), "{first:?}");
+                (both, x * 10 + y)
+            },
+        );
+        assert_eq!(met, Some((path, 33)));
+    }
 }

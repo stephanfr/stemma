@@ -333,6 +333,47 @@ contract fixed.sees(r: const Room&)
   unspecified
 ```
 
+A flash of the lamp ends with the lamp out. All of its steps are still looked at, since the lamp may be too bright for the room in between. After the call it only matters what the contract says. The first broken one breaks the rule of the room with a step inside of the call, the second one does not do what the contract requires, and the third one takes the lamp to be lit after it.
+
+```stemma
+contract fixed.flash(l: Lamp&, to: uint32)
+  by lighter
+  changes l
+  requires uint32(to) >= 1
+  leaves uint32(l.level) == 0
+contract broken.signals(r: Room&)
+  by visitor
+  changes r
+  unspecified
+contract broken.blinks(r: Room&)
+  by visitor
+  changes r
+  unspecified
+contract broken.counts(r: Room&)
+  by visitor
+  changes r
+  unspecified
+contract fixed.signals(r: Room&)
+  by visitor
+  changes r
+  unspecified
+```
+
+## A new object
+
+What the rules of a shelf say about its places has to be true once the shelf is made, not before that. The broken one leaves half of them unwritten.
+
+```stemma
+type Shelf
+  tasks keeper, visitor
+  keeper changes state where uint32(state) >= uint32(old state)
+  always readable(places, 8)
+contract broken.builds()
+  returns some s where uint32(s.state) == 0
+contract fixed.builds()
+  returns some s where uint32(s.state) == 0
+```
+
 ## A loop around it
 
 The writer adds several bytes, one at a time, until there is no room. `old r.end` is where the ring ended when the function was called. None of the calls in the loop loses a byte that is at its place, so the loop loses none either.

@@ -9,7 +9,8 @@ use std::time::Duration;
 use num_bigint::BigUint;
 use stemma_core::Op;
 use stemma_core::ast::{Expr, Package, Program, Referred, Refers, StatementKind, Type};
-use stemma_solver::z3::ast::{Bool, Int};
+use stemma_solver::z3::DeclKind;
+use stemma_solver::z3::ast::{Ast, Bool, Int};
 use stemma_solver::{Answer, Limits, Query};
 use stemma_spec::checked::{Rule, Value};
 use stemma_spec::resolve::local_object;
@@ -1089,6 +1090,24 @@ impl<'a> Execution<'a> {
     /// the question harder.
     pub(crate) fn cannot_be(&self, state: &State<'a>) -> bool {
         let given = &self.facts[..self.given.min(self.facts.len())];
+        // The conditions can be enough with the few facts that are only about
+        // them, such as how large a number can be.
+        let general = self.symbols.facts();
+        let near = [given, &general].map(|facts| self.symbols.names.within(facts, &state.when));
+        if self.refuted(near.iter().flatten().chain([&state.when]), 300) {
+            return true;
+        }
+        // Often the last condition alone already does. What was decided before it
+        // can be long, and have nothing to do with it.
+        if let [_, last] = &state.when.children()[..]
+            && state.when.decl().kind() == DeclKind::And
+            && let Some(last) = last.as_bool()
+        {
+            let state = State { when: last, ..state.clone() };
+            if self.shown_from(given, &state.when.not(), &state, 300) {
+                return true;
+            }
+        }
         self.shown_from(given, &state.when.not(), state, 300)
     }
 
@@ -1122,7 +1141,10 @@ impl<'a> Execution<'a> {
         // A guess that takes long is not worth it.
         let limits = Limits { time: limits.time.min(Duration::from_millis(most)), ..limits };
         let query = Query::new(all);
-        matches!(query.ask(limits), Answer::Unsatisfiable)
+        // Asked with something more, Z3 starts at once. It would first prepare
+        // the question for longer than most of these guesses take.
+        let answer = query.with(&Bool::from_bool(true), |q| q.ask(limits));
+        matches!(answer, Answer::Unsatisfiable)
             && (!self.options.cross_check || matches!(query.ask_cvc5(limits), Ok(Some(false))))
     }
 }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stemma_core::ast::*;
 use stemma_solver::z3::Model;
-use stemma_solver::z3::ast::{Ast, Bool, Int};
+use stemma_solver::z3::ast::{Bool, Int};
 use stemma_solver::{Answer, Limits, Query};
 use stemma_spec::checked::{self, Contract, Rule};
 
@@ -14,10 +14,12 @@ use crate::contract::{
     needs_whole, required, valid_contents,
 };
 use crate::encode::{self, Encoded, Term};
-use crate::execute::{Execution, Exits, Free, Loops, Unsupported, What, programs_by_view};
+use crate::execute::{
+    Execution, Exits, Free, Loops, Obligation, Unsupported, What, programs_by_view,
+};
 use crate::interpret::{End, Interpreter, changed};
 use crate::memory::{Memory, certain, never};
-use crate::pieces::pieces;
+use crate::pieces::{is_never, pieces, ways};
 use crate::pointer::Base;
 use crate::recursive::ends;
 use crate::relevant::MANY;
@@ -290,7 +292,7 @@ fn check_as<'a>(
 
     let loose = &attempt.execution.loose;
     let mut open = vec![];
-    let trivial = |q: &Question| q.more.iter().any(|b| never(&b.simplify()));
+    let trivial = |q: &Question| q.more.iter().any(is_never);
     let mut settled: Vec<bool> = attempt.questions.iter().map(trivial).collect();
     let mut group = 0;
     let mut searches = SEARCHES;
@@ -477,38 +479,17 @@ impl Attempt<'_> {
     }
 
     fn ask(&self, question: &Question, small: &[Bool], options: &Options) -> Answered {
-        let symbols = &self.execution.symbols;
-        let facts = &symbols.facts()[..question.learned];
+        match self.is_easy(question, small, options) {
+            true => Answered::No,
+            false => self.ask_at_last(question, small, options),
+        }
+    }
+
+    /// The same with all that is known, once less has turned out not to be enough.
+    fn ask_at_last(&self, question: &Question, small: &[Bool], options: &Options) -> Answered {
+        let facts = &self.execution.symbols.facts()[..question.learned];
         let own = &self.execution.facts[..question.facts];
-        // Whatever is left out can only keep something from being proved.
-        let all: Vec<Bool> = own.iter().chain(facts).cloned().collect();
-        let easy: Vec<Bool> = all.into_iter().filter(|f| !symbols.spells(f)).collect();
-        let claims = symbols.names.truths(question.more.iter().chain(small));
-        let said = question.more.iter().chain(small);
-        if symbols.settled.get()
-            && !symbols.are_doubted(&claims)
-            && let Some(fewer) = symbols.names.plain(&easy, said)
-            && let Answered::No = self.ask_with(&fewer, &[], question, small, options)
-        {
-            return Answered::No;
-        }
-        let easy: Vec<Bool> = easy.into_iter().filter(|f| !symbols.is_beside(f, &claims)).collect();
-        for steps in NEAR {
-            let said = question.more.iter().chain(small);
-            if let Some(fewer) = symbols.names.choose(&easy, said, steps)
-                && let Answered::No = self.ask_with(&fewer, &[], question, small, options)
-            {
-                return Answered::No;
-            }
-        }
-        if easy.len() < MANY
-            && easy.len() < own.len() + facts.len()
-            && let Answered::No = self.ask_with(&easy, &[], question, small, options)
-        {
-            return Answered::No;
-        }
-        let said = own.iter().chain(&question.more).chain(small);
-        if let Some(fewer) = symbols.names.choose(facts, said, usize::MAX)
+        if let Some(fewer) = self.connected(question, small)
             && let Answered::No = self.ask_with(&fewer, own, question, small, options)
         {
             return Answered::No;
@@ -516,11 +497,114 @@ impl Attempt<'_> {
         self.ask_with(facts, own, question, small, options)
     }
 
+    /// The first model that somebody can use, when the question is about an
+    /// example. One of what is known in part is tried first: it comes sooner, and
+    /// whoever tries it runs it. Each turn makes other random choices.
+    fn find<T>(
+        &self,
+        question: &Question,
+        (turn, small): (u32, &[Bool]),
+        options: &Options,
+        run: impl Fn(&Model) -> Option<T>,
+    ) -> Option<T> {
+        if self.is_easy(question, small, options) {
+            return None;
+        }
+        let facts = &self.execution.symbols.facts()[..question.learned];
+        let own = &self.execution.facts[..question.facts];
+        if let Some(fewer) = self.connected(question, small) {
+            match self.ask_with(&fewer, own, question, small, options) {
+                Answered::No => return None,
+                Answered::Yes(model) => {
+                    if let Some(found) = run(&model) {
+                        return Some(found);
+                    }
+                }
+                Answered::Unknown(_) => {}
+            }
+        }
+        let query = self.query(facts, own, question, small);
+        if !self.execution.tracked.is_empty() {
+            return match self.answer(&query, options.limits) {
+                Answer::Satisfiable(model) => run(&model),
+                _ => None,
+            };
+        }
+        // Two short tries are more likely to find one than a long one is.
+        let limits = Limits { time: options.limits.time / 2, ..options.limits };
+        for seed in [2 * turn, 2 * turn + 1] {
+            match query.ask_otherwise(seed, limits) {
+                Answer::Satisfiable(model) => return run(&model),
+                Answer::Unsatisfiable => return None,
+                Answer::Unknown(_) => {}
+            }
+        }
+        None
+    }
+
+    /// What was learned that has to do with a question, if some of it has not.
+    fn connected(&self, question: &Question, small: &[Bool]) -> Option<Vec<Bool>> {
+        let symbols = &self.execution.symbols;
+        let own = &self.execution.facts[..question.facts];
+        let said = own.iter().chain(&question.more).chain(small);
+        symbols.names.choose(&symbols.facts()[..question.learned], said, usize::MAX)
+    }
+
+    /// Whether this is proved with only a part of what is known. Whatever is left
+    /// out can only keep something from being proved.
+    fn is_easy(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
+        let symbols = &self.execution.symbols;
+        let facts = &symbols.facts()[..question.learned];
+        let own = &self.execution.facts[..question.facts];
+        // What comes after a call only needs what its contract says about it.
+        let over = self.execution.inside.iter().filter(|r| r.end <= question.facts);
+        let over: HashSet<usize> = over.cloned().flatten().collect();
+        let outside = own.iter().enumerate().filter(|(i, _)| !over.contains(i)).map(|(_, f)| f);
+        let all: Vec<Bool> = outside.chain(facts).cloned().collect();
+        let easy: Vec<Bool> = all.into_iter().filter(|f| !symbols.spells(f)).collect();
+        let claims = symbols.names.truths(question.more.iter().chain(small));
+        let said = question.more.iter().chain(small);
+        if symbols.settled.get()
+            && !symbols.are_doubted(&claims)
+            && let Some(fewer) = symbols.names.plain(&easy, said)
+            && self.follows(&fewer, question, small, options)
+        {
+            return true;
+        }
+        let easy: Vec<Bool> = easy.into_iter().filter(|f| !symbols.is_beside(f, &claims)).collect();
+        for steps in NEAR {
+            let said = question.more.iter().chain(small);
+            if let Some(fewer) = symbols.names.choose(&easy, said, steps)
+                && self.follows(&fewer, question, small, options)
+            {
+                return true;
+            }
+        }
+        // What the checks in the code asked for follows from the rest.
+        let is_check = |o: &&Obligation| matches!(o.what, What::Check(_));
+        let checks = self.execution.obligations.iter().filter(is_check);
+        let checks: HashSet<&Bool> = checks.filter_map(|o| own.get(o.facts)).collect();
+        let few: Vec<Bool> = easy.into_iter().filter(|f| !checks.contains(f)).collect();
+        let said: Vec<&Bool> = question.more.iter().chain(small).collect();
+        let few = symbols.without_idle(few, &said);
+        let connected = symbols.names.choose(&few, said.into_iter(), usize::MAX).unwrap_or(few);
+        connected.len() < own.len() + facts.len()
+            && self.follows(&connected, question, small, options)
+    }
+
     /// The same for a promise that may be long. If it is too hard as a whole, it
     /// is proved part by part.
     fn ask_parts(&self, question: &Question, options: &Options) -> Answered {
         // Each part of a rule is easier, since fewer facts are about it.
-        let first = matches!(question.what, What::Stays { .. });
+        let shared = !self.execution.tracked.is_empty();
+        let many = question.facts + question.learned >= MANY;
+        let first = match question.what {
+            What::Stays { .. } => true,
+            What::Requires { .. } => shared,
+            // As a whole, these are only hard when a lot is known.
+            What::Kept(_) => shared && many,
+            _ => false,
+        };
         if first && let Some(answered) = self.ask_pieces(question, options) {
             return answered;
         }
@@ -536,7 +620,17 @@ impl Attempt<'_> {
     fn ask_pieces(&self, question: &Question, options: &Options) -> Option<Answered> {
         for more in pieces(&question.more)? {
             let part = Question { more, ..question.clone() };
-            match self.ask(&part, &[], options) {
+            if self.is_easy(&part, &[], options) {
+                continue;
+            }
+            // Each way to get there is easier than all of them together.
+            if let Some(ways) = ways(&part.more) {
+                let way = |more| Question { more, ..question.clone() };
+                if ways.into_iter().all(|more| self.is_easy(&way(more), &[], options)) {
+                    continue;
+                }
+            }
+            match self.ask_at_last(&part, &[], options) {
                 Answered::No => {}
                 // What breaks a part breaks the whole.
                 other => return Some(other),
@@ -563,6 +657,29 @@ impl Attempt<'_> {
         query.ask(limits)
     }
 
+    fn query(&self, facts: &[Bool], own: &[Bool], question: &Question, small: &[Bool]) -> Query {
+        // That others do nothing is only for examples. It is one of the things
+        // that they may do, so nothing is lost without it.
+        let symbols = self.execution.symbols;
+        let loud = (small.is_empty() && symbols.shared.get()).then(|| symbols.quiet.not());
+        let all = facts.iter().chain(own).chain(&question.more).chain(small).chain(&loud);
+        Query::new(all)
+    }
+
+    /// Whether these facts are enough. If they are not, nobody needs to know what
+    /// else is possible, so only a proof is checked by the other solver.
+    fn follows(
+        &self,
+        facts: &[Bool],
+        question: &Question,
+        small: &[Bool],
+        options: &Options,
+    ) -> bool {
+        let query = self.query(facts, &[], question, small);
+        matches!(self.answer(&query, options.limits), Answer::Unsatisfiable)
+            && (!options.cross_check || matches!(query.ask_cvc5(options.limits), Ok(Some(false))))
+    }
+
     fn ask_with(
         &self,
         facts: &[Bool],
@@ -571,12 +688,7 @@ impl Attempt<'_> {
         small: &[Bool],
         options: &Options,
     ) -> Answered {
-        // That others do nothing is only for examples. It is one of the things
-        // that they may do, so nothing is lost without it.
-        let symbols = self.execution.symbols;
-        let loud = (small.is_empty() && symbols.shared.get()).then(|| symbols.quiet.not());
-        let all = facts.iter().chain(own).chain(&question.more).chain(small).chain(&loud);
-        let query = Query::new(all);
+        let query = self.query(facts, own, question, small);
         let answer = self.answer(&query, options.limits);
         if options.cross_check && !matches!(answer, Answer::Unknown(_)) {
             let satisfiable = matches!(answer, Answer::Satisfiable(_));
@@ -853,10 +965,9 @@ impl<'a> Task<'a> {
             };
             let options = Options { cross_check: false, ..self.options.clone() };
             for question in attempt.questions.iter().filter(alike) {
-                for small in &small {
-                    if let Answered::Yes(model) = attempt.ask(question, small, &options)
-                        && let Ok(found) = self.confirmed(&attempt, question, &model)
-                    {
+                for (turn, small) in (0..).zip(&small) {
+                    let run = |model: &Model| self.confirmed(&attempt, question, model).ok();
+                    if let Some(found) = attempt.find(question, (turn, small), &options, run) {
                         finding.outcome = Outcome::Refuted(found);
                         break;
                     }
@@ -871,12 +982,10 @@ impl<'a> Task<'a> {
     /// A small counterexample without other tasks, run to be sure of it.
     fn small_example(&self, attempt: &Attempt, question: &Question) -> Option<Counterexample> {
         let options = Options { cross_check: false, ..self.options.clone() };
-        attempt.execution.symbols.small().into_iter().find_map(|mut small| {
+        (0..).zip(attempt.execution.symbols.small()).find_map(|(turn, mut small)| {
             small.extend(self.quietly(&attempt.execution));
-            let Answered::Yes(model) = attempt.ask(question, &small, &options) else {
-                return None;
-            };
-            self.confirmed(attempt, question, &model).ok()
+            let run = |model: &Model| self.confirmed(attempt, question, model).ok();
+            attempt.find(question, (turn, &small), &options, run)
         })
     }
 
@@ -921,14 +1030,10 @@ impl<'a> Task<'a> {
         let attempt = self.attempt(&symbols, Loops::Cut).ok()?;
         let question = attempt.questions.get(position)?;
         let options = Options { cross_check: false, ..self.options.clone() };
-        for small in symbols.small() {
-            if let Answered::Yes(model) = attempt.ask(question, &small, &options)
-                && let Ok(found) = self.confirmed(&attempt, question, &model)
-            {
-                return Some(found);
-            }
-        }
-        None
+        let run = |model: &Model| self.confirmed(&attempt, question, model).ok();
+        (0..)
+            .zip(&symbols.small())
+            .find_map(|(turn, small)| attempt.find(question, (turn, small), &options, run))
     }
 
     /// Runs a counterexample, to see that it is one.
@@ -959,6 +1064,7 @@ impl<'a> Task<'a> {
         let ghosts = attempt.execution.tracked.iter().map(|t| t.ghost(model));
         interpreter.claims = attempt.execution.not_yet();
         interpreter.followed = attempt.execution.followed.clone();
+        interpreter.summed = attempt.execution.summed.clone();
         interpreter.ghosts = ghosts.collect::<Option<_>>().ok_or_else(unreadable)?;
         let end = interpreter.run(self.program, values.clone());
         let start = &interpreter.start;

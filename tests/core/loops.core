@@ -152,6 +152,36 @@ symbol "broken.four" function "broken.four"
   signature "broken.four(const uint8_t*, size_t)"
   at "x" 92:1-92:2
   hash "0000000000000000000000000000000000000000000000000000000000000301"
+symbol "broken.little" function "broken.little"
+  signature "broken.little(const uint8_t*, uint64_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000110"
+
+symbol "fixed.little" function "fixed.little"
+  signature "fixed.little(const uint8_t*, uint64_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000111"
+
+symbol "sixteen" function "sixteen"
+  signature "sixteen(const uint8_t*)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000120"
+
+symbol "sixteen/0" loop "for" in "sixteen"
+  signature "for"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000121"
+
+symbol "broken.sixteen" function "broken.sixteen"
+  signature "broken.sixteen()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000122"
+
+symbol "fixed.sixteen" function "fixed.sixteen"
+  signature "fixed.sixteen()"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000123"
+
 symbol "fixed.four" function "fixed.four"
   signature "fixed.four(const uint8_t*, size_t)"
   at "x" 93:1-93:2
@@ -893,4 +923,76 @@ program "fixed.four" symbol "fixed.four" {
     return bvor(bvor(bvor(shl(zext<32>(a), 24:bv32), shl(zext<32>(b), 16:bv32)), shl(zext<32>(c), 8:bv32)), zext<32>(d))  @2
   block empty:
     return 0:bv32  @1
+}
+program "broken.little" symbol "broken.little" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  a: bv32
+  block entry:
+    if ult(n, 4:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 4:bv64)  check bounds  @1
+    assert initialized(p, 4:bv64)  check written  @1
+    a := load bv32, p  @1
+    return a  @2
+  block empty:
+    return 0:bv32  @1
+}
+program "fixed.little" symbol "fixed.little" {
+  params  p: ptr as "p", n: bv64 as "n"
+  returns bv32
+  raises  none
+  locals  a: bv32
+  block entry:
+    if ult(n, 4:bv64) then empty else there  @1
+  block there:
+    assert live(p) && in_bounds(p, 4:bv64)  check bounds  @1
+    assert initialized(p, 4:bv64)  check written  @1
+    a := load bv32, p  @1
+    return a  @2
+  block empty:
+    return 0:bv32  @1
+}
+program "sixteen" symbol "sixteen" {
+  params  p: ptr as "p"
+  returns bv8
+  raises  none
+  locals  i: bv64 as "i", s: bv8 as "s", x: bv8
+  block entry:
+    i := 0:bv64  @1
+    s := 0:bv8  @1
+    goto head  @1
+  block head loop "sixteen/0":
+    if ult(i, 16:bv64) then body else done  @1
+  block body:
+    assert initialized(ptr_add(p, i), 1:bv64)  check written  @1
+    x := load bv8, ptr_add(p, i)  @1
+    s := bvor(s, x)  @1
+    i := bvadd(i, 1:bv64)  @1
+    goto head  @1
+  block done:
+    return s  @1
+}
+program "broken.sixteen" symbol "broken.sixteen" {
+  returns bv8
+  raises  none
+  locals  p: ptr, s: bv8
+  block entry:
+    p := alloc 16:bv64, 1, stack  @1
+    fill p, 0:bv8, 3:bv64  @1
+    s := call "sixteen"(p)  @2
+    free p  @3
+    return s  @3
+}
+program "fixed.sixteen" symbol "fixed.sixteen" {
+  returns bv8
+  raises  none
+  locals  p: ptr, s: bv8
+  block entry:
+    p := alloc 16:bv64, 1, stack  @1
+    fill p, 0:bv8, 16:bv64  @1
+    s := call "sixteen"(p)  @2
+    free p  @3
+    return s  @3
 }

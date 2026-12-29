@@ -7,7 +7,7 @@
 //! that hits.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use num_bigint::BigUint;
@@ -92,6 +92,8 @@ pub struct Write {
     /// Bytes that these are all among: from where, and how many.
     among: Option<(Int, Int)>,
     pub whose: Whose,
+    /// One way of what it writes is what was there already.
+    as_before: bool,
     /// How many there are, with this one.
     length: usize,
 }
@@ -119,6 +121,7 @@ impl Write {
             count: self.count.clone(),
             among: self.among.clone(),
             whose: self.whose,
+            as_before: self.as_before,
             length,
         }))
     }
@@ -145,15 +148,15 @@ impl Write {
     /// If what it writes is what was there already under a condition: that, and
     /// what it writes otherwise. The log before it is then only gone through
     /// once. With each such write in it, it would else be twice as often.
+    ///
+    /// This stays so when the log is written anew without the writes that some
+    /// bytes have nothing to do with, or together with another one, since those
+    /// are not there when this one is.
     fn or_as_before(&self) -> Option<(&Bool, &Cell)> {
-        let Content::Either(same, old, new, 0) = &self.cell.content else { return None };
-        let (Some(old), Some(new)) = (old.get(&0), new.get(&0)) else { return None };
-        let Content::Kept(old) = &old.content else { return None };
-        let as_before = certain(&self.cell.written)
-            && Rc::ptr_eq(&old.region, &self.region)
-            && old.offset.value == self.offset.value
-            && same_log(&old.log, &self.earlier);
-        as_before.then_some((same, new))
+        match &self.cell.content {
+            Content::Either(same, _, new, 0) if self.as_before => Some((same, new.get(&0)?)),
+            _ => None,
+        }
     }
 
     /// Whether this stands for new bytes in the ring of an object, and those that
@@ -325,7 +328,7 @@ impl Found {
 const SMALL: u64 = 16;
 
 /// How far into something a place is.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Skip {
     Constant(u64),
     Some(Int),
@@ -334,6 +337,7 @@ enum Skip {
 impl Skip {
     fn add(&self, n: u64) -> Skip {
         match self {
+            _ if n == 0 => self.clone(),
             Skip::Constant(m) => Skip::Constant(m + n),
             Skip::Some(m) => Skip::Some(m + Int::from_u64(n)),
         }
@@ -441,11 +445,13 @@ impl Cell {
             },
             (Content::Kept(s), _) => given(&s.region, &skip.after(&s.offset), ty, &s.log, symbols)?,
             (Content::Either(c, a, b, n), _) => {
-                let (a, b) = (
-                    search(a, &skip.add(*n), ty, symbols)?,
-                    search(b, &skip.add(*n), ty, symbols)?,
-                );
-                a.choose(c, b)
+                let skip = skip.add(*n);
+                let look = || {
+                    let (a, b) = (search(a, &skip, ty, symbols)?, search(b, &skip, ty, symbols)?);
+                    Ok(a.choose(c, b))
+                };
+                let what = Asked::Value(if let Type::Bv(width) = ty { *width } else { 0 });
+                symbols.seen.loads.once((c, a, b), &skip, what, symbols, look)?
             }
         };
         let open = found.open && certain(&self.written);
@@ -471,11 +477,67 @@ impl Cell {
             Content::Value(..) | Content::Filled(_) => yes(),
             Content::Kept(s) => written(&s.region, &skip.after(&s.offset), count, &s.log, symbols),
             Content::Either(c, a, b, n) => {
-                let written = |cells| cells_written(cells, &skip.add(*n), count, symbols);
-                pick(c, &written(a), &written(b))
+                let skip = skip.add(*n);
+                let written = |cells| cells_written(cells, &skip, count, symbols);
+                let look = || Ok(pick(c, &written(a), &written(b)));
+                let what = Asked::Written(count.clone());
+                let found = symbols.seen.written.once((c, a, b), &skip, what, symbols, look);
+                found.expect("always known")
             }
         };
         both(&self.written, &there)
+    }
+}
+
+/// What was found in contents that are one thing or the other. After a few
+/// branches the same ones are part of many others, and to look through them each
+/// time would take twice as long after every branch.
+#[derive(Default)]
+pub(crate) struct Seen {
+    loads: Known<Found>,
+    written: Known<Bool>,
+}
+
+struct Known<T>(RefCell<HashMap<Key, Kept<T>>>);
+
+/// Both sides, and what was found in them.
+type Kept<T> = (Rc<Cells>, Rc<Cells>, T);
+
+/// The condition, both sides, what was asked about which place, and for which
+/// place's sake, since what is learned on the way may only count there. The sides
+/// are kept, so that nothing else is ever at their addresses.
+type Key = (Bool, *const Cells, *const Cells, Skip, Asked, Option<Int>);
+
+#[derive(PartialEq, Eq, Hash)]
+enum Asked {
+    /// A number so wide, or a pointer if that is 0.
+    Value(u32),
+    /// Whether so many bytes have been written.
+    Written(Int),
+}
+
+impl<T> Default for Known<T> {
+    fn default() -> Self {
+        Known(RefCell::default())
+    }
+}
+
+impl<T: Clone> Known<T> {
+    fn once(
+        &self,
+        (when, a, b): (&Bool, &Rc<Cells>, &Rc<Cells>),
+        skip: &Skip,
+        what: Asked,
+        symbols: &Symbols,
+        look: impl FnOnce() -> Encoded<T>,
+    ) -> Encoded<T> {
+        let key = (when.clone(), Rc::as_ptr(a), Rc::as_ptr(b), skip.clone(), what, symbols.doubt());
+        if let Some((.., found)) = self.0.borrow().get(&key) {
+            return Ok(found.clone());
+        }
+        let found = look()?;
+        self.0.borrow_mut().insert(key, (a.clone(), b.clone(), found.clone()));
+        Ok(found)
     }
 }
 
@@ -646,9 +708,15 @@ fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
         .fold(kept.clone(), |earlier, write| write.after(earlier, write.when.clone()))
 }
 
+/// The writes in a log that may have to do with these bytes.
+fn relevant(region: &Region, bytes: &(Int, Int), log: &Log) -> Vec<*const Write> {
+    let all = std::iter::successors(log.as_ref(), |w| w.earlier.as_ref());
+    all.filter(|w| !w.is_clear_of(region, bytes)).map(Rc::as_ptr).collect()
+}
+
 /// The same for bytes whose number is not constant, going by what is known to
 /// be separate from them.
-fn about(region: &Region, bytes: &(Int, Int), log: &Log) -> Log {
+pub(crate) fn about(region: &Region, bytes: &(Int, Int), log: &Log) -> Log {
     let mut writes = vec![];
     let mut kept = log;
     let mut from = 0;
@@ -832,9 +900,12 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
     if let Some(claimed) = symbols.claimed(region, &from.value, count, log) {
         return claimed;
     }
+    // At an unknown place in an object, writes to all other memory would have to
+    // be looked through too.
+    let few = |count| count <= 16 || count <= 64 && region.is_in_object(from, count);
     match known {
         Some(count) if log.is_none() && region.is_filled(from, count) => yes(),
-        Some(count) if count <= 16 => {
+        Some(count) if few(count) => {
             let each = (0..count).map(|i| byte_written(region, from, i, log, symbols));
             let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
             all(&each)
@@ -1161,6 +1232,7 @@ impl Memory {
             count,
             among,
             whose,
+            as_before: false,
             length,
         }));
     }
@@ -1178,6 +1250,17 @@ impl Memory {
         let earlier = self.log.take();
         let length = 1 + earlier.as_ref().map_or(0, |w| w.length);
         let (others, count) = (None, Some(count));
+        let old = match &cell.content {
+            Content::Either(_, old, _, 0) if certain(&cell.written) => old.get(&0),
+            _ => None,
+        };
+        let as_before = matches!(old.map(|c| &c.content), Some(Content::Kept(old))
+        if Rc::ptr_eq(&old.region, &region)
+            && old.offset.value == offset.value
+            && (same_log(&old.log, &earlier)
+                || among.as_ref().is_some_and(|bytes| {
+                    relevant(&region, bytes, &old.log) == relevant(&region, bytes, &earlier)
+                })));
         self.log = Some(Rc::new(Write {
             earlier,
             when,
@@ -1188,6 +1271,7 @@ impl Memory {
             count,
             among,
             whose,
+            as_before,
             length,
         }));
     }
@@ -1210,6 +1294,7 @@ impl Memory {
             count: None,
             among: None,
             whose: Whose { common: None, foreign: true },
+            as_before: false,
             length,
         }));
     }
@@ -1477,7 +1562,7 @@ impl Memory {
                 }
             })
         };
-        pointer.truth(one).expect("always known")
+        pointer.spread().truth(one).expect("always known")
     }
 
     /// Whether so many bytes are there and have been written.

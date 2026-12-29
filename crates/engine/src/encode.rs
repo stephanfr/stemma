@@ -33,11 +33,19 @@ pub fn bv(width: u32, value: &BigUint) -> BV {
 
 /// Whether one of them holds. An `or` of nothing is not valid SMT-LIB.
 pub fn any(all: &[Bool]) -> Bool {
-    if all.is_empty() { Bool::from_bool(false) } else { Bool::or(all) }
+    match all {
+        [] => Bool::from_bool(false),
+        [one] => one.clone(),
+        _ => Bool::or(all),
+    }
 }
 
 pub fn all(all: &[Bool]) -> Bool {
-    if all.is_empty() { Bool::from_bool(true) } else { Bool::and(all) }
+    match all {
+        [] => Bool::from_bool(true),
+        [one] => one.clone(),
+        _ => Bool::and(all),
+    }
 }
 
 impl Term {
