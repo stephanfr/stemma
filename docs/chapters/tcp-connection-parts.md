@@ -210,6 +210,7 @@ When a segment was lost, the peer acknowledges the same number again and again. 
 ```stemma
 contract minimaltcpip::tcp_connection_block::take_duplicate(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires uint32(this.state_) >= established
   requires sane(at(now)) and apart(this, sender)
   changes this.duplicate_acks_, this.cwnd_, this.ssthresh_, this.recover_, this.fast_recovery_,
     this.partly_recovered_, this.timed_, this.resend_first_, this.resent_to_, this.last_sent_,
@@ -218,6 +219,7 @@ contract minimaltcpip::tcp_connection_block::take_duplicate(this, now: minstd::c
 
 contract minimaltcpip::tcp_connection_block::recover(this, acknowledged: uint32, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires uint32(this.state_) >= established
   requires sane(at(now)) and apart(this, sender)
   changes this.timed_, this.srtt_, this.rttvar_, this.rto_, this.retransmissions_, this.waiting_since_,
     this.retransmit_at_, this.cwnd_, this.acked_bytes_, this.fast_recovery_, this.partly_recovered_,
@@ -235,11 +237,11 @@ contract minimaltcpip::tcp_connection_block::flight(this)
 
 contract minimaltcpip::tcp_connection_block::sendable(this)
   by stack
-  unspecified
+  returns some n where uint64(n) == 0 or uint32(this.state_) >= established
 
 contract minimaltcpip::tcp_connection_block::usable(this)
   by stack
-  unspecified
+  returns some n where uint64(n) == 0 or uint32(this.state_) >= established
 
 contract minimaltcpip::tcp_connection_block::segment_room(this)
   by stack
@@ -293,7 +295,7 @@ contract minimaltcpip::tcp_connection_block::send_unsent(this, now: minstd::chro
     this.busy_until_, this.rcv_adv_, this.ack_due_, this.unacknowledged_
   unspecified
 loop 1 of minimaltcpip::tcp_connection_block::send_unsent(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
-  keeps uint64(length) < 2^64 and uint8(sent) <= 1
+  keeps uint64(length) < 2^64 and uint8(sent) <= 1 and (uint64(length) == 0 or uint32(this.state_) >= established)
 
 contract minimaltcpip::tcp_connection_block::send_fin(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack

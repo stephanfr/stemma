@@ -79,7 +79,7 @@ Either task may seal the ring, while the producer may still be adding something.
 ```stemma
 contract minimaltcpip::byte_ring::seal(this)
   by producer, consumer
-  changes this
+  changes this.end_
   leaves uint32(this.end_) >= 2^31 and this.end >= old this.end
 
 contract minimaltcpip::byte_ring::sealed(this)

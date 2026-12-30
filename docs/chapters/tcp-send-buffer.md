@@ -99,7 +99,7 @@ After `seal`, the application can add nothing more, not even with a call that wa
 ```stemma
 contract minimaltcpip::tcp_send_buffer::seal(this)
   by stack
-  changes this.ring_
+  changes this.ring_.end_
   leaves uint32(this.ring_.end_) >= 2^31 and this.ring_.end >= old this.ring_.end
 
 contract minimaltcpip::tcp_send_buffer::sealed(this)

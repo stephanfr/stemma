@@ -89,6 +89,7 @@ type minimaltcpip::tcp_connection_block
   always not abandoned_at_.has_value_ or sane(at(abandoned_at_.value_))
   always not fast_recovery_ or recover_.has_value_
   always not fin_queued_ or uint32(send_buffer_.ring_.end_) >= 2^31
+  always not fin_sent_ or fin_queued_
   always (uint32(state_) != syn_sent and uint32(state_) != syn_received) or
     (send_buffer_.ring_.start == 0 and not fin_sent_ and not resend_from_.has_value_ and not resend_first_ and not fast_recovery_ and
       uint32(snd_nxt_.value_) == uint32(uint32(setup_.initial_sequence_.value_) + 1) and
@@ -179,6 +180,7 @@ define waits_out(c: minimaltcpip::tcp_connection_block, now: int) =
 
 contract minimaltcpip::tcp_connection_block::time_wait(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
   by stack
+  requires uint32(this.state_) >= established
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   returns some r where happened(r, settled) and waits_out(this, at(now))
