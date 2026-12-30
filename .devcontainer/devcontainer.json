@@ -2,6 +2,14 @@
   "name": "Stemma",
   "build": { "dockerfile": "Dockerfile", "context": "..", "target": "dev" },
   "remoteUser": "vscode",
+  "containerEnv": { "CLAUDE_CONFIG_DIR": "/home/vscode/.claude" },
+  "mounts": [
+    "source=stemma-claude,target=/home/vscode/.claude,type=volume",
+    "source=stemma-local,target=/home/vscode/.local,type=volume",
+    "source=stemma-tools,target=/home/vscode/tools,type=volume",
+    "source=stemma-delegate,target=/home/vscode/.config/delegate,type=volume"
+  ],
+  "postCreateCommand": "sudo chown -R vscode: ~/.claude ~/.local ~/tools ~/.config/delegate && chmod 700 ~/.claude ~/.config/delegate",
   "customizations": {
     "vscode": {
       "extensions": [
