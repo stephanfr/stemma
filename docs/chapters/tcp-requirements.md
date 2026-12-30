@@ -152,7 +152,7 @@ requirement "RFC 9293, timing and congestion control"
 
 requirement "RFC 9293, order and completeness of the data"
   says "Segment text reaches the user in order, and each byte once (section 3.10.7.4, seventh step)"
-  not met because "the ring buffers are taken on trust until the proofs about tasks"
+  not met because "the buffers are proved, but not yet that the connection stores each segment in the right place"
 
 requirement "RFC 9293, urgent data"
   says "Rules on the urgent mechanism: MUST-30 to MUST-33"

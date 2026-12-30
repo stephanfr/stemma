@@ -655,9 +655,7 @@ impl<'a> Scope<'a> {
                 let there = self.memory(bytes.when).writable(pointer, &count);
                 // A pointer that was given could also lead to a constant.
                 let constant = pointer.ways.iter().filter_map(|way| match &way.base {
-                    pointer::Base::Given(region) => {
-                        Some(Bool::and(&[&way.when, &region.lasts]))
-                    }
+                    pointer::Base::Given(region) => Some(Bool::and(&[&way.when, &region.lasts])),
                     _ => None,
                 });
                 let constant: Vec<Bool> = constant.collect();
