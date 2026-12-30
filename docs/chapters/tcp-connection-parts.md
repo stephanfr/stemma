@@ -148,8 +148,9 @@ contract minimaltcpip::tcp_connection_block::take_text(this, segment: const tcp_
   requires apart(this, segment) and separate(this, segment)
   requires memory(segment.payload_.data_, segment.payload_.length_) ==
     this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + text_from(this, segment) .. this.receive_buffer_.ring_.end + text_from(this, segment) + uint64(segment.payload_.length_)]
+  requires not this.fin_received_
   changes this.receive_buffer_, this.rcv_nxt_, this.rcv_wnd_, this.unacknowledged_
-  unspecified
+  returns some r where receives_in_step(this, old this)
 
 contract minimaltcpip::tcp_connection_block::take_urgent(this, segment: const tcp_segment&)
   by stack
@@ -165,7 +166,7 @@ contract minimaltcpip::tcp_connection_block::take_fin(this, segment: const tcp_s
   by stack
   requires apart(this, segment)
   changes this.receive_buffer_.finished_, this.rcv_nxt_, this.fin_received_, this.fin_at_
-  returns some r where r == (this.fin_received_ and not old this.fin_received_) and (this.fin_received_ or not old this.fin_received_)
+  returns some r where receives_in_step(this, old this) and r == (this.fin_received_ and not old this.fin_received_) and (this.fin_received_ or not old this.fin_received_)
 ```
 
 ## Acknowledgments
@@ -175,6 +176,8 @@ An acknowledgment that is older than the last one changes nothing about how far 
 ```stemma
 contract minimaltcpip::tcp_connection_block::synchronize(this, acknowledged: minimaltcpip::tcp_sequence, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
   by stack
+  requires is(this, syn_sent) or is(this, syn_received)
+  requires acknowledged == this.snd_nxt_
   requires sane(at(now))
   changes this.snd_una_, this.timed_, this.srtt_, this.rttvar_, this.rto_, this.retransmissions_,
     this.waiting_since_, this.retransmit_at_, this.cwnd_
@@ -189,6 +192,7 @@ contract minimaltcpip::tcp_connection_block::progressed(this, now: minstd::chron
 
 contract minimaltcpip::tcp_connection_block::take_acknowledgment(this, segment: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires uint32(this.state_) >= established and not before(this.snd_nxt_.value_, segment.acknowledgment_.value_)
   requires sane(at(now)) and apart(this, segment) and separate(this, segment) and apart(this, sender)
   changes this
   returns some r where stays(this, old this) and keeps_rest(this, old this) and receives_nothing(this, old this) and
@@ -265,6 +269,8 @@ contract minimaltcpip::tcp_connection_block::send_segment(this, sequence: minima
   by stack
   requires apart(this, sender) and apart(this, payload)
   requires waits_in_ring(this.send_buffer_.ring_, payload, distance(this.snd_una_.value_, sequence.value_))
+  requires uint64(payload.first_.length_) + uint64(payload.second_.length_) == 0 or
+    uint32(sequence.value_) == uint32(uint32(this.setup_.initial_sequence_.value_) + 1 + this.send_buffer_.ring_.start + distance(this.snd_una_.value_, sequence.value_))
   changes this.busy_until_, this.rcv_adv_, this.ack_due_, this.unacknowledged_
   unspecified
 ```
@@ -274,6 +280,7 @@ New data and the FIN move the number of the next byte to send.
 ```stemma
 contract minimaltcpip::tcp_connection_block::send_data(this, length: uint64, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires length == 0 or uint32(this.state_) >= established
   requires sane(at(now)) and apart(this, sender)
   changes this.snd_nxt_, this.timed_, this.retransmit_at_, this.waiting_since_, this.last_sent_,
     this.busy_until_, this.rcv_adv_, this.ack_due_, this.unacknowledged_
@@ -301,12 +308,14 @@ Whatever is sent again does not.
 ```stemma
 contract minimaltcpip::tcp_connection_block::send_again(this, from: minimaltcpip::tcp_sequence, most: uint32, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires uint32(this.state_) >= established
   requires sane(at(now)) and apart(this, sender)
   changes this.last_sent_, this.busy_until_, this.rcv_adv_, this.ack_due_, this.unacknowledged_
   unspecified
 
 contract minimaltcpip::tcp_connection_block::resend_oldest(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires not is(this, closed)
   requires sane(at(now)) and apart(this, sender)
   changes this.resend_first_, this.resent_to_, this.last_sent_, this.busy_until_, this.rcv_adv_, this.ack_due_,
     this.unacknowledged_
@@ -314,6 +323,7 @@ contract minimaltcpip::tcp_connection_block::resend_oldest(this, now: minstd::ch
 
 contract minimaltcpip::tcp_connection_block::resend_lost(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires not is(this, closed)
   requires sane(at(now)) and apart(this, sender)
   changes this.resend_from_, this.last_sent_, this.busy_until_, this.rcv_adv_, this.ack_due_,
     this.unacknowledged_
@@ -321,6 +331,7 @@ contract minimaltcpip::tcp_connection_block::resend_lost(this, now: minstd::chro
 
 contract minimaltcpip::tcp_connection_block::resend_missing(this, only_lost: bool, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires not is(this, closed)
   requires sane(at(now)) and apart(this, sender)
   changes this.resent_to_, this.last_sent_, this.busy_until_, this.rcv_adv_, this.ack_due_, this.unacknowledged_
   unspecified

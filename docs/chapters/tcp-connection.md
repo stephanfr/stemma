@@ -88,6 +88,18 @@ type minimaltcpip::tcp_connection_block
   always -2^60 <= int64(rttvar_.rep_) and int64(rttvar_.rep_) <= 2^60
   always not abandoned_at_.has_value_ or sane(at(abandoned_at_.value_))
   always not fast_recovery_ or recover_.has_value_
+  always not fin_queued_ or uint32(send_buffer_.ring_.end_) >= 2^31
+  always (uint32(state_) != syn_sent and uint32(state_) != syn_received) or
+    (send_buffer_.ring_.start == 0 and not fin_sent_ and not resend_from_.has_value_ and not resend_first_ and not fast_recovery_ and
+      uint32(snd_nxt_.value_) == uint32(uint32(setup_.initial_sequence_.value_) + 1) and
+      (snd_una_ == setup_.initial_sequence_ or snd_una_ == snd_nxt_))
+  always uint32(state_) <= syn_received or
+    uint32(snd_una_.value_) == uint32(uint32(setup_.initial_sequence_.value_) + 1 + send_buffer_.ring_.start + (if fin_sent_ and snd_una_ == snd_nxt_ then 1 else 0))
+  always uint32(state_) <= syn_received or fin_sent_ or
+    distance(snd_una_.value_, snd_nxt_.value_) <= send_buffer_.ring_.end - send_buffer_.ring_.start
+  always uint32(state_) <= syn_received or not fin_sent_ or
+    (uint32(send_buffer_.ring_.end_) >= 2^31 and
+      send_buffer_.ring_.end - send_buffer_.ring_.start == (if snd_una_ == snd_nxt_ then 0 else distance(snd_una_.value_, snd_nxt_.value_) - 1))
 ```
 
 The last one is easy to miss. During a fast recovery the code reads `recover_` without asking whether it is there.
@@ -109,11 +121,17 @@ The text of a segment has a place in the stream that the peer sends. It is where
 
 ```stemma
 define ahead(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
-  uint32(uint32(s.sequence_.value_) + (if s.control_.syn_ then 1 else 0) - uint32(c.rcv_nxt_.value_))
+  uint32(uint32(s.sequence_.value_) + (if s.control_.syn_ then 1 else 0) - uint32(c.rcv_nxt_.value_) + (if c.fin_received_ then 1 else 0))
 define text_from(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
   if ahead(c, s) <= 2^31 then ahead(c, s) else ahead(c, s) - 2^32
 define receives_nothing(c: minimaltcpip::tcp_connection_block, was: minimaltcpip::tcp_connection_block) =
   c.rcv_nxt_ == was.rcv_nxt_ and c.receive_buffer_.ring_.end == was.receive_buffer_.ring_.end
+define receives_from(c: minimaltcpip::tcp_connection_block, was: minimaltcpip::tcp_connection_block, next: int) =
+  c.receive_buffer_.ring_.end >= was.receive_buffer_.ring_.end and (c.fin_received_ or not was.fin_received_) and
+  uint32(c.rcv_nxt_.value_) == uint32(next + c.receive_buffer_.ring_.end - was.receive_buffer_.ring_.end + (if c.fin_received_ and not was.fin_received_ then 1 else 0))
+define receives_in_step(c: minimaltcpip::tcp_connection_block, was: minimaltcpip::tcp_connection_block) = receives_from(c, was, uint32(was.rcv_nxt_.value_))
+define text_is_over(c: minimaltcpip::tcp_connection_block) =
+  not c.fin_received_ or is(c, closed) or is(c, close_wait) or is(c, closing) or is(c, last_ack) or is(c, time_wait)
 ```
 
 ## The end
@@ -225,14 +243,21 @@ An active opening sends a SYN and waits for an answer (3.10.1). A passive one an
 ```stemma
 define plus(a: minimaltcpip::tcp_sequence, n: int) = uint32(uint32(a.value_) + n)
 
+define unused(c: minimaltcpip::tcp_connection_block) =
+  is(c, closed) and c.send_buffer_.ring_.start == 0 and c.receive_buffer_.ring_.end == 0 and
+  c.snd_una_ == c.setup_.initial_sequence_ and not c.fin_sent_ and not c.fin_queued_ and not c.fin_received_ and
+  not c.resend_from_.has_value_ and not c.resend_first_ and not c.fast_recovery_
+
 contract minimaltcpip::tcp_connection_block::connect(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires unused(this)
   requires sane(at(now)) and apart(this, sender)
   changes this
   returns some r where nothing_happened(r) and is(this, syn_sent) and this.passive_ == old this.passive_
 
 contract minimaltcpip::tcp_connection_block::accept(this, syn: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
   by stack
+  requires unused(this)
   requires sane(at(now)) and apart(this, syn) and separate(this, syn) and apart(this, sender)
   changes this
   returns some r where
@@ -271,12 +296,13 @@ A SYN without an acknowledgment means that both sides opened the connection at t
 contract minimaltcpip::tcp_connection_block::on_syn_sent(this, input: const tcp_input&, sender: control_block_sender&)
   by stack
   let s = input.segment_
-  requires is(this, syn_sent)
+  requires is(this, syn_sent) and not this.fin_received_
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
   requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
     this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end .. this.receive_buffer_.ring_.end + uint64(input.segment_.payload_.length_)]
   changes this
-  returns some r where this.passive_ == old this.passive_ and answers_syn(r, this, old this, s)
+  returns some r where this.passive_ == old this.passive_ and answers_syn(r, this, old this, s) and text_is_over(this) and
+    (is(this, syn_sent) or is(this, closed) or receives_from(this, old this, plus(s.sequence_, 1)))
 ```
 
 ## The handshake ends
@@ -320,19 +346,20 @@ define event_kept(r: minimaltcpip::step, taken: minimaltcpip::step) =
 
 contract minimaltcpip::tcp_connection_block::take_data(this, segment: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, taken: minimaltcpip::step)
   by stack
+  requires text_is_over(this)
   requires sane(at(now)) and apart(this, segment) and separate(this, segment) and apart(this, taken) and apart(segment, taken)
   requires memory(segment.payload_.data_, segment.payload_.length_) ==
     this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + text_from(this, segment) .. this.receive_buffer_.ring_.end + text_from(this, segment) + uint64(segment.payload_.length_)]
   changes this, taken
   when this.fin_received_:
-    returns some r where stays(this, old this) and this.fin_received_ and event_kept(r, old taken) and
+    returns some r where receives_nothing(this, old this) and stays(this, old this) and this.fin_received_ and event_kept(r, old taken) and
       this.time_wait_end_ == old this.time_wait_end_
   when is(this, fin_wait_2) and not this.fin_received_:
-    returns some r where
-      if this.fin_received_ then happened(r, settled) and waits_out(this, at(now))
-      else stays(this, old this) and event_kept(r, old taken)
+    returns some r where receives_in_step(this, old this) and
+      (if this.fin_received_ then happened(r, settled) and waits_out(this, at(now))
+      else stays(this, old this) and event_kept(r, old taken))
   otherwise:
-    returns some r where event_kept(r, old taken) and this.time_wait_end_ == old this.time_wait_end_ and
+    returns some r where receives_in_step(this, old this) and event_kept(r, old taken) and this.time_wait_end_ == old this.time_wait_end_ and
       goes(this, old this, if this.fin_received_ then after_peers_fin(uint32(old this.state_)) else uint32(old this.state_))
 ```
 
@@ -407,12 +434,12 @@ define answers(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block, was
 contract minimaltcpip::tcp_connection_block::on_synchronized(this, input: const tcp_input&, sender: control_block_sender&)
   by stack
   let s = input.segment_
-  requires uint32(this.state_) >= syn_received and uint32(this.state_) <= time_wait
+  requires uint32(this.state_) >= syn_received and uint32(this.state_) <= time_wait and text_is_over(this)
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
   requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
     this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + text_from(this, input.segment_) .. this.receive_buffer_.ring_.end + text_from(this, input.segment_) + uint64(input.segment_.payload_.length_)]
   changes this
-  returns some r where lingers(this, old this, at(input.now_)) and answers(r, this, old this, s, at(input.now_))
+  returns some r where receives_in_step(this, old this) and text_is_over(this) and lingers(this, old this, at(input.now_)) and answers(r, this, old this, s, at(input.now_))
 ```
 
 This is the function that the stack calls for every segment. A closed connection refuses it, and the stack answers as if there were none.
@@ -421,7 +448,7 @@ This is the function that the stack calls for every segment. A closed connection
 contract minimaltcpip::tcp_connection_block::on_input(this, input: const tcp_input&, sender: control_block_sender&)
   by stack
   let s = input.segment_
-  requires uint32(this.state_) <= time_wait
+  requires uint32(this.state_) <= time_wait and text_is_over(this)
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
   requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
     this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + (if is(this, syn_sent) then 0 else text_from(this, input.segment_)) .. this.receive_buffer_.ring_.end + (if is(this, syn_sent) then 0 else text_from(this, input.segment_)) + uint64(input.segment_.payload_.length_)]
@@ -429,9 +456,10 @@ contract minimaltcpip::tcp_connection_block::on_input(this, input: const tcp_inp
   when is(this, closed):
     returns some r where uint32(r.delivery_) == 2 and nothing_happened(r) and stays(this, old this)
   when is(this, syn_sent):
-    returns some r where answers_syn(r, this, old this, s)
+    returns some r where answers_syn(r, this, old this, s) and text_is_over(this) and
+      (is(this, syn_sent) or is(this, closed) or receives_from(this, old this, plus(s.sequence_, 1)))
   otherwise:
-    returns some r where lingers(this, old this, at(input.now_)) and answers(r, this, old this, s, at(input.now_))
+    returns some r where receives_in_step(this, old this) and text_is_over(this) and lingers(this, old this, at(input.now_)) and answers(r, this, old this, s, at(input.now_))
 ```
 
 ## The application closes

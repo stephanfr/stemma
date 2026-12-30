@@ -137,7 +137,8 @@ contract minimaltcpip::byte_ring::consume(this, length: uint64)
   by consumer
   changes this
   leaves old this.start <= this.start <= old this.start + length and
-    (this.start == old this.start + length or old this.end <= this.start)
+    (this.start == old this.start + length or old this.end <= this.start) and
+    (uint32(old this.end_) < 2^31 or uint32(this.end_) >= 2^31 and this.end == old this.end)
 ```
 
 The receive buffer reads with `next` instead. Each call hands out the next bytes in one piece, and gives up those that the call before handed out. So a piece can be used until the next call.

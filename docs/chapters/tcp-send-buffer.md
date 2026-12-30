@@ -88,7 +88,8 @@ contract minimaltcpip::tcp_send_buffer::acknowledge(this, length: uint64)
   by stack
   changes this.ring_
   leaves old this.ring_.start <= this.ring_.start <= old this.ring_.start + length and
-    (this.ring_.start == old this.ring_.start + length or old this.ring_.end <= this.ring_.start)
+    (this.ring_.start == old this.ring_.start + length or old this.ring_.end <= this.ring_.start) and
+    (uint32(old this.ring_.end_) < 2^31 or uint32(this.ring_.end_) >= 2^31 and this.ring_.end == old this.ring_.end)
 ```
 
 ## Closing
