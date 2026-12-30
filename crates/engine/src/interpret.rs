@@ -992,7 +992,7 @@ impl<'a> Interpreter<'a> {
                     return unsupported("a global that is not constant");
                 };
                 // Far from the numbers that anything else gets.
-                Value::Ptr(Pointer::to_bytes((1 << 40) + n as u64, bytes))
+                Value::Ptr(Pointer::to_constant((1 << 40) + n as u64, bytes))
             }
             Expr::NullRef | Expr::Seq { .. } => {
                 return unsupported("a pointer or a sequence");

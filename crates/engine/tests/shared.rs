@@ -42,7 +42,7 @@ fn reports(start: &str, cross_check: bool) -> Vec<Report> {
 #[test]
 fn broken_functions_are_refuted() {
     let reports = reports("broken.", false);
-    assert_eq!(reports.len(), 30);
+    assert_eq!(reports.len(), 31);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Refuted, "{report:?}");
     }
@@ -51,7 +51,7 @@ fn broken_functions_are_refuted() {
 #[test]
 fn corrected_twins_are_proved() {
     let reports = reports("fixed.", true);
-    assert_eq!(reports.len(), 33);
+    assert_eq!(reports.len(), 34);
     for report in reports {
         assert_eq!(report.verdict, Verdict::Proved, "{report:?}");
     }

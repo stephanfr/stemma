@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use num_bigint::BigUint;
 use stemma_core::ast::Package;
-use stemma_solver::z3::ast::{Ast, Bool, Int};
-use stemma_solver::z3::{FuncDecl, Sort};
+use stemma_solver::z3::ast::{Ast, Bool, Dynamic, Int};
+use stemma_solver::z3::{DeclKind, FuncDecl, Sort};
 use stemma_solver::{Answer, Limits, Query};
 use stemma_spec::checked::Waits;
 
@@ -34,7 +34,21 @@ pub struct Symbols<'a> {
     pub unfold: u32,
     /// True whatever happens. Every query has to include them.
     facts: RefCell<Vec<Bool>>,
-    known: RefCell<HashSet<Bool>>,
+    known: RefCell<HashMap<Bool, usize>>,
+    /// For each fact, the path on which it was learned, by its number. It is
+    /// true on every path, but what it is about may only matter on that one.
+    /// This is only said of facts that belong to some matter.
+    learned_on: RefCell<Vec<Option<usize>>>,
+    /// Which of them only matter for a single place in memory.
+    single: RefCell<Vec<bool>>,
+    matters: RefCell<Vec<Matter>>,
+    /// Those that are being learned about, the innermost one last.
+    current: RefCell<Vec<usize>>,
+    paths: RefCell<Vec<Bool>>,
+    /// What decided which path was taken.
+    turns: RefCell<HashSet<Bool>>,
+    /// The path that is followed now.
+    path: Cell<Option<usize>>,
     pub(crate) names: Names,
     /// Numbers of bytes that are at most this, by what the function relies on.
     most: RefCell<HashMap<Int, u64>>,
@@ -86,6 +100,8 @@ pub struct Symbols<'a> {
     used: RefCell<HashMap<Bool, Bool>>,
     /// Where a position is in a ring of some size.
     pub(crate) places: OnceCell<FuncDecl>,
+    /// Which regions are constants, by their number.
+    constants: OnceCell<FuncDecl>,
     next: Cell<u32>,
 }
 
@@ -112,6 +128,8 @@ pub struct Region {
     empty: bool,
     /// What a constant holds, or nothing.
     constant: Vec<u8>,
+    /// Whether it is a constant. A pointer that was given may lead to one.
+    pub(crate) lasts: Bool,
     /// Parts of the object that have a value, as offsets from its start.
     filled: Vec<(u64, u64)>,
     /// Memory that the program made, and that pointers in here may point to.
@@ -120,8 +138,8 @@ pub struct Region {
     pointers: RefCell<Vec<(Int, Pointer)>>,
     bytes: FuncDecl,
     written: FuncDecl,
-    /// The places whose bytes were asked for.
-    asked: RefCell<Vec<Int>>,
+    /// The places whose bytes were asked for, each with what was learned then.
+    asked: RefCell<Vec<(Int, usize)>>,
     claims: RefCell<Vec<AllWritten>>,
     /// If these are bytes that a call may have changed: what it left alone.
     pub(crate) carried: OnceCell<Carried>,
@@ -151,6 +169,7 @@ struct Summed {
 /// `holds` exactly if these bytes were all written.
 #[derive(Clone)]
 struct AllWritten {
+    matter: usize,
     holds: Bool,
     from: Int,
     count: Int,
@@ -239,6 +258,16 @@ impl std::fmt::Debug for Region {
     }
 }
 
+/// What is only learned about once: a claim, or a place in memory.
+struct Matter {
+    /// Its facts.
+    facts: std::ops::Range<usize>,
+    /// The path on which it came up, or none if it did on several.
+    path: Option<usize>,
+    /// Older ones that its facts are about too.
+    uses: Vec<usize>,
+}
+
 impl<'a> Symbols<'a> {
     pub fn new(package: &'a Package, whole: bool) -> Self {
         Symbols {
@@ -247,6 +276,13 @@ impl<'a> Symbols<'a> {
             unfold: 2,
             facts: RefCell::default(),
             known: RefCell::default(),
+            learned_on: RefCell::default(),
+            single: RefCell::default(),
+            matters: RefCell::default(),
+            current: RefCell::default(),
+            paths: RefCell::default(),
+            turns: RefCell::default(),
+            path: Cell::default(),
             regions: RefCell::default(),
             globals: RefCell::default(),
             using: Cell::new(0),
@@ -273,6 +309,7 @@ impl<'a> Symbols<'a> {
             spelled: RefCell::default(),
             used: RefCell::default(),
             places: OnceCell::new(),
+            constants: OnceCell::new(),
             next: Cell::new(0),
         }
     }
@@ -288,14 +325,143 @@ impl<'a> Symbols<'a> {
 
     pub fn learn(&self, fact: Bool) {
         let here = self.here.borrow().clone();
-        if self.known.borrow_mut().insert(fact.clone()) {
-            if let Some(here) = here {
-                self.doubted.borrow_mut().insert(fact.clone(), here);
+        let mut known = self.known.borrow_mut();
+        let single = !self.current.borrow().is_empty();
+        let path = self.path.get().filter(|_| single);
+        if let Some(n) = known.get(&fact) {
+            if here.is_none() {
+                self.doubted.borrow_mut().remove(&fact);
             }
-            self.facts.borrow_mut().push(fact);
-        } else if here.is_none() {
-            self.doubted.borrow_mut().remove(&fact);
+            let on = &mut self.learned_on.borrow_mut()[*n];
+            *on = on.filter(|on| Some(*on) == path);
+            self.single.borrow_mut()[*n] &= single;
+            return;
         }
+        if let Some(here) = here {
+            self.doubted.borrow_mut().insert(fact.clone(), here);
+        }
+        let mut facts = self.facts.borrow_mut();
+        known.insert(fact.clone(), facts.len());
+        facts.push(fact);
+        self.learned_on.borrow_mut().push(path);
+        self.single.borrow_mut().push(single);
+    }
+
+    /// Learns something that is not about the matter at hand alone.
+    fn learn_for_all(&self, facts: impl IntoIterator<Item = Bool>) {
+        let current = self.current.take();
+        facts.into_iter().for_each(|fact| self.learn(fact));
+        self.current.replace(current);
+    }
+
+    /// Learns about something new, and says its number.
+    pub(crate) fn learn_about<T>(&self, say: impl FnOnce(usize) -> T) -> T {
+        let from = self.learned();
+        let n = self.matters.borrow().len();
+        let matter = Matter { facts: from..from, path: self.path.get(), uses: vec![] };
+        self.matters.borrow_mut().push(matter);
+        self.also_uses(n);
+        self.current.borrow_mut().push(n);
+        let said = say(n);
+        self.current.borrow_mut().pop();
+        self.matters.borrow_mut()[n].facts.end = self.learned();
+        said
+    }
+
+    fn also_uses(&self, n: usize) {
+        if let Some(outer) = self.current.borrow().last() {
+            self.matters.borrow_mut()[*outer].uses.push(n);
+        }
+    }
+
+    /// Something that is known already has come up again, maybe on another path.
+    pub(crate) fn learn_again(&self, n: usize) {
+        self.also_uses(n);
+        let mut matters = self.matters.borrow_mut();
+        let mut on = self.learned_on.borrow_mut();
+        let mut waiting = vec![n];
+        while let Some(n) = waiting.pop() {
+            let matter = &mut matters[n];
+            if matter.path.is_none() || matter.path == self.path.get() {
+                continue;
+            }
+            matter.path = None;
+            on[matter.facts.clone()].fill(None);
+            waiting.extend(&matter.uses);
+        }
+    }
+
+    /// What is learned from now on is about this path, or about any.
+    pub(crate) fn follow(&self, when: Option<&Bool>) {
+        self.path.set(when.map(|when| {
+            let mut paths = self.paths.borrow_mut();
+            if paths.last() != Some(when) {
+                paths.push(when.clone());
+                self.turns.borrow_mut().extend(atoms(when));
+            }
+            paths.len() - 1
+        }));
+    }
+
+    /// The first facts, without those that were learned on a path that cannot be
+    /// taken if all of this is so, and maybe without those that only matter for a
+    /// single place in memory.
+    pub(crate) fn facts_for(&self, count: usize, said: &[Bool], single: bool) -> Vec<Bool> {
+        let mut settled = Settled::default();
+        let possible = settled.add(said);
+        let excluded = |path: &Bool| possible && !settled.clone().add(std::slice::from_ref(path));
+        let others: Vec<bool> = self.paths.borrow().iter().map(excluded).collect();
+        let (facts, on) = (self.facts.borrow(), self.learned_on.borrow());
+        let is_single = self.single.borrow();
+        let fits =
+            |n: &usize| (single || !is_single[*n]) && on[*n].is_none_or(|path| !others[path]);
+        (0..count).filter(fits).map(|n| facts[n].clone()).collect()
+    }
+
+    /// The turn that most values in these depend on, if they do not already say
+    /// how it was taken.
+    pub(crate) fn turn(&self, all: &[Bool]) -> Option<Bool> {
+        let mut settled = Settled::default();
+        if !settled.add(all) {
+            return None;
+        }
+        let mut clear = Clear::new(&settled.these);
+        let turns = self.turns.borrow();
+        let mut seen = HashSet::new();
+        // In the order in which they are found, so that it is the same each time.
+        let mut found: Vec<(Bool, usize)> = vec![];
+        let mut place = HashMap::new();
+        let mut waiting: Vec<Dynamic> = all.iter().map(|b| Dynamic::from_ast(b)).collect();
+        while let Some(term) = waiting.pop() {
+            if !seen.insert(term.clone()) {
+                continue;
+            }
+            let children = term.children();
+            if term.safe_decl().is_ok_and(|d| d.kind() == DeclKind::Ite)
+                && let Some(condition) = children[0].as_bool()
+                && clear.is_known(&condition).is_none()
+            {
+                let mut inside = vec![condition];
+                while let Some(b) = inside.pop() {
+                    match b.safe_decl().map(|d| d.kind()) {
+                        Ok(DeclKind::And | DeclKind::Or | DeclKind::Not) => {
+                            inside.extend(truths_in(&b));
+                        }
+                        _ if turns.contains(&b) && clear.is_known(&b).is_none() => {
+                            let n = *place.entry(b.clone()).or_insert_with(|| {
+                                found.push((b, 0));
+                                found.len() - 1
+                            });
+                            found[n].1 += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            waiting.extend(children);
+        }
+        let most = found.iter().map(|(_, n)| *n).max()?;
+        found.into_iter().find(|(_, n)| *n == most).map(|(turn, _)| turn)
     }
 
     /// The place that what is learned now is about, if it may only be there for
@@ -333,8 +499,7 @@ impl<'a> Symbols<'a> {
             return value;
         }
         let name = self.define("field", value);
-        self.learn(name.ge(0));
-        self.learn(name.lt(crate::whole::power(width)));
+        self.learn_for_all([name.ge(0), name.lt(crate::whole::power(width))]);
         name
     }
 
@@ -350,7 +515,7 @@ impl<'a> Symbols<'a> {
         let name = Int::fresh_const(what);
         let is = name.eq(&value);
         self.spelled.borrow_mut().insert(is.clone());
-        self.learn(is);
+        self.learn_for_all([is]);
         self.defined.borrow_mut().insert(value, name.clone());
         name
     }
@@ -441,6 +606,13 @@ impl<'a> Symbols<'a> {
         Ok(Pointer::to(Base::Given(region)))
     }
 
+    /// Whether the region with this id is a constant.
+    fn is_constant(&self, id: &Int) -> Bool {
+        let name = || FuncDecl::new(self.name("constant"), &[&Sort::int()], &Sort::bool());
+        let constants = self.constants.get_or_init(name);
+        constants.apply(&[id]).as_bool().expect("a truth value")
+    }
+
     fn new_global(&self, name: &str) -> Encoded<Rc<Region>> {
         let global = self.package.globals.iter().find(|g| g.name == name).expect("validated");
         let bytes = global.constant.as_ref().ok_or("a global that is not constant")?;
@@ -465,6 +637,14 @@ impl<'a> Symbols<'a> {
             self.learn(here.eq(Int::from_u64(u64::from(*byte))));
         }
         self.enter(&region);
+        self.learn_for_all([region.lasts.clone()]);
+        // An object that is larger than all of the constant is no part of it.
+        // Nothing that is written to it has to do with the constant then.
+        for other in self.regions.borrow().iter().filter(|r| r.room > global.size) {
+            self.learn_for_all([region.id.eq(&other.id).not()]);
+            region.apart.borrow_mut().push(Rc::as_ptr(other));
+            other.apart.borrow_mut().push(Rc::as_ptr(&region));
+        }
         self.globals.borrow_mut().insert(name.into(), region.clone());
         Ok(region)
     }
@@ -522,8 +702,10 @@ impl<'a> Symbols<'a> {
     ) -> Rc<Region> {
         let int = Sort::int();
         let part = |what: &str| self.name(&format!("{name}.{what}"));
+        let id = Int::fresh_const(name);
         let region = Rc::new(Region {
-            id: Int::fresh_const(name),
+            lasts: self.is_constant(&id),
+            id,
             size: self.nat(name, 64),
             start,
             live,
@@ -616,7 +798,8 @@ impl<'a> Symbols<'a> {
             return Bool::from_bool(false);
         }
         let written = region.written.apply(&[at]).as_bool().expect("a truth value");
-        let new = !region.asked.borrow().contains(at);
+        let known = region.asked.borrow().iter().find(|(a, _)| a == at).map(|(_, n)| *n);
+        let new = known.is_none();
         match self.here.borrow().as_ref() {
             None => {
                 self.doubts.borrow_mut().remove(at);
@@ -632,39 +815,54 @@ impl<'a> Symbols<'a> {
         }
         // A claim about copied bytes asks about the place that they came from,
         // which can go on forever. Whatever is left out here is only missing.
-        if self.using.get() < DEEP && new {
-            region.asked.borrow_mut().push(at.clone());
-            let here = region.filled.iter().map(|(from, size)| {
-                let (from, end) = (region.start.further(*from), region.start.further(from + size));
-                Bool::and(&[&at.ge(&from), &at.lt(&end)])
-            });
-            let here: Vec<Bool> = here.collect();
-            if !here.is_empty() {
-                self.learn(Bool::or(&here).implies(&written));
-            }
-            let claims = region.claims.borrow().clone();
-            for claim in &claims {
-                self.use_claim(region, claim, at);
-            }
-            if region.found {
-                // What is known of a stream may be known of this place, by another
-                // pointer that was found.
-                let regions = self.regions.borrow().clone();
-                let holds =
-                    |r: &&Rc<Region>| r.found && r.claims.borrow().iter().any(|c| c.part.is_some());
-                for other in regions.iter().filter(holds) {
-                    self.written(other, at);
-                }
-            }
-            if let Some(carried) = region.carried.get() {
-                self.at_place(at, || {
-                    self.using.set(self.using.get() + 1);
-                    carried.says(region, at, self);
-                    self.using.set(self.using.get() - 1);
-                });
-            }
+        match known {
+            Some(matter) => self.learn_again(matter),
+            None if self.using.get() < DEEP => self.learn_about(|matter| {
+                region.asked.borrow_mut().push((at.clone(), matter));
+                self.look_at(region, at, &written);
+            }),
+            None => {}
         }
         written
+    }
+
+    /// Says all that is known about whether a byte of a region was written.
+    fn look_at(&self, region: &Region, at: &Int, written: &Bool) {
+        let here = region.filled.iter().map(|(from, size)| {
+            let (from, end) = (region.start.further(*from), region.start.further(from + size));
+            Bool::and(&[&at.ge(&from), &at.lt(&end)])
+        });
+        let here: Vec<Bool> = here.collect();
+        if !here.is_empty() {
+            let filled = Bool::or(&here).implies(written);
+            // A field of an object is not just any place.
+            let far = (at - &region.start.value).simplify();
+            match far.as_i64() {
+                Some(_) => self.learn_for_all([filled]),
+                None => self.learn(filled),
+            }
+        }
+        let claims = region.claims.borrow().clone();
+        for claim in &claims {
+            self.use_claim(region, claim, at);
+        }
+        if region.found {
+            // What is known of a stream may be known of this place, by another
+            // pointer that was found.
+            let regions = self.regions.borrow().clone();
+            let holds =
+                |r: &&Rc<Region>| r.found && r.claims.borrow().iter().any(|c| c.part.is_some());
+            for other in regions.iter().filter(holds) {
+                self.written(other, at);
+            }
+        }
+        if let Some(carried) = region.carried.get() {
+            self.at_place(at, || {
+                self.using.set(self.using.get() + 1);
+                carried.says(region, at, self);
+                self.using.set(self.using.get() - 1);
+            });
+        }
     }
 
     fn use_claim(&self, region: &Region, claim: &AllWritten, at: &Int) {
@@ -694,7 +892,12 @@ impl<'a> Symbols<'a> {
 
     /// The most that a number of bytes can be, if that is known.
     pub fn most(&self, count: &Int) -> Option<u64> {
-        count.as_u64().or_else(|| self.most.borrow().get(count).copied())
+        count.as_u64().or_else(|| self.most.borrow().get(count).copied()).or_else(|| {
+            // One number or another.
+            let is_choice = count.safe_decl().is_ok_and(|d| d.kind() == DeclKind::Ite);
+            let sides = is_choice.then(|| count.children().into_iter().skip(1))?;
+            sides.map(|side| side.as_int()?.as_u64()).try_fold(0, |a, b| Some(a.max(b?)))
+        })
     }
 
     /// Finds out which of the given objects have no byte in common, so that this
@@ -811,9 +1014,22 @@ impl<'a> Symbols<'a> {
     ) -> Bool {
         let same = |c: &&AllWritten| c.is(from, count, log) && c.part == part;
         if let Some(claim) = region.claims.borrow().iter().find(same) {
+            self.learn_again(claim.matter);
             return claim.holds.clone();
         }
+        self.learn_about(|matter| self.claim_all(region, matter, (from, count), log, part))
+    }
+
+    fn claim_all(
+        &self,
+        region: &Region,
+        matter: usize,
+        (from, count): (&Int, &Int),
+        log: &Log,
+        part: Option<Part>,
+    ) -> Bool {
         let claim = AllWritten {
+            matter,
             part,
             holds: Bool::fresh_const("written"),
             from: from.clone(),
@@ -821,9 +1037,10 @@ impl<'a> Symbols<'a> {
             log: log.clone(),
         };
         let asked = region.asked.borrow().clone();
-        for at in &asked {
+        for (at, _) in &asked {
             self.use_claim(region, &claim, at);
         }
+        self.compare_claims(region, &claim);
         region.claims.borrow_mut().push(claim.clone());
         let missing = Int::fresh_const("missing");
         let mut of = HashSet::from([claim.holds.clone()]);
@@ -839,6 +1056,37 @@ impl<'a> Symbols<'a> {
             self.written(region, &missing);
         });
         claim.holds
+    }
+
+    /// Two claims about the same memory say the same if they are about the same
+    /// bytes and the same writes came before them. The numbers of those can be written in several ways,
+    /// and it is easier to see that they are equal than to look at each byte.
+    fn compare_claims(&self, region: &Region, claim: &AllWritten) {
+        let here = self.here.replace(None);
+        for other in region.claims.borrow().iter() {
+            let logs = (&other.log, &claim.log);
+            let Some(needs) = memory::when_same(region, (&claim.from, &claim.count), logs) else {
+                continue;
+            };
+            let mut numbers = vec![(&other.from, &claim.from), (&other.count, &claim.count)];
+            match (&other.part, &claim.part) {
+                (None, None) => {}
+                (Some(a), Some(b)) if Rc::ptr_eq(&a.of, &b.of) => {
+                    numbers.extend([(&a.from, &b.from), (&a.to, &b.to)]);
+                    match (&a.place, &b.place) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) => numbers.push((a, b)),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            }
+            let differ = numbers.into_iter().filter(|(a, b)| a != b).map(|(a, b)| a.eq(b).not());
+            let mut all: Vec<Bool> = differ.chain(needs.iter().map(|n| n.not())).collect();
+            all.push(other.holds.eq(&claim.holds));
+            self.learn_for_all([Bool::or(&all)]);
+        }
+        self.here.replace(here);
     }
 
     /// What stands for whether these bytes have been written, if it was asked
@@ -917,6 +1165,133 @@ impl<'a> Symbols<'a> {
             self.learn(this.count.eq(&other.count).implies(Bool::or(&[&same, &differs])));
         }
         self.outer.borrow_mut().push(this);
+    }
+}
+
+/// What has to be true, or not true, for something to hold.
+#[derive(Clone, Default)]
+struct Settled {
+    /// Whether these hold.
+    these: HashMap<Bool, bool>,
+    /// One of these has to be as it says.
+    open: Vec<Vec<(Bool, bool)>>,
+    /// What has been taken apart, and whether it held.
+    seen: HashSet<(Bool, bool)>,
+}
+
+impl Settled {
+    /// Notes that these hold as well. `false` if it is easy to see that they
+    /// cannot.
+    fn add(&mut self, all: &[Bool]) -> bool {
+        let mut waiting: Vec<(Bool, bool)> = all.iter().map(|b| (b.clone(), true)).collect();
+        loop {
+            while let Some((b, holds)) = waiting.pop() {
+                if !self.seen.insert((b.clone(), holds)) {
+                    continue;
+                }
+                let parts = || truths_in(&b);
+                match b.safe_decl().map(|d| d.kind()) {
+                    Ok(DeclKind::True) if !holds => return false,
+                    Ok(DeclKind::False) if holds => return false,
+                    Ok(DeclKind::True | DeclKind::False) => {}
+                    Ok(DeclKind::Not) => waiting.extend(parts().map(|p| (p, !holds))),
+                    Ok(DeclKind::And) if holds => waiting.extend(parts().map(|p| (p, true))),
+                    Ok(DeclKind::Or) if !holds => waiting.extend(parts().map(|p| (p, false))),
+                    Ok(DeclKind::And | DeclKind::Or) => {
+                        self.open.push(parts().map(|p| (p, holds)).collect());
+                    }
+                    _ => {
+                        if self.these.insert(b, holds).is_some_and(|before| before != holds) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Where only one is left that can be, it has to.
+            let mut clear = Clear::new(&self.these);
+            let mut never = false;
+            self.open.retain_mut(|any| {
+                any.retain(|(b, holds)| clear.is_known(b) != Some(!*holds));
+                never |= any.is_empty();
+                if any.len() == 1 {
+                    waiting.append(any);
+                }
+                !any.is_empty()
+            });
+            if never || waiting.is_empty() {
+                return !never;
+            }
+        }
+    }
+}
+
+/// What it depends on whether this holds.
+fn atoms(b: &Bool) -> HashSet<Bool> {
+    let (mut found, mut seen) = (HashSet::new(), HashSet::new());
+    let mut waiting = vec![b.clone()];
+    while let Some(b) = waiting.pop() {
+        if !seen.insert(b.clone()) {
+            continue;
+        }
+        match b.safe_decl().map(|d| d.kind()) {
+            Ok(DeclKind::And | DeclKind::Or | DeclKind::Not) => waiting.extend(truths_in(&b)),
+            Ok(DeclKind::True | DeclKind::False) => {}
+            _ => {
+                found.insert(b);
+            }
+        }
+    }
+    found
+}
+
+fn truths_in(b: &Bool) -> impl Iterator<Item = Bool> + use<> {
+    b.children().into_iter().filter_map(|c| c.as_bool())
+}
+
+/// Whether something holds, if that is clear from its parts. Each part is looked
+/// at once: conditions share so many that there can be no end to it otherwise.
+struct Clear<'a> {
+    these: &'a HashMap<Bool, bool>,
+    seen: HashMap<Bool, Option<bool>>,
+}
+
+impl<'a> Clear<'a> {
+    fn new(these: &'a HashMap<Bool, bool>) -> Self {
+        Clear { these, seen: HashMap::new() }
+    }
+
+    fn is_known(&mut self, b: &Bool) -> Option<bool> {
+        let kind = b.safe_decl().map(|d| d.kind());
+        if !matches!(kind, Ok(DeclKind::And | DeclKind::Or | DeclKind::Not)) {
+            return match kind {
+                Ok(DeclKind::True) => Some(true),
+                Ok(DeclKind::False) => Some(false),
+                _ => self.these.get(b).copied(),
+            };
+        }
+        if let Some(known) = self.seen.get(b) {
+            return *known;
+        }
+        let known = match kind {
+            Ok(DeclKind::Not) => truths_in(b).next().and_then(|b| self.is_known(&b)).map(|is| !is),
+            Ok(DeclKind::And) => self.any(b, false),
+            _ => self.any(b, true),
+        };
+        self.seen.insert(b.clone(), known);
+        known
+    }
+
+    /// Whether one of the parts is so, which settles it.
+    fn any(&mut self, b: &Bool, so: bool) -> Option<bool> {
+        let mut all = Some(!so);
+        for part in truths_in(b) {
+            match self.is_known(&part) {
+                Some(is) if is == so => return Some(so),
+                Some(_) => {}
+                None => all = None,
+            }
+        }
+        all
     }
 }
 
@@ -1028,7 +1403,29 @@ impl Region {
             id: whole(&self.id)?,
             address: whole(&self.address)?,
             live: truth(&self.live)?,
+            constant: truth(&self.lasts)?,
             bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each condition is in the next one twice. Whoever follows each way to the
+    /// first one never gets there.
+    #[test]
+    fn what_is_shared_is_looked_at_once() {
+        let first = Bool::new_const("first");
+        let mut b = first.clone();
+        for n in 0..200 {
+            let (p, q) = (Bool::new_const(format!("p{n}")), Bool::new_const(format!("q{n}")));
+            b = Bool::and(&[Bool::or(&[&b, &p]), Bool::or(&[&b, &q])]);
+        }
+        let mut settled = Settled::default();
+        assert!(settled.add(&[b.clone()]));
+        assert_eq!(Clear::new(&settled.these).is_known(&b), None);
+        assert_eq!(Clear::new(&HashMap::from([(first, true)])).is_known(&b), Some(true));
     }
 }

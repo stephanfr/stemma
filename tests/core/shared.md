@@ -359,6 +359,28 @@ contract fixed.signals(r: Room&)
   unspecified
 ```
 
+A cabinet has a rack with eight places. Which of them is filled is only known when the code runs, so the tool sees no more than that it is one of the rack. It is the rack that says whose they are. The broken one can hit its state, which belongs to the visitor.
+
+```stemma
+type Rack
+  tasks filler, watcher
+  filler owns places
+  watcher changes state
+type Cabinet
+  tasks keeper, visitor
+  keeper is filler of rack
+  visitor is watcher of rack
+  keeper owns label
+contract broken.puts(c: Cabinet&, i: uint32)
+  by keeper
+  changes c
+  unspecified
+contract fixed.puts(c: Cabinet&, i: uint32)
+  by keeper
+  changes c
+  unspecified
+```
+
 ## A new object
 
 What the rules of a shelf say about its places has to be true once the shelf is made, not before that. The broken one leaves half of them unwritten.

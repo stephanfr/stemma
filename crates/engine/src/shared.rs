@@ -507,10 +507,29 @@ impl<'a> Tracked<'a> {
     /// Whether these bytes of the object belong to one inside of it, which says
     /// itself who uses them.
     fn is_inner(&self, at: u64, bytes: u64, package: &Package) -> bool {
-        self.is.inner.iter().any(|i| {
-            let size = Type::Rec(i.ty.clone()).size(package).unwrap_or(0);
-            i.offset <= at && at + bytes <= i.offset + size
-        })
+        self.inner(package).any(|(from, size)| from <= at && at + bytes <= from + size)
+    }
+
+    /// From where to where a use is no concern of this object: the bytes that
+    /// only this task uses, and the objects inside. What lies side by side is one
+    /// range, since each of its bytes is one or the other.
+    fn safe(&self, package: &Package) -> Vec<(u64, u64)> {
+        let mut all: Vec<_> = self.own.iter().copied().chain(self.inner(package)).collect();
+        all.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = vec![];
+        for (from, size) in all {
+            match joined.last_mut() {
+                Some((_, end)) if from <= *end => *end = (*end).max(from + size),
+                _ => joined.push((from, from + size)),
+            }
+        }
+        joined
+    }
+
+    /// Where the shared objects inside of this one are, and their sizes.
+    fn inner(&self, package: &Package) -> impl Iterator<Item = (u64, u64)> {
+        let size = |ty: &String| Type::Rec(ty.clone()).size(package).unwrap_or(0);
+        self.is.inner.iter().map(move |i| (i.offset, size(&i.ty)))
     }
 
     /// Whether another one is inside of this object.
@@ -1014,10 +1033,10 @@ impl<'a> Execution<'a> {
                         end.le(from),
                         (from + count).le(start),
                     ];
-                    // An element of an array that only this task uses.
-                    fine.extend(t.own.iter().map(|(at, size)| {
-                        let first = start + Int::from_u64(*at);
-                        let end = &first + Int::from_u64(*size);
+                    // An element of an array that only this task uses, or a part of
+                    // an object inside, which says itself who uses it.
+                    fine.extend(t.safe(package).into_iter().map(|(at, end)| {
+                        let (first, end) = (start + Int::from_u64(at), start + Int::from_u64(end));
                         Bool::and(&[first.le(from), (from + count).le(&end)])
                     }));
                     each.push(Bool::or(&fine));
@@ -1113,6 +1132,10 @@ impl<'a> Execution<'a> {
         after: &Memory,
     ) -> Encoded<Option<Bool>> {
         let Some((_, _, writer)) = t.ring else { return Ok(None) };
+        if t.task != Some(writer) {
+            return Ok(None);
+        }
+        let (place, size) = self.ring_of(t, before)?.expect("it has one");
         let mut next = &after.log;
         let mut changed = false;
         while let Some(write) = next {
@@ -1129,14 +1152,21 @@ impl<'a> Execution<'a> {
             // to one place for good, and what a step may not lose is only given up
             // when the ring starts later. So several of them lose nothing either.
             let keeps = || write.keeps_ring(&t.common);
-            changed |= !write.whose.foreign && !in_object() && !keeps();
+            let beside = || {
+                place.pointer().ways.iter().all(|way| match &way.base {
+                    Base::Given(region) => {
+                        write.is_clear_of(region, &(way.offset.value.clone(), size.clone()))
+                    }
+                    _ => true,
+                })
+            };
+            changed |= !write.whose.foreign && !in_object() && !keeps() && !beside();
         }
-        if t.task != Some(writer) || !changed {
+        if !changed {
             return Ok(None);
         }
         let symbols = self.symbols;
         let part = self.keeping(t, before, after)?;
-        let (place, size) = self.ring_of(t, before)?.expect("it has one");
         let any = Int::fresh_const("held");
         let own = part.of.byte(&part.index(&any, &size), symbols);
         let mut lost = vec![];

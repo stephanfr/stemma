@@ -13,6 +13,7 @@ mod session;
 mod show;
 mod sources;
 mod specs;
+mod times;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -651,7 +651,18 @@ impl<'a> Scope<'a> {
             }
             Truth::Writable(bytes) => {
                 let (pointer, count) = (self.value(&bytes.pointer)?, self.integer(&bytes.size)?);
-                self.memory(bytes.when).writable(pointer.pointer(), &count)
+                let pointer = pointer.pointer();
+                let there = self.memory(bytes.when).writable(pointer, &count);
+                // A pointer that was given could also lead to a constant.
+                let constant = pointer.ways.iter().filter_map(|way| match &way.base {
+                    pointer::Base::Given(region) => {
+                        Some(Bool::and(&[&way.when, &region.lasts]))
+                    }
+                    _ => None,
+                });
+                let constant: Vec<Bool> = constant.collect();
+                let none = Bool::or(&[&count.le(0), &Bool::or(&constant).not()]);
+                Bool::and(&[there, none])
             }
             Truth::Apart(a, b) => {
                 let (p, m) = (self.value(&a.pointer)?, self.integer(&a.size)?);
@@ -1102,7 +1113,8 @@ impl<'a> Given<'a> {
                 }
                 let pointer = self.pointer(&bytes.pointer)?;
                 let count = u64::try_from(count).ok();
-                count.is_some_and(|n| self.store(bytes.when).read(&pointer, n).is_some())
+                !pointer.is_constant()
+                    && count.is_some_and(|n| self.store(bytes.when).read(&pointer, n).is_some())
             }
             Truth::Apart(a, b) => {
                 let (m, n) = (self.count(&a.size)?, self.count(&b.size)?);

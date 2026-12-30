@@ -96,6 +96,8 @@ pub struct Write {
     as_before: bool,
     /// How many there are, with this one.
     length: usize,
+    /// The same one for the same write after others.
+    origin: Rc<()>,
 }
 
 /// What a write has to do with objects that several tasks use.
@@ -123,6 +125,7 @@ impl Write {
             whose: self.whose,
             as_before: self.as_before,
             length,
+            origin: self.origin.clone(),
         }))
     }
 
@@ -137,12 +140,35 @@ impl Write {
     }
 
     /// Whether it has surely nothing to do with these bytes of a region.
-    fn is_clear_of(&self, region: &Region, bytes: &(Int, Int)) -> bool {
+    pub(crate) fn is_clear_of(&self, region: &Region, bytes: &(Int, Int)) -> bool {
         let object = self.count.is_none()
             && self.region.is_in_object(&self.offset, self.cell.bytes)
             && region.is_outside(&bytes.0, &bytes.1, &self.region);
         let range = |among| region.is_parted(bytes, &self.region, among);
         object || self.among.as_ref().is_some_and(range)
+    }
+
+    /// When it is to none of so many bytes from a place, if that only depends on
+    /// how many there are.
+    fn when_beside(&self, region: &Region, (from, count): (&Int, &Int)) -> Option<Bool> {
+        let constant = |n: Int| n.simplify().as_i64();
+        if std::ptr::eq(&*self.region, region) {
+            let bytes = i64::try_from(self.bytes()?).ok()?;
+            let far = constant(&self.offset.value - from)?;
+            return match far {
+                0.. => Some(count.le(Int::from_i64(far))),
+                _ => (far.checked_add(bytes)? <= 0).then(yes),
+            };
+        }
+        // Another object, so what is inside of this one is no part of it.
+        let at = constant(from - &region.start.value).and_then(|at| u64::try_from(at).ok())?;
+        let left = region.room.checked_sub(at)?;
+        let object = self.count.is_none()
+            && region.is_apart(&self.region)
+            && self.region.is_in_object(&self.offset, self.cell.bytes);
+        let range = |(from, size): &(Int, Int)| self.region.is_outside(from, size, region);
+        let apart = object || self.among.as_ref().is_some_and(range);
+        apart.then(|| count.le(Int::from_u64(left)))
     }
 
     /// If what it writes is what was there already under a condition: that, and
@@ -192,12 +218,73 @@ impl Others {
     }
 }
 
+/// Whether these are the same writes under the same conditions. Some may have
+/// been left out of both, each time anew.
 pub fn same_log(a: &Log, b: &Log) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-        _ => false,
+    let (mut a, mut b) = (a, b);
+    loop {
+        match (a, b) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if Rc::ptr_eq(x, y) => return true,
+            (Some(x), Some(y))
+                if x.length == y.length && Rc::ptr_eq(&x.origin, &y.origin) && x.when == y.when =>
+            {
+                (a, b) = (&x.earlier, &y.earlier);
+            }
+            _ => return false,
+        }
     }
+}
+
+/// When both amount to the same writes to these bytes in the same order: all of
+/// this has to hold. Where branches have met, each write only happened on one of
+/// them, and many are to something else. `None` if this is never so, or not easy
+/// to say.
+pub(crate) fn when_same(
+    region: &Region,
+    bytes: (&Int, &Int),
+    (a, b): (&Log, &Log),
+) -> Option<Vec<Bool>> {
+    let has = |log: Option<&Rc<Write>>, write: &Write| {
+        let mut all = std::iter::successors(log, |w| w.earlier.as_ref());
+        all.any(|w| Rc::ptr_eq(&w.origin, &write.origin))
+    };
+    let mut needs = vec![];
+    let mut only_one = |write: &Write| {
+        let never = (!certain(&write.when)).then(|| write.when.not());
+        let ways: Vec<Bool> = never.into_iter().chain(write.when_beside(region, bytes)).collect();
+        if !ways.iter().any(certain) {
+            needs.push(Bool::or(&ways));
+        }
+        !ways.is_empty()
+    };
+    let mut alike = vec![];
+    let (mut a, mut b) = (a.as_ref(), b.as_ref());
+    loop {
+        let from_a = match (a, b) {
+            (None, None) => break,
+            (Some(x), Some(y)) if Rc::ptr_eq(x, y) => break,
+            (Some(x), Some(y)) if Rc::ptr_eq(&x.origin, &y.origin) => {
+                if x.when != y.when {
+                    alike.push(x.when.eq(&y.when));
+                }
+                (a, b) = (x.earlier.as_ref(), y.earlier.as_ref());
+                continue;
+            }
+            // If both have both in another order, this asks for more than it has
+            // to, which only makes it say less.
+            (Some(x), _) => b.is_none() || !has(b, x),
+            (None, Some(_)) => false,
+        };
+        let one = if from_a { &mut a } else { &mut b };
+        let write = one.expect("one of them is left");
+        if !only_one(write) {
+            return None;
+        }
+        *one = write.earlier.as_ref();
+    }
+    needs.extend(alike);
+    Some(needs)
 }
 
 impl PartialEq for Source {
@@ -500,8 +587,8 @@ pub(crate) struct Seen {
 
 struct Known<T>(RefCell<HashMap<Key, Kept<T>>>);
 
-/// Both sides, and what was found in them.
-type Kept<T> = (Rc<Cells>, Rc<Cells>, T);
+/// Both sides, what was found in them, and what was learned then.
+type Kept<T> = (Rc<Cells>, Rc<Cells>, T, usize);
 
 /// The condition, both sides, what was asked about which place, and for which
 /// place's sake, since what is learned on the way may only count there. The sides
@@ -532,12 +619,15 @@ impl<T: Clone> Known<T> {
         look: impl FnOnce() -> Encoded<T>,
     ) -> Encoded<T> {
         let key = (when.clone(), Rc::as_ptr(a), Rc::as_ptr(b), skip.clone(), what, symbols.doubt());
-        if let Some((.., found)) = self.0.borrow().get(&key) {
+        if let Some((.., found, matter)) = self.0.borrow().get(&key) {
+            symbols.learn_again(*matter);
             return Ok(found.clone());
         }
-        let found = look()?;
-        self.0.borrow_mut().insert(key, (a.clone(), b.clone(), found.clone()));
-        Ok(found)
+        symbols.learn_about(|matter| {
+            let found = look()?;
+            self.0.borrow_mut().insert(key, (a.clone(), b.clone(), found.clone(), matter));
+            Ok(found)
+        })
     }
 }
 
@@ -709,9 +799,10 @@ fn touching(region: &Region, offset: &Nat, count: u64, log: &Log) -> Log {
 }
 
 /// The writes in a log that may have to do with these bytes.
-fn relevant(region: &Region, bytes: &(Int, Int), log: &Log) -> Vec<*const Write> {
+fn relevant(region: &Region, bytes: &(Int, Int), log: &Log) -> Vec<(*const (), Bool)> {
     let all = std::iter::successors(log.as_ref(), |w| w.earlier.as_ref());
-    all.filter(|w| !w.is_clear_of(region, bytes)).map(Rc::as_ptr).collect()
+    let these = all.filter(|w| !w.is_clear_of(region, bytes));
+    these.map(|w| (Rc::as_ptr(&w.origin), w.when.clone())).collect()
 }
 
 /// The same for bytes whose number is not constant, going by what is known to
@@ -910,7 +1001,16 @@ fn written(region: &Region, from: &Nat, count: &Int, log: &Log, symbols: &Symbol
             let each: Vec<Bool> = each.filter(|b| !certain(b)).collect();
             all(&each)
         }
-        _ => symbols.all_written(region, &from.value, count, log),
+        _ => {
+            // With fewer writes in it, more claims are the same one.
+            let bytes = (from.value.clone(), count.clone());
+            let log = about(region, &bytes, log);
+            let log = match symbols.most(count) {
+                Some(most) => touching(region, from, most, &log),
+                None => log,
+            };
+            symbols.all_written(region, &from.value, count, &log)
+        }
     }
 }
 
@@ -1234,6 +1334,7 @@ impl Memory {
             whose,
             as_before: false,
             length,
+            origin: Rc::new(()),
         }));
     }
 
@@ -1273,6 +1374,7 @@ impl Memory {
             whose,
             as_before,
             length,
+            origin: Rc::new(()),
         }));
     }
 
@@ -1296,6 +1398,7 @@ impl Memory {
             whose: Whose { common: None, foreign: true },
             as_before: false,
             length,
+            origin: Rc::new(()),
         }));
     }
 

@@ -35,6 +35,17 @@ record Shelf "Shelf" size 12 align 4 {
   places: mem8 offset 0
   state: bv32 offset 8
 }
+record Places "Places" size 8 align 1 {
+  bytes: mem8 offset 0
+}
+record Rack "Rack" size 12 align 4 {
+  places: rec Places offset 0
+  state: bv32 offset 8
+}
+record Cabinet "Cabinet" size 16 align 4 {
+  label: bv32 offset 0
+  rack: rec Rack offset 4
+}
 record Room "Room" size 12 align 4 {
   lamp: rec Lamp offset 0
   bell: rec Bell offset 4
@@ -402,6 +413,16 @@ symbol "broken.counts" function "broken.counts"
   hash "0000000000000000000000000000000000000000000000000000000000000106"
 
 source 1 "x" 1:1-1:2
+
+symbol "broken.puts" function "broken.puts"
+  signature "broken.puts(Cabinet&, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000120"
+
+symbol "fixed.puts" function "fixed.puts"
+  signature "fixed.puts(Cabinet&, uint32_t)"
+  at "x" 1:1-1:2
+  hash "0000000000000000000000000000000000000000000000000000000000000121"
 
 program "broken.full" symbol "broken.full" {
   params  r: ptr as "r" to rec Ring, p: ptr as "p"
@@ -1330,5 +1351,29 @@ program "broken.counts" symbol "broken.counts" {
     x := call "fixed.flash"(r, 100:bv32)  @1
     y := atomic load seq_cst bv32, r  @1
     assert ult(0:bv32, y)  check order  @1
+    return {}  @1
+}
+program "broken.puts" symbol "broken.puts" {
+  params  c: ptr as "c" to rec Cabinet, i: bv32 as "i"
+  returns {}
+  raises  none
+  block entry:
+    if ult(i, 9:bv32) then put else done  @1
+  block put:
+    store bv8, ptr_add(ptr_add(c, 4:bv64), zext<64>(i)), 1:bv8  @1
+    goto done  @1
+  block done:
+    return {}  @1
+}
+program "fixed.puts" symbol "fixed.puts" {
+  params  c: ptr as "c" to rec Cabinet, i: bv32 as "i"
+  returns {}
+  raises  none
+  block entry:
+    if ult(i, 8:bv32) then put else done  @1
+  block put:
+    store bv8, ptr_add(ptr_add(c, 4:bv64), zext<64>(i)), 1:bv8  @1
+    goto done  @1
+  block done:
     return {}  @1
 }

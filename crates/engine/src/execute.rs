@@ -404,6 +404,7 @@ impl<'a> Execution<'a> {
         let lost = BTreeSet::new();
         let start = State { when, gone: None, variables, lost, raised: vec![], memory };
         let ways = self.follow(&Shape::new(program), None, start)?;
+        self.symbols.follow(None);
         self.active.pop();
         self.entered.pop();
 
@@ -430,6 +431,7 @@ impl<'a> Execution<'a> {
             // Nothing leads to the handler of a call that never raises, and
             // inner loops are done all at once.
             let Some(states) = waiting.remove(&b) else { continue };
+            self.symbols.follow(None);
             let state = merge(states);
             let mut ways = match shape.bodies.contains_key(&b) && only != Some(b) {
                 true => self.go_around(shape, b, state)?,
@@ -475,9 +477,10 @@ impl<'a> Execution<'a> {
                 return Err(at("it is too large after inlining".into()));
             }
             if self.options.limits.left().is_none() {
-                return Err(at("it takes too long to follow without a contract".into()));
+                return Err(at("it takes too long to follow in the time that there is".into()));
             }
             let symbols = self.symbols;
+            symbols.follow(Some(&state.when));
             let eval = |s: &State<'a>, e| self::eval(s, e, symbols).map_err(at);
             match &statement.kind {
                 StatementKind::Assign { target, value } => {

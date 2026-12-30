@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use stemma_core::ast::{Package, Program};
@@ -17,6 +18,7 @@ use crate::diff::{ending, type_name};
 use crate::helpers::{FLAG, Helpers, answer};
 use crate::replay::Replay;
 use crate::specs::Specs;
+use crate::times::{Times, table};
 use crate::{Result, files};
 
 #[derive(Args)]
@@ -33,6 +35,15 @@ pub struct Check {
     /// Only the functions that have a contract, and what their proofs rely on
     #[arg(long, requires = "specs", conflicts_with = "function")]
     contracts: bool,
+    /// Do not check the functions whose contracts the proofs rely on. The result counts only if those are proved too
+    #[arg(long, requires = "function")]
+    only: bool,
+    /// Give each function so many seconds. What is open by then is unknown
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    within: Option<u64>,
+    /// Also list the slowest functions, and what took them so long
+    #[arg(long)]
+    times: bool,
     /// A chapter with contracts and definitions. Can be given more than once
     #[arg(long = "spec", value_name = "FILE")]
     specs: Vec<PathBuf>,
@@ -53,7 +64,7 @@ impl Check {
                 let thread = std::thread::Builder::new().stack_size(stemma_engine::STACK);
                 let work = || {
                     let contracts = specs.by_instance();
-                    answer(&package, &contracts, &options).map_err(|e| e.to_string())
+                    answer(&package, &specs, &contracts, &options).map_err(|e| e.to_string())
                 };
                 thread.spawn_scoped(scope, work)?.join().expect("answering does not panic")?;
                 Ok(true)
@@ -95,14 +106,24 @@ impl Check {
         let contracts = specs.by_instance();
         let check_all = |programs: &[&Program]| {
             // To start helpers takes a moment too.
-            let helped = !self.specs.is_empty() && programs.len() >= HELPED;
+            // They know nothing of a limit.
+            let helped =
+                !self.specs.is_empty() && self.within.is_none() && programs.len() >= HELPED;
             in_parallel(programs, |program| {
-                let settled = if helped { helpers.check(&program.instance) } else { None };
-                settled.unwrap_or_else(|| check(&package, program, &contracts, &options))
+                if helped && let Some(settled) = helpers.check(&program.instance) {
+                    return settled;
+                }
+                let mut options = options.clone();
+                options.limits.until =
+                    self.within.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+                let report = check(&package, program, &contracts, &options);
+                let times = Times::of(&package, &specs, &report);
+                (report, times)
             })
         };
-        let mut reports = check_all(&programs);
+        let (mut reports, mut times): (Vec<_>, Vec<_>) = check_all(&programs).into_iter().unzip();
         // A proof counts only if the contracts it relies on are proved as well.
+        let mut left: HashSet<&str> = HashSet::new();
         loop {
             let known: HashSet<&str> = programs.iter().map(|p| p.instance.as_str()).collect();
             let relied: HashSet<&str> =
@@ -115,14 +136,22 @@ impl Check {
             if more.is_empty() {
                 break;
             }
-            reports.extend(check_all(&more));
+            if self.only {
+                left = more.iter().map(|p| p.instance.as_str()).collect();
+                break;
+            }
+            for (report, time) in check_all(&more) {
+                reports.push(report);
+                times.push(time);
+            }
             programs.extend(more);
         }
         let open = unproved(&package, &reports, &contracts);
         let relied: HashSet<&str> =
             reports.iter().flat_map(|r| &r.relies_on).map(String::as_str).collect();
         // For a few functions, only the contracts that matter to them are examined.
-        let used = programs.iter().map(|p| p.instance.as_str()).chain(relied.iter().copied());
+        let callees = relied.iter().copied().filter(|c| !left.contains(c));
+        let used = programs.iter().map(|p| p.instance.as_str()).chain(callees);
         if self.function.is_some()
             && !specs.examine(&package, &options, Some(&helpers), Some(&used.collect()))
         {
@@ -155,6 +184,18 @@ impl Check {
             }
             for callee in report.relies_on.iter().filter(|c| open.contains(c.as_str())) {
                 println!("    counts only if {callee} keeps its contract, which is not proved");
+            }
+            let unchecked: BTreeSet<&str> = report
+                .relies_on
+                .iter()
+                .filter(|c| left.contains(c.as_str()))
+                .filter_map(|c| contracts.get(c.as_str()))
+                .filter(|c| c.assumed.is_none())
+                .map(|c| c.function.as_str())
+                .collect();
+            if !unchecked.is_empty() {
+                let all = unchecked.into_iter().collect::<Vec<_>>().join(", ");
+                println!("    counts only if these keep their contracts, not checked now: {all}");
             }
             for one in trusted(&package, &program.instance, &reports, &contracts) {
                 println!("    takes on trust: {one}");
@@ -189,6 +230,10 @@ impl Check {
             "{proved} proved, {refuted} refuted, {unknown} unknown, {} unsupported{assumed_text}",
             unsupported + gaps.len()
         );
+        if self.times {
+            let names = programs.iter().map(|p| display_name(&package, p));
+            table(names.zip(times).collect()).iter().for_each(|line| println!("{line}"));
+        }
         Ok(proved + assumed == reports.len()
             && gaps.is_empty()
             && open.is_empty()
@@ -435,84 +480,91 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
         let at = unsupported.source.map(|s| place(package, s) + ": ").unwrap_or_default();
         lines.push(format!("{at}{}", unsupported.reason));
     }
-    let contracts = specs.by_instance();
-    for Finding { what, instance, source, outcome } in &report.findings {
-        let mut at = place(package, *source);
-        let text = match what {
-            What::Check(id) => {
-                let check = package.checks.iter().find(|c| c.id == *id);
-                format!("{} ({id})", check.map_or("", |c| &c.description))
-            }
-            What::Raises(kind) if contracts.contains_key(report.instance.as_str()) => {
-                format!("Only what the contract allows is raised ({kind})")
-            }
-            What::Raises(kind) => format!("No exception leaves the function ({kind})"),
-            What::Requires { callee, condition } => {
-                let required = contracts[callee.as_str()].requires[*condition].0;
-                format!("The call meets what {} requires", specs.place(callee, required))
-            }
-            What::Object { callee, param } => {
-                let name = &contracts[callee.as_str()].params[*param].name;
-                format!("The call gives {callee} an object for {name} that is there and has values")
-            }
-            What::Rule { callee, rule } => {
-                let rule = specs.rule(&contracts[callee.as_str()].given[*rule]);
-                format!("What the call gives {callee} keeps the rule in {rule}")
-            }
-            What::Kept(i) => {
-                let rule = &contracts.about(instance).expect("it has rules").kept[*i];
-                at = specs.rule(rule);
-                format!("{} keeps the rule of its type", rule.about)
-            }
-            What::Changes => {
-                "Only what the contract names is changed, and all of it has values".to_string()
-            }
-            What::Claim { id, claim, first } => {
-                at = specs.claim(instance, id, *claim);
-                let when = if *first { "when the loop begins" } else { "each time around" };
-                format!("The claim about the loop holds {when}")
-            }
-            What::Step(ty) => {
-                let ty = type_name(package, ty);
-                format!("The atomic operation changes {ty} only as its type allows this task")
-            }
-            What::Stays { ty, rule } => {
-                let rule = specs.rule(&contracts.objects[ty.as_str()][*rule]);
-                let ty = type_name(package, ty);
-                format!("After the atomic operation, {ty} keeps the rule in {rule}")
-            }
-            What::Race(ty) => {
-                let ty = type_name(package, ty);
-                format!("No other task can use these bytes of {ty} at the same time")
-            }
-            What::Held(ty) => {
-                let ty = type_name(package, ty);
-                format!("The ring of {ty} keeps all bytes that were at their places in it")
-            }
-            What::Case(i) => {
-                at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);
-                "The function does what this case says".to_string()
-            }
-        };
-        let within = match *instance == report.instance {
-            true => String::new(),
-            false => format!(", in {instance}"),
-        };
-        let head = format!("{at}{within}: {text}");
+    for finding in &report.findings {
+        let Finding { what, outcome, .. } = finding;
+        let head = || question(package, report, specs, finding);
         match outcome {
             Outcome::Proved => {}
             Outcome::Refuted(c) => {
-                lines.push(head);
+                lines.push(head());
                 lines.push(format!("  is false for {}", inputs(package, c)));
                 if matches!(what, What::Case(_) | What::Kept(_)) {
                     lines.push(format!("  where it {}", ending(package, &c.end)));
                 }
             }
             Outcome::Unknown(reason) => {
-                lines.push(head);
+                lines.push(head());
                 lines.push(format!("  could not be decided: {reason}"));
             }
         }
     }
     lines
+}
+
+/// What was asked, and where.
+pub fn question(package: &Package, report: &Report, specs: &Specs, finding: &Finding) -> String {
+    let contracts = specs.by_instance();
+    let Finding { what, instance, source, .. } = finding;
+    let mut at = place(package, *source);
+    let text = match what {
+        What::Check(id) => {
+            let check = package.checks.iter().find(|c| c.id == *id);
+            format!("{} ({id})", check.map_or("", |c| &c.description))
+        }
+        What::Raises(kind) if contracts.contains_key(report.instance.as_str()) => {
+            format!("Only what the contract allows is raised ({kind})")
+        }
+        What::Raises(kind) => format!("No exception leaves the function ({kind})"),
+        What::Requires { callee, condition } => {
+            let required = contracts[callee.as_str()].requires[*condition].0;
+            format!("The call meets what {} requires", specs.place(callee, required))
+        }
+        What::Object { callee, param } => {
+            let name = &contracts[callee.as_str()].params[*param].name;
+            format!("The call gives {callee} an object for {name} that is there and has values")
+        }
+        What::Rule { callee, rule } => {
+            let rule = specs.rule(&contracts[callee.as_str()].given[*rule]);
+            format!("What the call gives {callee} keeps the rule in {rule}")
+        }
+        What::Kept(i) => {
+            let rule = &contracts.about(instance).expect("it has rules").kept[*i];
+            at = specs.rule(rule);
+            format!("{} keeps the rule of its type", rule.about)
+        }
+        What::Changes => {
+            "Only what the contract names is changed, and all of it has values".to_string()
+        }
+        What::Claim { id, claim, first } => {
+            at = specs.claim(instance, id, *claim);
+            let when = if *first { "when the loop begins" } else { "each time around" };
+            format!("The claim about the loop holds {when}")
+        }
+        What::Step(ty) => {
+            let ty = type_name(package, ty);
+            format!("The atomic operation changes {ty} only as its type allows this task")
+        }
+        What::Stays { ty, rule } => {
+            let rule = specs.rule(&contracts.objects[ty.as_str()][*rule]);
+            let ty = type_name(package, ty);
+            format!("After the atomic operation, {ty} keeps the rule in {rule}")
+        }
+        What::Race(ty) => {
+            let ty = type_name(package, ty);
+            format!("No other task can use these bytes of {ty} at the same time")
+        }
+        What::Held(ty) => {
+            let ty = type_name(package, ty);
+            format!("The ring of {ty} keeps all bytes that were at their places in it")
+        }
+        What::Case(i) => {
+            at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);
+            "The function does what this case says".to_string()
+        }
+    };
+    let within = match *instance == report.instance {
+        true => String::new(),
+        false => format!(", in {instance}"),
+    };
+    format!("{at}{within}: {text}")
 }

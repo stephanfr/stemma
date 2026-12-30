@@ -172,11 +172,13 @@ def ring(scratch):
     _, _, package = ingest(scratch / "ring", {"ring.cpp": (directory / "ring.cpp").read_text()})
     result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "ring.md", ok=False)
     found = verdicts(result)
-    names = ["put", "fill", "take", "shift", "fit", "first", "name", "Fresh::Fresh", "climb"]
+    names = ["put", "fill", "take", "shift", "fit", "first", "name", "Fresh::Fresh", "climb", "lend_names",
+             "hand_on"]
     for name in names:
         expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
         expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")
     expect(found.get("unsupported::local") == "unsupported", result.stdout)
+    expect(re.search(r"requires\n +is false for .*memory = constant \[", result.stdout), result.stdout)
     # Without a contract, nothing says which task it is.
     expect("for which the contract has to say which task calls the function" in result.stdout, result.stdout)
     print(f"ring: {len(names)} broken functions refuted, their twins proved whatever the other task does")
@@ -220,6 +222,7 @@ def main(scratch):
     options(scratch)
     lists(scratch)
     ring(scratch)
+    quick(scratch)
     corpus = (CORPUS / "corpus.cpp").read_text()
     project, config, package = ingest(scratch / "corpus", {"corpus.cpp": corpus})
 
@@ -256,6 +259,30 @@ def main(scratch):
     two_versions(scratch)
     several_files(scratch)
     print("check, replay and diff: passed")
+
+
+def quick(scratch):
+    """Only one function is checked: its proof counts only if what it relies on is proved as well."""
+    _, _, package = ingest(scratch / "quick", {"quick.cpp": """
+        namespace broken { unsigned half(unsigned a) { return a; } unsigned caller(unsigned a) { return half(a); } }
+        namespace fixed { unsigned half(unsigned a) { return a / 2; } unsigned caller(unsigned a) { return half(a); } }
+    """})
+    chapter = scratch / "quick.md"
+    chapter.write_text("```stemma\n" + "".join(
+        f"contract {space}::{name}(a: uint32)\n  returns some r where 2 * uint32(r) <= a\n"
+        for space in ["broken", "fixed"] for name in ["half", "caller"]) + "```\n")
+    check = [STEMMA, "check", package, "--spec", chapter, "--times"]
+    for space, status in [("broken", 1), ("fixed", 0)]:
+        full = run(*check, f"{space}::caller", ok=False)
+        expect(full.returncode == status, f"{space}\n{full.stdout}")
+        expect(verdicts(full).get(f"{space}::half") == ("refuted" if status else "proved"), full.stdout)
+        only = run(*check, "--only", "--within", "60", f"{space}::caller", ok=False)
+        expect(verdicts(only) == {f"{space}::caller": "proved"}, only.stdout)
+        expect(f"counts only if these keep their contracts, not checked now: {space}::half\n" in only.stdout, only.stdout)
+        expect(re.search(rf"^times:\n +\d+\.\d s  {space}::caller$", only.stdout, re.MULTILINE), only.stdout)
+    # The code of a wrong function is no better in a hurry.
+    expect(run(*check, "--only", "broken::half", ok=False).returncode == 1, "broken::half passed")
+    print("quick: a proof says what was not checked")
 
 
 def two_versions(scratch):

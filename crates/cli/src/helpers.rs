@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 use stemma_core::ast::{AssumeReason, Package};
@@ -16,6 +17,9 @@ use stemma_engine::contract::{Fault, Problem, examine};
 use stemma_engine::{Contracts, Options, Report, Verdict, check};
 use stemma_spec::Place;
 use stemma_spec::checked::Contract;
+
+use crate::specs::Specs;
+use crate::times::Times;
 
 /// Of a helper's command line.
 pub const FLAG: &str = "--answer";
@@ -50,7 +54,7 @@ impl Helpers {
         Some(answer).filter(|a| !a.is_null())
     }
 
-    pub fn check(&self, instance: &str) -> Option<Report> {
+    pub fn check(&self, instance: &str) -> Option<(Report, Times)> {
         let answer = self.ask(&json!({ "check": instance }))?;
         let assumptions = answer["assumptions"].as_array()?.iter().map(|one| {
             let reason = match one[0].as_str()? {
@@ -62,7 +66,8 @@ impl Helpers {
             Some((reason, one[1].as_str()?.to_string(), one[2].as_u64()?.try_into().ok()?))
         });
         let relies_on = answer["relies_on"].as_array()?.iter().map(|i| Some(i.as_str()?.into()));
-        Some(Report {
+        let times = Times::from_json(&answer["times"])?;
+        let report = Report {
             instance: instance.into(),
             verdict: if answer["proved"].as_bool()? { Verdict::Proved } else { Verdict::Assumed },
             findings: vec![],
@@ -70,7 +75,10 @@ impl Helpers {
             assumptions: assumptions.collect::<Option<_>>()?,
             relies_on: relies_on.collect::<Option<_>>()?,
             for_valid: answer["for_valid"].as_bool()?,
-        })
+            time: Duration::ZERO,
+            prepared: Duration::ZERO,
+        };
+        Some((report, times))
     }
 
     /// The remarks about a contract that is not wrong.
@@ -118,6 +126,7 @@ impl Drop for Helper {
 /// What a helper does: a line with an answer for each line with a question.
 pub fn answer(
     package: &Package,
+    specs: &Specs,
     contracts: &Contracts,
     options: &Options,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -125,7 +134,10 @@ pub fn answer(
         let question: Json = serde_json::from_str(&line?)?;
         let answer = if let Some(instance) = question["check"].as_str() {
             let program = package.programs.iter().find(|p| p.instance == instance);
-            program.and_then(|p| settled(&check(package, p, contracts, options)))
+            program.and_then(|p| {
+                let report = check(package, p, contracts, options);
+                settled(&report, &Times::of(package, specs, &report))
+            })
         } else {
             let contract = question["examine"].as_str().and_then(|i| contracts.get(i));
             contract.and_then(|c| remarks(c, package, options))
@@ -135,7 +147,7 @@ pub fn answer(
     Ok(())
 }
 
-fn settled(report: &Report) -> Option<Json> {
+fn settled(report: &Report, times: &Times) -> Option<Json> {
     let proved = match report.verdict {
         Verdict::Proved => true,
         Verdict::Assumed => false,
@@ -154,6 +166,7 @@ fn settled(report: &Report) -> Option<Json> {
         "assumptions": assumptions.collect::<Vec<_>>(),
         "relies_on": report.relies_on,
         "for_valid": report.for_valid,
+        "times": times.to_json(),
     }))
 }
 

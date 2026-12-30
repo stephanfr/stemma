@@ -685,7 +685,7 @@ Decided on 2026-12-25:
 - A requirement is an item of a chapter, with an approval of its own. It names the contracts that meet it, or says why it is not met.
 - A definition may use itself if it names a number that gets smaller, with `decreases`. The tool proves that it does.
 - A call of a virtual function without a body can use a contract. That contract can only be assumed. Other virtual calls stay unsupported.
-- Taken on trust, and named in each report: `send_tcp` changes nothing in the connection; the lock-free functions of the byte ring, the receive buffer and the wake flag do what their contracts say (M8 connects them to Concord); and while the stack works on a connection, no other task changes its ordinary fields.
+- Taken on trust, and named in each report: `send_tcp` changes nothing in the connection; until M8, the lock-free functions of the byte ring, the receive buffer and the wake flag do what their contracts say; and while the stack works on a connection, no other task changes its ordinary fields.
 - A contract of a transition gives the new state, the ending, the event and the fields that may change. Retransmission and congestion control are covered as far as the transitions need, and for safety.
 - `apart(a, b)` with two objects says that they share no bytes.
 
@@ -701,7 +701,7 @@ The proofs in the chapters about a connection are by Z3 alone. cvc5 did not fini
 Steps:
 
 - [x] Atomic operations in Core, the engine and the C++ adapter, and what another task may do in between
-- [ ] The byte ring, both TCP buffers and the wake flag proved, in place of the 8 assumed contracts
+- [x] The byte ring, both TCP buffers and the wake flag proved, in place of the 8 assumed contracts
 - [ ] The connection: each segment sent carries the right part of the stream, and each one received is stored in the right place
 - [ ] Both ends together: what is read is always a prefix of what was written
 - [ ] Tasks and properties exported to Concord, with its results in the reports

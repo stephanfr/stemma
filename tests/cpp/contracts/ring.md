@@ -130,6 +130,30 @@ contract fixed::Fresh::Fresh(this, memory: u8*, length: uint32)
   leaves uint32(this.ring.first) == 0 and uint32(this.ring.next) == 0
 ```
 
+Whoever lends memory to somebody who will write to it needs to know that it is no constant. That bytes can be read does not say so.
+
+```stemma
+contract shared::lend(to: shared::Loan&, memory: u8*)
+  requires writable(memory, 4)
+  changes to
+  leaves to.at == memory
+contract broken::lend_names(to: shared::Loan&)
+  changes to
+  unspecified
+contract fixed::lend_names(to: shared::Loan&, own: fixed::Notes&)
+  requires apart(to, own) and writable(own.bytes, 4)
+  changes to, own
+  unspecified
+contract broken::hand_on(to: shared::Loan&, memory: u8*)
+  requires readable(memory, 4)
+  changes to
+  unspecified
+contract fixed::hand_on(to: shared::Loan&, memory: u8*)
+  requires writable(memory, 4)
+  changes to
+  unspecified
+```
+
 A claim about a loop can also be about a variable whose address the code uses.
 
 ```stemma

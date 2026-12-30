@@ -1,5 +1,6 @@
 //! Proves that a function's checks cannot fail, for all inputs.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,11 @@ pub struct Report {
     /// It has no contract, and was checked for valid arguments only: references
     /// lead to objects, and types keep their rules.
     pub for_valid: bool,
+    /// How long all of it took.
+    pub time: Duration,
+    /// How much of that was before the first question: to follow the code, and
+    /// to find out about its loops.
+    pub prepared: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +114,9 @@ pub struct Finding {
     pub instance: String,
     pub source: u32,
     pub outcome: Outcome,
+    pub time: Duration,
+    /// How many times the solver gave up on the way.
+    pub gave_up: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +215,7 @@ pub fn check<'a>(
     contracts: &'a Contracts<'a>,
     options: &'a Options,
 ) -> Report {
+    let began = Instant::now();
     let tasks = contracts.about(&program.instance).map_or(1, |c| c.by.len().max(1));
     let mut all = check_as(package, program, contracts, options);
     for acting in 1..tasks {
@@ -225,7 +235,9 @@ pub fn check<'a>(
             all.findings = one.findings;
         }
         (all.verdict, all.unsupported) = (one.verdict, one.unsupported);
+        all.prepared += one.prepared;
     }
+    all.time = began.elapsed();
     all
 }
 
@@ -244,6 +256,8 @@ fn check_as<'a>(
         assumptions: vec![],
         relies_on: vec![],
         for_valid: false,
+        time: Duration::ZERO,
+        prepared: Duration::ZERO,
     };
     let contract = contracts.about(&program.instance);
     report.for_valid = contract.is_some() && !contracts.contains_key(&*program.instance);
@@ -268,15 +282,23 @@ fn check_as<'a>(
     }
     let mut options = options.clone();
     if !contracts.contains_key(&*program.instance) {
-        options.limits.until = Some(Instant::now() + options.alone);
+        let until = Instant::now() + options.alone;
+        options.limits.until = Some(options.limits.until.map_or(until, |u| u.min(until)));
     }
     let options = &options;
     let whole = whole(package, program, contracts);
     let task = Task { package, program, contract, contracts, options };
     let symbols = Symbols::new(package, whole);
-    let attempt = match task.attempt(&symbols, Loops::Cut) {
+    let began = Instant::now();
+    let attempt = task.attempt(&symbols, Loops::Cut);
+    report.prepared = began.elapsed();
+    let attempt = match attempt {
         Ok(attempt) => attempt,
         Err(unsupported) => {
+            // With more time, there might have been an answer.
+            if contract.is_some() && options.limits.left().is_none() {
+                report.verdict = Verdict::Unknown;
+            }
             report.unsupported = Some(unsupported);
             return report;
         }
@@ -298,6 +320,8 @@ fn check_as<'a>(
     let mut searches = SEARCHES;
     for (n, question) in attempt.questions.iter().enumerate() {
         let late = options.limits.left().is_none();
+        let began = Instant::now();
+        attempt.gave_up.set(0);
         if n == group && n < attempt.asserted && !late {
             group = attempt.settle(n, &mut settled, options);
         }
@@ -309,6 +333,8 @@ fn check_as<'a>(
                     instance: question.instance.clone(),
                     source: question.source,
                     outcome: Outcome::Unknown("timeout, as for all that is after it".into()),
+                    time: Duration::ZERO,
+                    gave_up: 0,
                 });
                 break;
             }
@@ -358,6 +384,8 @@ fn check_as<'a>(
             instance: question.instance.clone(),
             source: question.source,
             outcome,
+            time: began.elapsed(),
+            gave_up: attempt.gave_up.get(),
         });
     }
     if !open.is_empty() && !loose.is_empty() {
@@ -423,6 +451,10 @@ enum Answered {
 /// How long a short try takes at most.
 const SHORT: Duration = Duration::from_secs(2);
 
+/// How many cases a part of a question is taken apart into at most, and how many
+/// a whole one, since most of what it is about is the same in all its parts.
+const CASES: [usize; 2] = [16, 48];
+
 /// With how many steps from a question to the facts it is asked first.
 pub(crate) const NEAR: [usize; 2] = [1, 2];
 
@@ -435,6 +467,8 @@ struct Attempt<'a> {
     /// So many of the first ones are about a condition that is known after
     /// them.
     asserted: usize,
+    /// How many times the solver gave up on the question at hand.
+    gave_up: Cell<u32>,
 }
 
 impl Attempt<'_> {
@@ -547,27 +581,39 @@ impl Attempt<'_> {
         let symbols = &self.execution.symbols;
         let own = &self.execution.facts[..question.facts];
         let said = own.iter().chain(&question.more).chain(small);
-        symbols.names.choose(&symbols.facts()[..question.learned], said, usize::MAX)
+        let facts = symbols.facts_for(question.learned, &question.more, true);
+        let chosen = symbols.names.choose(&facts, said, usize::MAX);
+        chosen.or_else(|| (facts.len() < question.learned).then_some(facts))
+    }
+
+    /// What is known without what makes most questions harder.
+    fn easy_of(&self, own: &[Bool], facts: &[Bool]) -> Vec<Bool> {
+        let symbols = self.execution.symbols;
+        // What comes after a call only needs what its contract says about it.
+        let over = self.execution.inside.iter().filter(|r| r.end <= own.len());
+        let over: HashSet<usize> = over.cloned().flatten().collect();
+        let outside = own.iter().enumerate().filter(|(i, _)| !over.contains(i)).map(|(_, f)| f);
+        outside.chain(facts).filter(|f| !symbols.spells(f)).cloned().collect()
     }
 
     /// Whether this is proved with only a part of what is known. Whatever is left
     /// out can only keep something from being proved.
     fn is_easy(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
         let symbols = &self.execution.symbols;
-        let facts = &symbols.facts()[..question.learned];
+        let facts = &symbols.facts_for(question.learned, &question.more, true);
         let own = &self.execution.facts[..question.facts];
-        // What comes after a call only needs what its contract says about it.
-        let over = self.execution.inside.iter().filter(|r| r.end <= question.facts);
-        let over: HashSet<usize> = over.cloned().flatten().collect();
-        let outside = own.iter().enumerate().filter(|(i, _)| !over.contains(i)).map(|(_, f)| f);
-        let all: Vec<Bool> = outside.chain(facts).cloned().collect();
-        let easy: Vec<Bool> = all.into_iter().filter(|f| !symbols.spells(f)).collect();
+        let easy = self.easy_of(own, facts);
         let claims = symbols.names.truths(question.more.iter().chain(small));
         let said = question.more.iter().chain(small);
         if symbols.settled.get()
             && !symbols.are_doubted(&claims)
             && let Some(fewer) = symbols.names.plain(&easy, said)
             && self.follows(&fewer, question, small, options)
+        {
+            return true;
+        }
+        if self.is_same(question, small, options)
+            || self.is_in_cases(question, small, options, &mut { CASES[0] })
         {
             return true;
         }
@@ -592,6 +638,81 @@ impl Attempt<'_> {
             && self.follows(&connected, question, small, options)
     }
 
+    /// Often, all the bytes that something is said about are known to be the same
+    /// ones as before. Then no fact about a single one of them matters. There are
+    /// many of those, which hide what the others have to do with it.
+    fn is_same(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
+        let Some((of_all, near)) = self.of_all(question, small) else { return false };
+        near.is_some_and(|near| self.follows_soon(&near, question, small, options, SHORT))
+            || self.follows_soon(&of_all, question, small, options, SHORT)
+    }
+
+    /// What is known that is not about a single place in memory, and what of it
+    /// has to do with a question, if that is less. `None` if nothing is shared.
+    fn of_all(
+        &self,
+        question: &Question,
+        small: &[Bool],
+    ) -> Option<(Vec<Bool>, Option<Vec<Bool>>)> {
+        if self.execution.tracked.is_empty() {
+            return None;
+        }
+        let symbols = self.execution.symbols;
+        let of_all = symbols.facts_for(question.learned, &question.more, false);
+        let of_all = self.easy_of(&self.execution.facts[..question.facts], &of_all);
+        let said = question.more.iter().chain(small);
+        let near = symbols.names.choose(&of_all, said, usize::MAX);
+        Some((of_all, near))
+    }
+
+    fn follows_soon(
+        &self,
+        facts: &[Bool],
+        question: &Question,
+        small: &[Bool],
+        options: &Options,
+        time: Duration,
+    ) -> bool {
+        let limits = Limits { time: options.limits.time.min(time), ..options.limits };
+        self.follows(facts, question, small, &Options { limits, ..options.clone() })
+    }
+
+    /// The same in each of two cases, each of them maybe in two cases again. Where
+    /// branches have met, most values are one thing or another by the same
+    /// condition, and each side is much easier alone. After many early returns
+    /// one side is mostly done at once, so what counts is not how deep this goes
+    /// but how many cases may still be tried: `left`.
+    fn is_in_cases(
+        &self,
+        question: &Question,
+        small: &[Bool],
+        options: &Options,
+        left: &mut usize,
+    ) -> bool {
+        if self.execution.tracked.is_empty() || options.limits.left().is_none() {
+            return false;
+        }
+        let Some(condition) = self.execution.symbols.turn(&question.more) else {
+            // There is nothing easier left to ask, so this one gets all its time.
+            let time = options.limits.time;
+            return self.of_all(question, small).is_some_and(|(of_all, near)| {
+                near.is_some_and(|near| self.follows_soon(&near, question, small, options, time))
+                    || self.follows_soon(&of_all, question, small, options, time)
+            });
+        };
+        [condition.clone(), condition.not()].into_iter().all(|case| {
+            let Some(fewer) = left.checked_sub(1) else { return false };
+            *left = fewer;
+            let more = question.more.iter().cloned().chain([case]).collect();
+            let question = &Question { more, ..question.clone() };
+            // What is still too large takes long, and its parts do not.
+            let soon = self.of_all(question, small).is_some_and(|(of_all, near)| {
+                self.follows_soon(&near.unwrap_or(of_all), question, small, options, SHORT)
+            });
+            soon || self.is_in_cases(question, small, options, left)
+        })
+    }
+
     /// The same for a promise that may be long. If it is too hard as a whole, it
     /// is proved part by part.
     fn ask_parts(&self, question: &Question, options: &Options) -> Answered {
@@ -600,13 +721,24 @@ impl Attempt<'_> {
         let many = question.facts + question.learned >= MANY;
         let first = match question.what {
             What::Stays { .. } => true,
-            What::Requires { .. } => shared,
+            What::Requires { .. } | What::Rule { .. } | What::Object { .. } | What::Held(_) => {
+                shared
+            }
             // As a whole, these are only hard when a lot is known.
             What::Kept(_) => shared && many,
             _ => false,
         };
-        if first && let Some(answered) = self.ask_pieces(question, options) {
-            return answered;
+        if first {
+            // Most of them are about what has not changed since they were known.
+            if shared
+                && (self.is_same(question, &[], options)
+                    || self.is_in_cases(question, &[], options, &mut { CASES[1] }))
+            {
+                return Answered::No;
+            }
+            if let Some(answered) = self.ask_pieces(question, options) {
+                return answered;
+            }
         }
         let whole = self.ask(question, &[], options);
         let Answered::Unknown(_) = whole else { return whole };
@@ -619,6 +751,9 @@ impl Attempt<'_> {
 
     fn ask_pieces(&self, question: &Question, options: &Options) -> Option<Answered> {
         for more in pieces(&question.more)? {
+            if options.limits.left().is_none() {
+                return Some(Answered::Unknown("timeout".into()));
+            }
             let part = Question { more, ..question.clone() };
             if self.is_easy(&part, &[], options) {
                 continue;
@@ -644,6 +779,14 @@ impl Attempt<'_> {
     /// one gets a short try, the other half of the time, and then the first one
     /// all of it.
     fn answer(&self, query: &Query, limits: Limits) -> Answer {
+        let answer = self.answer_in_time(query, limits);
+        if let Answer::Unknown(_) = answer {
+            self.gave_up.set(self.gave_up.get() + 1);
+        }
+        answer
+    }
+
+    fn answer_in_time(&self, query: &Query, limits: Limits) -> Answer {
         if limits.time > 2 * SHORT && !self.execution.tracked.is_empty() {
             let short = Limits { time: SHORT / 2, ..limits };
             let answer = Query::new(&query.assertions()).ask(short);
@@ -839,7 +982,7 @@ impl<'a> Task<'a> {
                 }
             }
         }
-        Ok(Attempt { execution, args, exits, questions, asserted })
+        Ok(Attempt { execution, args, exits, questions, asserted, gave_up: Cell::new(0) })
     }
 
     /// Writes that the contract does not mention, and objects that are not valid
@@ -942,6 +1085,9 @@ impl<'a> Task<'a> {
     /// Goes around the loops a few times, for real, with the questions that a
     /// proof left open.
     fn look_for_mistakes(&self, whole: bool, findings: &mut [Finding], open: &[usize]) {
+        if self.options.limits.left().is_none() {
+            return;
+        }
         let mut symbols = Symbols::new(self.package, whole);
         symbols.unfold = AROUND as u32 + 2;
         let Ok(attempt) = self.attempt(&symbols, Loops::Unroll(AROUND)) else { return };

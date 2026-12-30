@@ -9,12 +9,26 @@
 #   ./build.sh history  replay their git history and report how anchors fare
 #   ./build.sh release  release builds of the projects, without checks that are proved needless
 #
+#   ./build.sh quick FUNCTION [SECONDS]
+#                       only this function of minimaltcpip, with Z3 alone and in 60 seconds
+#                       at most. Not what its proof relies on, so it is no replacement for
+#                       `targets`.
+#
 # Tools come from the dev container, or from tools/install-tools.sh.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source tools/versions.env
 
-step() { printf '\n== %s\n' "$*"; }
+# Each step says how long the one before it took, and the end lists them all.
+stage="" times=()
+step() {
+  if [ -n "$stage" ]; then
+    times+=("$(printf '%6d s  %s' $((SECONDS - since)) "$stage")")
+    echo "($((SECONDS - since)) s)"
+  fi
+  stage=$* since=$SECONDS
+  printf '\n== %s\n' "$stage"
+}
 
 core() {
   step "Rust: format, lints, licenses"
@@ -86,6 +100,51 @@ cpp() {
   adapters/cpp-opt/test/facts_test.py target/release/stemma build/cpp "$llvm/clang++"
 }
 
+# Compiles and ingests a verified project.
+ingest() {
+  local name=$1 out=build/targets/$1
+  adapters/cpp/target.py fetch "$name" --root build/checkouts
+  echo "$name: $(adapters/cpp/target.py ir "$name" --root build/checkouts)"
+  adapters/cpp/target.py config "$name" --root build/checkouts
+  target/release/stemma ingest --adapter build/cpp/stemma-adapter-cpp \
+    --config "$out/ingest.json" --out "$out/$name.corepkg" --listing "$out/$name.listing"
+}
+
+# The chapters that are checked together. The ring that two tasks use at once,
+# the flag to wake one of them, and the buffers around both:
+buffers=(tcp-send-buffer tcp-receive-buffer byte-ring wake-flag ipv4-header internet-checksum)
+connection=(sequence-numbers ipv4-header internet-checksum
+  tcp-segment tcp-connection tcp-connection-parts tcp-requirements
+  tcp-send-buffer tcp-receive-buffer byte-ring wake-flag)
+
+quick() {
+  local function=${1:?which function?} seconds=${2:-60} group=("${connection[@]}") specs=()
+  local package=build/targets/minimaltcpip/minimaltcpip.corepkg chapter
+  for chapter in "${buffers[@]}"; do
+    if grep "^contract " "docs/chapters/$chapter.md" | grep -F -- "$function" >/dev/null; then
+      group=("${buffers[@]}")
+    fi
+  done
+  step "Only $function: what it relies on is not checked"
+  cargo build --locked --quiet --release --bin stemma
+  if [ ! -x build/cpp/stemma-adapter-cpp ] ||
+    [ -n "$(find adapters/cpp schema -newer build/cpp/stemma-adapter-cpp \
+      \( -name '*.cpp' -o -name '*.h' -o -name '*.txt' -o -name '*.proto' \) -print -quit)" ]; then
+    adapter
+  fi
+  if [ ! -f "$package" ] ||
+    [ -n "$(find build/cpp/stemma-adapter-cpp targets tools/versions.env -newer "$package" -type f -print -quit)" ]; then
+    ingest minimaltcpip
+  fi
+  for chapter in "${group[@]}"; do specs+=(--spec "docs/chapters/$chapter.md"); done
+  if ! target/release/stemma check --only --times --within "$seconds" "${specs[@]}" \
+    "$package" "$function"; then
+    echo "Not proved." >&2
+    exit 1
+  fi
+  echo "This was a quick check. Only ./build.sh targets proves everything that it relies on."
+}
+
 # Every contract in some chapters about minimaltcpip is proved: so many of them,
 # by both solvers or by Z3 alone.
 proved_chapters() {
@@ -93,7 +152,7 @@ proved_chapters() {
   shift 2
   if [ "$solvers" = both ]; then specs+=(--cross-check); fi
   for chapter in "$@"; do specs+=(--spec "docs/chapters/$chapter.md"); done
-  { target/release/stemma check --contracts "${specs[@]}" \
+  { target/release/stemma check --contracts --times "${specs[@]}" \
     "$out/minimaltcpip.corepkg" || [ $? = 1 ]; } | tee "$out/contracts.txt"
   [ "$(grep -c '^proved ' "$out/contracts.txt")" = "$wanted" ]
   ! grep -Eq '^(refuted|unknown|unsupported) |counts only if' "$out/contracts.txt"
@@ -118,35 +177,31 @@ targets() {
   local name out
   for name in minimalstdlib minimaltcpip; do
     out="build/targets/$name"
-    adapters/cpp/target.py fetch "$name" --root build/checkouts
-    echo "$name: $(adapters/cpp/target.py ir "$name" --root build/checkouts)"
-    adapters/cpp/target.py config "$name" --root build/checkouts
-    target/release/stemma ingest --adapter build/cpp/stemma-adapter-cpp \
-      --config "$out/ingest.json" --out "$out/$name.corepkg" --listing "$out/$name.listing"
+    ingest "$name"
     target/release/stemma show --coverage --at-least 95 \
       --package "$out/$name.corepkg" --listing "$out/$name.listing"
+    step "Verified projects: all functions of $name"
     # A function that takes objects is checked for all valid ones, and often
     # needs a contract to say more. No other may be refuted or unknown but these:
     # `after` overflows if the clock is about to, in 292 million years, and
     # `interface_set::only` needs a number below 32, which its callers give it.
-    { target/release/stemma check --cross-check "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/check.txt"
-    tail -1 "$out/check.txt"
+    { target/release/stemma check --cross-check --times "$out/$name.corepkg" || [ $? = 1 ]; } >"$out/check.txt"
+    sed -n '/^[0-9]* proved, /,$p' "$out/check.txt"
     awk '/^refuted +minimaltcpip::(\(anonymous namespace\)::after|interface_set::only)$/ { next }
          /^(refuted|unknown) / { getline next_line
            if (next_line !~ /has no contract, so this is about all valid/) { print; bad = 1 } }
          END { exit bad }' "$out/check.txt"
     if [ "$name" = minimaltcpip ]; then
+      step "Verified projects: the chapters about $name"
       # The chapters are about this code, so each of their contracts is proved.
       proved_chapters both 5 sequence-numbers
       proved_chapters both 9 ipv4-header internet-checksum
-      # The ring that two tasks use at once, the flag to wake one of them, and the
-      # buffers around both. This is by Z3 alone, too.
-      proved_chapters z3 46 tcp-send-buffer tcp-receive-buffer byte-ring wake-flag \
-        ipv4-header internet-checksum
+      # The buffers are by Z3 alone.
+      proved_chapters z3 46 "${buffers[@]}"
       # cvc5 cannot answer most of the questions about a whole connection. This
       # also reports how each requirement of RFC 9293 stands.
-      proved_chapters z3 76 sequence-numbers ipv4-header internet-checksum \
-        tcp-segment tcp-connection tcp-connection-parts tcp-requirements
+      proved_chapters z3 76 "${connection[@]}"
+      step "Verified projects: chapters that are wrong on purpose"
       # Padding with a one instead of a zero.
       wrong_chapter 's/ else 0)$/ else 1)/' internet-checksum checksum_add
       # The time to live is one byte further on.
@@ -181,7 +236,8 @@ targets() {
         byte-ring byte_ring::put_past_end ipv4-header internet-checksum
       # A FIN in FIN-WAIT-1 would end the connection before ours is acknowledged.
       wrong_chapter 's/fin_wait_1 then closing/fin_wait_1 then time_wait/' tcp-connection close_peers_side \
-        sequence-numbers ipv4-header internet-checksum tcp-connection-parts
+        sequence-numbers ipv4-header internet-checksum tcp-connection-parts \
+        tcp-send-buffer tcp-receive-buffer byte-ring wake-flag
     fi
   done
 }
@@ -241,6 +297,8 @@ release() {
 case "${1:-all}" in
   all) core; browser; cpp; targets; history; release ;;
   core | browser | cpp | targets | history | release) "$1" ;;
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  quick) shift; quick "$@"; exit ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
 esac
 step "All checks passed"
+printf '%s\n' "${times[@]}"

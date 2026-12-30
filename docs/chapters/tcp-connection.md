@@ -74,8 +74,12 @@ These rules hold between any two steps. Every function may count on them, and ha
 
 ```stemma
 type minimaltcpip::tcp_connection_block
+  tasks application, stack
+  stack owns setup_, state_, ending_, passive_, fin_queued_, fin_sent_, fin_received_, send_mss_, time_wait_end_, rto_, srtt_, rttvar_, timed_, retransmit_at_, override_at_, persist_at_, persist_interval_, last_heard_, ack_due_, unacknowledged_, peer_segment_, last_text_, waiting_since_, retransmissions_, abandoned_at_, error_, cwnd_, ssthresh_, acked_bytes_, last_sent_, resend_from_, duplicate_acks_, fast_recovery_, resend_first_, partly_recovered_, recover_, board_, resent_to_, now_, busy_until_, scaling_, sack_, send_shift_, receive_shift_, snd_una_, snd_nxt_, snd_wnd_, max_snd_wnd_, snd_wl1_, snd_wl2_, rcv_nxt_, rcv_wnd_, rcv_adv_, rcv_up_, fin_at_, next_challenge_, next_correction_
   always uint8(receive_shift_) <= 14 and uint8(send_shift_) <= 14
   always uint64(receive_buffer_.ring_.storage_.length_) < 2^30
+  always apart(send_buffer_.ring_.storage_.data_, send_buffer_.ring_.storage_.length_,
+    receive_buffer_.ring_.storage_.data_, receive_buffer_.ring_.storage_.length_)
   always sane(at(now_)) and sane(at(last_heard_)) and sane(at(waiting_since_)) and sane(at(last_sent_))
   always 1000 <= int64(rto_.rep_) and int64(rto_.rep_) <= 60000
   always 0 <= int64(persist_interval_.rep_) and int64(persist_interval_.rep_) <= 60000
@@ -90,15 +94,26 @@ The last one is easy to miss. During a fast recovery the code reads `recover_` w
 
 ## Who works on a connection
 
-While the stack works on a connection, no other task changes its ordinary fields. The code makes sure of that with a lock, which is not proved here. The exceptions are the two rings that hold the data, which the application uses without the lock. What is assumed about those is in the next chapter.
+While the stack works on a connection, no other task changes its ordinary fields. The code makes sure of that with a lock, which is not proved here. The exceptions are the two buffers that hold the data, which the application uses without the lock. They say themselves who may do what. Their memory is not the same: one rule above says that no byte belongs to both rings, so nothing that is received can change what is still to be sent.
 
-A segment, and whoever sends one, are never a part of the connection. The text of a segment and its SACK blocks lie in a packet, and not in the list of ranges that the connection writes to while it reads them. This list takes 792 bytes.
+A segment, and whoever sends one, are never a part of the connection. The text of a segment and its SACK blocks lie in a packet, outside of the whole connection, which writes to its own fields while it reads them.
 
 ```stemma
 define outside(c: minimaltcpip::tcp_connection_block, v: minstd::byte_view) =
-  apart(c.receive_buffer_.ranges_.elements_.elements_ + (2^64 - 88), 792, v.data_, v.length_)
+  apart(c, v.data_, v.length_)
 define separate(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
   outside(c, s.payload_) and outside(c, s.sack_)
+```
+
+The text of a segment has a place in the stream that the peer sends. It is where the sequence number says, counted from the next byte that is expected, and one further if the segment has a SYN, which comes before the text. A segment that was sent again can begin before that byte, so the distance can be negative. Whoever hands over a segment has to know that its text is the right part of the stream. That is what the buffer promises to keep. Most of the steps receive nothing: the end of what was received stays where it is.
+
+```stemma
+define ahead(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
+  uint32(uint32(s.sequence_.value_) + (if s.control_.syn_ then 1 else 0) - uint32(c.rcv_nxt_.value_))
+define text_from(c: minimaltcpip::tcp_connection_block, s: minimaltcpip::tcp_segment) =
+  if ahead(c, s) <= 2^31 then ahead(c, s) else ahead(c, s) - 2^32
+define receives_nothing(c: minimaltcpip::tcp_connection_block, was: minimaltcpip::tcp_connection_block) =
+  c.rcv_nxt_ == was.rcv_nxt_ and c.receive_buffer_.ring_.end == was.receive_buffer_.ring_.end
 ```
 
 ## The end
@@ -107,6 +122,7 @@ Four functions end a connection, or almost.
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::end(this, ending: uint32)
+  by stack
   changes this.state_, this.ending_
   returns some r where happened(r, settled) and ended(this, ending)
 ```
@@ -120,6 +136,7 @@ define resets(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block, was:
     ended(c, if is(was, syn_received) and not was.passive_ then refused else was_reset)
 
 contract minimaltcpip::tcp_connection_block::reset(this)
+  by stack
   changes this.state_, this.ending_
   returns some r where resets(r, this, old this)
 ```
@@ -128,6 +145,7 @@ If the address of this host goes away, so do its connections.
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::lose_address(this)
+  by stack
   changes this.state_, this.ending_
   when is(this, closed) or is(this, time_wait):
     returns some r where nothing_happened(r) and stays(this, old this)
@@ -142,6 +160,7 @@ define waits_out(c: minimaltcpip::tcp_connection_block, now: int) =
   is(c, time_wait) and uint32(c.ending_) == finished and at(c.time_wait_end_) == now + 120000
 
 contract minimaltcpip::tcp_connection_block::time_wait(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
+  by stack
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   returns some r where happened(r, settled) and waits_out(this, at(now))
@@ -177,6 +196,7 @@ The connection is settled once both have happened.
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::close_our_side(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
+  by stack
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   when is(this, closing):
@@ -188,6 +208,7 @@ contract minimaltcpip::tcp_connection_block::close_our_side(this, now: minstd::c
       and this.time_wait_end_ == old this.time_wait_end_
 
 contract minimaltcpip::tcp_connection_block::close_peers_side(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>)
+  by stack
   requires sane(at(now))
   changes this.state_, this.ending_, this.time_wait_end_
   when is(this, fin_wait_2):
@@ -205,11 +226,13 @@ An active opening sends a SYN and waits for an answer (3.10.1). A passive one an
 define plus(a: minimaltcpip::tcp_sequence, n: int) = uint32(uint32(a.value_) + n)
 
 contract minimaltcpip::tcp_connection_block::connect(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires sane(at(now)) and apart(this, sender)
   changes this
   returns some r where nothing_happened(r) and is(this, syn_sent) and this.passive_ == old this.passive_
 
 contract minimaltcpip::tcp_connection_block::accept(this, syn: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires sane(at(now)) and apart(this, syn) and separate(this, syn) and apart(this, sender)
   changes this
   returns some r where
@@ -246,9 +269,12 @@ A SYN without an acknowledgment means that both sides opened the connection at t
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::on_syn_sent(this, input: const tcp_input&, sender: control_block_sender&)
+  by stack
   let s = input.segment_
   requires is(this, syn_sent)
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
+  requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
+    this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end .. this.receive_buffer_.ring_.end + uint64(input.segment_.payload_.length_)]
   changes this
   returns some r where this.passive_ == old this.passive_ and answers_syn(r, this, old this, s)
 ```
@@ -264,10 +290,11 @@ define after_handshake(c: minimaltcpip::tcp_connection_block) =
   else established
 
 contract minimaltcpip::tcp_connection_block::finish_handshake(this, segment: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires is(this, syn_received)
   requires sane(at(now)) and apart(this, segment) and separate(this, segment) and apart(this, sender)
   changes this
-  returns some r where keeps_rest(this, old this) and
+  returns some r where keeps_rest(this, old this) and receives_nothing(this, old this) and
     r == acknowledges_new(segment, old this.snd_una_, old this.snd_nxt_) and
     goes(this, old this, if r then after_handshake(old this) else syn_received) and
     (not r or this.snd_una_ == segment.acknowledgment_)
@@ -292,7 +319,10 @@ define event_kept(r: minimaltcpip::step, taken: minimaltcpip::step) =
   else nothing_happened(r) or happened(r, received)
 
 contract minimaltcpip::tcp_connection_block::take_data(this, segment: const tcp_segment&, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, taken: minimaltcpip::step)
+  by stack
   requires sane(at(now)) and apart(this, segment) and separate(this, segment) and apart(this, taken) and apart(segment, taken)
+  requires memory(segment.payload_.data_, segment.payload_.length_) ==
+    this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + text_from(this, segment) .. this.receive_buffer_.ring_.end + text_from(this, segment) + uint64(segment.payload_.length_)]
   changes this, taken
   when this.fin_received_:
     returns some r where stays(this, old this) and this.fin_received_ and event_kept(r, old taken) and
@@ -375,9 +405,12 @@ define answers(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block, was
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::on_synchronized(this, input: const tcp_input&, sender: control_block_sender&)
+  by stack
   let s = input.segment_
   requires uint32(this.state_) >= syn_received and uint32(this.state_) <= time_wait
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
+  requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
+    this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + text_from(this, input.segment_) .. this.receive_buffer_.ring_.end + text_from(this, input.segment_) + uint64(input.segment_.payload_.length_)]
   changes this
   returns some r where lingers(this, old this, at(input.now_)) and answers(r, this, old this, s, at(input.now_))
 ```
@@ -386,9 +419,12 @@ This is the function that the stack calls for every segment. A closed connection
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::on_input(this, input: const tcp_input&, sender: control_block_sender&)
+  by stack
   let s = input.segment_
   requires uint32(this.state_) <= time_wait
   requires sane(at(input.now_)) and apart(this, input) and separate(this, input.segment_) and apart(this, sender)
+  requires memory(input.segment_.payload_.data_, input.segment_.payload_.length_) ==
+    this.receive_buffer_.ring_.data[this.receive_buffer_.ring_.end + (if is(this, syn_sent) then 0 else text_from(this, input.segment_)) .. this.receive_buffer_.ring_.end + (if is(this, syn_sent) then 0 else text_from(this, input.segment_)) + uint64(input.segment_.payload_.length_)]
   changes this
   when is(this, closed):
     returns some r where uint32(r.delivery_) == 2 and nothing_happened(r) and stays(this, old this)
@@ -404,6 +440,7 @@ Closing queues a FIN behind all data (3.10.4). In SYN-SENT there is nobody to sa
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::shutdown(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires sane(at(now)) and apart(this, sender)
   changes this
   when is(this, closed) or this.fin_queued_:
@@ -422,6 +459,7 @@ Aborting ends the connection at once (3.10.5). One that was settled already keep
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::abort(this, sender: control_block_sender&)
+  by stack
   requires apart(this, sender)
   changes this
   when is(this, closed):
@@ -436,6 +474,7 @@ A connection whose peer has gone silent ends (3.10.8). Until then, sending somet
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::time_out(this, sender: control_block_sender&)
+  by stack
   requires apart(this, sender)
   changes this
   returns some r where happened(r, settled) and ended(this, timed_out)
@@ -445,12 +484,14 @@ define tries_again(r: minimaltcpip::step, c: minimaltcpip::tcp_connection_block,
   else stays(c, was) and (nothing_happened(r) or happened(r, error_reported))
 
 contract minimaltcpip::tcp_connection_block::retransmit(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires uint32(this.state_) >= syn_sent and not is(this, time_wait)
   requires sane(at(now)) and apart(this, sender)
   changes this
   returns some r where tries_again(r, this, old this)
 
 contract minimaltcpip::tcp_connection_block::probe(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires uint32(this.state_) >= syn_sent and not is(this, time_wait)
   requires sane(at(now)) and apart(this, sender)
   changes this
@@ -461,6 +502,7 @@ The stack calls the next one when a deadline has passed. TIME-WAIT is over once 
 
 ```stemma
 contract minimaltcpip::tcp_connection_block::on_deadline(this, now: minstd::chrono::time_point<minimaltcpip::stack_clock>, sender: control_block_sender&)
+  by stack
   requires sane(at(now)) and apart(this, sender)
   changes this
   when is(this, closed):
@@ -482,6 +524,7 @@ define protocol_unreachable = 2
 define packet_too_big = 4
 
 contract minimaltcpip::tcp_connection_block::on_icmp_error(this, report: const icmp_report&)
+  by stack
   let kind = uint8(report.kind_)
   requires apart(this, report)
   changes this.state_, this.ending_, this.error_

@@ -49,6 +49,12 @@ struct Place {
 __attribute__((noinline)) Place front(const Ring &r) { return {r.bytes + r.slot(r.first.load())}; }
 
 extern const u8 names[4] = {'w', 'x', 'y', 'z'};
+
+// Somebody will write to this memory later.
+struct Loan {
+  u8 *at;
+};
+__attribute__((noinline)) void lend(Loan &to, u8 *memory) { to.at = memory; }
 } // namespace shared
 
 namespace broken {
@@ -115,6 +121,12 @@ u8 first(Ring &r) {
 
 // Somebody could have made a ring of these bytes.
 u8 name(Ring &r, const u8 *notes) { return notes[r.length() & 3]; }
+
+// Nobody can write to a constant.
+void lend_names(Loan &to) { lend(to, const_cast<u8 *>(names)); }
+
+// Only the contract is wrong: these bytes may be a constant.
+void hand_on(Loan &to, u8 *memory) { lend(to, memory); }
 } // namespace broken
 
 namespace fixed {
@@ -176,6 +188,17 @@ u8 first(Ring &r) {
 u8 name(Ring &r, const u8 *notes) {
   (void)notes;
   return names[r.length() & 3]; }
+
+struct Notes {
+  u8 bytes[4];
+};
+void lend_names(Loan &to, Notes &own) {
+  for (u32 i = 0; i < 4; ++i)
+    own.bytes[i] = names[i];
+  lend(to, own.bytes);
+}
+
+void hand_on(Loan &to, u8 *memory) { lend(to, memory); }
 } // namespace fixed
 
 namespace unsupported {

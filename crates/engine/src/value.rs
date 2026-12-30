@@ -53,6 +53,8 @@ pub struct Block {
     pub id: u64,
     pub address: u64,
     pub live: bool,
+    /// Nobody may write to a constant.
+    pub constant: bool,
     /// `None` for those that were never written.
     pub bytes: Vec<Option<u8>>,
     /// Those that are in it, by their place. The bytes there do not count.
@@ -64,15 +66,28 @@ impl Pointer {
 
     /// To the first of these bytes.
     pub fn to_bytes(id: u64, bytes: &[u8]) -> Pointer {
+        Pointer::to(id, bytes, false)
+    }
+
+    /// To the first byte of a constant.
+    pub fn to_constant(id: u64, bytes: &[u8]) -> Pointer {
+        Pointer::to(id, bytes, true)
+    }
+
+    fn to(id: u64, bytes: &[u8], constant: bool) -> Pointer {
         let bytes = bytes.iter().map(|b| Some(*b)).collect();
         // Aligned for anything.
-        let block = Block { id, address: 4096 * id, live: true, bytes, pointers: vec![] };
+        let block = Block { id, address: 4096 * id, live: true, constant, bytes, pointers: vec![] };
         Pointer { base: Base::Given(block.into()), offset: 0 }
+    }
+
+    pub fn is_constant(&self) -> bool {
+        matches!(&self.base, Base::Given(block) if block.constant)
     }
 }
 
 /// As the bytes from there to the end of the memory: `[1, 2, ?]`, where `?` was
-/// never written.
+/// never written, or `constant [1, 2]`.
 impl fmt::Display for Pointer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let block = match &self.base {
@@ -90,7 +105,8 @@ impl fmt::Display for Pointer {
             return write!(f, "outside of its memory, at {} of {size}", self.offset);
         };
         let shown = rest.iter().map(|b| b.map_or("?".into(), |b| b.to_string()));
-        write!(f, "[{}]", shown.collect::<Vec<_>>().join(", "))
+        let what = if block.constant { "constant " } else { "" };
+        write!(f, "{what}[{}]", shown.collect::<Vec<_>>().join(", "))
     }
 }
 

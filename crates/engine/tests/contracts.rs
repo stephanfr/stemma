@@ -1,6 +1,8 @@
 //! Functions against their contracts, and contracts by themselves. Z3 and cvc5
 //! both have to agree.
 
+use std::time::Instant;
+
 use stemma_core::ast::Package;
 use stemma_engine::contract::{Fault, examine, samples};
 use stemma_engine::value::Value;
@@ -149,4 +151,19 @@ fn samples_fit_their_case() {
     let first = found.iter().find(|s| s.case == 0).unwrap();
     assert_eq!(first.inputs, [Value::bv(32, 123456789u32)]);
     assert_eq!(first.result, Some(Ok(Value::bv(32, 7u8))));
+}
+
+/// Without time, nothing is proved, and nothing is called wrong either.
+#[test]
+fn what_is_open_when_the_time_is_up_is_unknown() {
+    let package = package();
+    let contracts = chapter(&package);
+    let contracts: Contracts = contracts.iter().map(|c| (c.instance.as_str(), c)).collect();
+    let mut options = options();
+    options.limits.until = Some(Instant::now());
+    for instance in ["broken.both", "fixed.both"] {
+        let program = package.programs.iter().find(|p| p.instance == instance).unwrap();
+        let report = check(&package, program, &contracts, &options);
+        assert_eq!(report.verdict, Verdict::Unknown, "{report:?}");
+    }
 }
