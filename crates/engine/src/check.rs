@@ -836,8 +836,8 @@ impl Attempt<'_> {
 
     /// What Z3 says. Where several tasks use an object, the same question can
     /// take a second or forever, by chance, and be easy in another setup. So
-    /// one gets a short try, and then two longer ones that each make other random
-    /// choices.
+    /// one gets a short try, a longer one with another solver for arithmetic, and
+    /// one with other random choices.
     fn answer(&self, query: &Query, limits: Limits) -> Answer {
         let answer = self.answer_in_time(query, limits);
         if let Answer::Unknown(_) = answer {
@@ -851,9 +851,9 @@ impl Attempt<'_> {
             let short = Limits { time: SHORT / 2, ..limits };
             let answer = Query::new(&query.assertions()).ask(short);
             let Answer::Unknown(_) = answer else { return answer };
-            // Two tries with other random choices solve more than a long one.
+            // Two tries in different setups solve more than a long one.
             let limits = Limits { time: limits.time * 3 / 4, ..limits };
-            let answer = query.ask_otherwise(1, limits);
+            let answer = query.ask_plainly(1, limits);
             let Answer::Unknown(_) = answer else { return answer };
             return query.ask_otherwise(2, limits);
         }

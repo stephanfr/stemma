@@ -689,7 +689,7 @@ Decided on 2026-12-25:
 - A contract of a transition gives the new state, the ending, the event and the fields that may change. Retransmission and congestion control are covered as far as the transitions need, and for safety.
 - `apart(a, b)` with two objects says that they share no bytes.
 
-The proofs in the chapters about a connection are by Z3 alone. cvc5 did not finish them in 10 minutes. The chapters on sequence numbers, the IPv4 header and the checksum are still checked by both.
+The proofs in the chapters about a connection are by Z3 alone. cvc5 did not finish them in 10 minutes. Where several tasks share an object, a hard question also gets a try with Z3's older solver for arithmetic, so these proofs rely on that one too. The chapters on sequence numbers, the IPv4 header and the checksum are still checked by both.
 
 **Accept when** every state transition function has an approved contract that is proved or explicitly marked otherwise.
 

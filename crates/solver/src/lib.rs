@@ -79,10 +79,27 @@ impl Query {
     /// Asks with other random choices. For an example, they can be the difference
     /// between a second and forever.
     pub fn ask_otherwise(&self, seed: u32, limits: Limits) -> Answer {
-        let other = Query::new(&self.assertions());
         let mut params = Params::new();
         params.set_u32("random_seed", seed);
-        match other.solver.set_params(&params) {
+        self.ask_as(&params, limits)
+    }
+
+    /// Asks in Z3's general setup with its older solver for arithmetic, instead of
+    /// what it picks by the look of the question. Each of the two is much better
+    /// at some of the questions with many facts about whole numbers.
+    pub fn ask_plainly(&self, seed: u32, limits: Limits) -> Answer {
+        /// Z3's number for its solver based on the simplex method.
+        const SIMPLEX: u32 = 2;
+        let mut params = Params::new();
+        params.set_bool("auto_config", false);
+        params.set_u32("arith.solver", SIMPLEX);
+        params.set_u32("random_seed", seed);
+        self.ask_as(&params, limits)
+    }
+
+    fn ask_as(&self, params: &Params, limits: Limits) -> Answer {
+        let other = Query::new(&self.assertions());
+        match other.solver.set_params(params) {
             Ok(()) => other.ask(limits),
             Err(error) => Answer::Unknown(format!("the setup was not accepted: {error:?}")),
         }

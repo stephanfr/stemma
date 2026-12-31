@@ -57,3 +57,25 @@ fn any_number_of_assertions_can_be_asked() {
         assert_eq!(matches!(query.ask(Limits::default()), Answer::Satisfiable(_)), expected);
     }
 }
+
+#[test]
+fn every_setup_gives_the_same_answers() {
+    use stemma_solver::z3::ast::Int;
+    use stemma_solver::{Answer, Limits, Query};
+    let (a, b, size) = (Int::new_const("a"), Int::new_const("b"), Int::new_const("size"));
+    let inside = [size.gt(0), a.ge(0), a.lt(&size), b.ge(0), b.lt(&size)];
+    let wrapped = (&a + &b).modulo(&size);
+    for (claim, proved) in [(wrapped.lt(&size), true), (wrapped.ge(&a), false)] {
+        let query = Query::new(inside.iter().chain([&claim.not()]));
+        let limits = Limits::default();
+        for answer in
+            [query.ask(limits), query.ask_otherwise(1, limits), query.ask_plainly(1, limits)]
+        {
+            match answer {
+                Answer::Unsatisfiable => assert!(proved, "{claim}"),
+                Answer::Satisfiable(_) => assert!(!proved, "{claim}"),
+                Answer::Unknown(reason) => panic!("{claim}: {reason}"),
+            }
+        }
+    }
+}
