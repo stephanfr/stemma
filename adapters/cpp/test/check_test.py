@@ -155,7 +155,7 @@ def lists(scratch):
     _, _, package = ingest(scratch / "lists", {"lists.cpp": (directory / "lists.cpp").read_text()})
     result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "lists.md", ok=False)
     found = verdicts(result)
-    names = ["restart", "choose", "replace", "count", "without", "filled", "read", "rounds", "forget"]
+    names = ["restart", "choose", "replace", "count", "without", "filled", "read", "rounds", "forget", "clear"]
     for name in names:
         expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")
         expect(found.get(f"fixed::{name}") == "proved", f"fixed::{name}\n{result.stdout}")

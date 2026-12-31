@@ -552,7 +552,9 @@ impl<'a> Execution<'a> {
                 return Ok(Some(all));
             }
             state = merge(ways.back);
-            if self.cannot_be(&state) {
+            // How often it goes around can depend on what was learned on the way
+            // here, such as what a call promised.
+            if self.cannot_be(&state) || n > 0 && self.shown(&Bool::from_bool(false), &state) {
                 return Ok(Some(all));
             }
         }

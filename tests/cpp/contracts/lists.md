@@ -94,6 +94,23 @@ contract fixed::forget(w: Window&)
   unspecified
 ```
 
+How often a loop goes around can also depend on what a call before it promised. Only the contract of `most` says that `clear` takes at most four steps, which can then be followed one by one.
+
+```stemma
+contract broken::most(wanted: uint64)
+  returns some n where uint64(n) <= 4
+contract broken::clear(list: List<4>&, wanted: uint64)
+  requires uint64(list.size_) == 4
+  changes list
+  leaves uint64(list.size_) == 4
+contract fixed::most(wanted: uint64)
+  returns some n where uint64(n) <= 4
+contract fixed::clear(list: List<4>&, wanted: uint64)
+  requires uint64(list.size_) == 4
+  changes list
+  leaves uint64(list.size_) == 4
+```
+
 A loop that writes to an object of someone else at a place that changes is not followed yet, and so never proved.
 
 ```stemma

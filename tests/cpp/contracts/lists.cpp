@@ -110,6 +110,14 @@ void forget(Window &w) {
     w.mode++;
   }
 }
+
+size most(size wanted) { return wanted < 4 ? wanted : 4; }
+
+void clear(List<4> &list, size wanted) {
+  const size count = most(wanted);
+  for (size i = 0; i <= count; i++)
+    list[i].begin = 0;
+}
 } // namespace broken
 
 namespace fixed {
@@ -181,6 +189,14 @@ void forget(Window &w) {
     w.missing.pop();
     w.mode++;
   }
+}
+
+size most(size wanted) { return wanted < 4 ? wanted : 4; }
+
+void clear(List<4> &list, size wanted) {
+  const size count = most(wanted);
+  for (size i = 0; i < count; i++)
+    list[i].begin = 0;
 }
 } // namespace fixed
 
