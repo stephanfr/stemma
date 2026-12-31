@@ -627,7 +627,7 @@ impl Attempt<'_> {
         let symbols = &self.execution.symbols;
         let own = &self.execution.facts[..question.facts];
         let said = own.iter().chain(&question.more).chain(small);
-        let facts = symbols.facts_for(question.learned, &question.more, true);
+        let facts = symbols.facts_for(question.learned, &question.more, true, false);
         let chosen = symbols.names.choose(&facts, said, usize::MAX);
         chosen.or_else(|| (facts.len() < question.learned).then_some(facts))
     }
@@ -646,7 +646,7 @@ impl Attempt<'_> {
     /// out can only keep something from being proved.
     fn is_easy(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
         let symbols = &self.execution.symbols;
-        let facts = &symbols.facts_for(question.learned, &question.more, true);
+        let facts = &symbols.facts_for(question.learned, &question.more, true, false);
         let own = &self.execution.facts[..question.facts];
         let easy = self.easy_of(own, facts);
         let claims = symbols.names.truths(question.more.iter().chain(small));
@@ -688,27 +688,37 @@ impl Attempt<'_> {
     /// ones as before. Then no fact about a single one of them matters. There are
     /// many of those, which hide what the others have to do with it.
     fn is_same(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
-        let Some((of_all, near)) = self.of_all(question, small) else { return false };
+        let Some((of_all, near)) = self.of_all(question, small, true) else { return false };
         near.is_some_and(|near| self.follows_soon(&near, question, small, options, SHORT))
             || self.follows_soon(&of_all, question, small, options, SHORT)
     }
 
     /// What is known that is not about a single place in memory, and what of it
     /// has to do with a question, if that is less. `None` if nothing is shared.
+    /// When claims are the same is only part of it if they are to be `compared`:
+    /// that helps at once or not at all, and slows down whatever takes longer.
     fn of_all(
         &self,
         question: &Question,
         small: &[Bool],
+        compared: bool,
     ) -> Option<(Vec<Bool>, Option<Vec<Bool>>)> {
         if self.execution.tracked.is_empty() {
             return None;
         }
         let symbols = self.execution.symbols;
-        let of_all = symbols.facts_for(question.learned, &question.more, false);
+        let of_all = symbols.facts_for(question.learned, &question.more, false, compared);
         let of_all = self.easy_of(&self.execution.facts[..question.facts], &of_all);
         let said = question.more.iter().chain(small);
         let near = symbols.names.choose(&of_all, said, usize::MAX);
         Some((of_all, near))
+    }
+
+    /// Whether this follows at once from which claims are the same.
+    fn is_compared(&self, question: &Question, small: &[Bool], options: &Options) -> bool {
+        self.of_all(question, small, true).is_some_and(|(of_all, near)| {
+            self.follows_soon(&near.unwrap_or(of_all), question, small, options, SHORT)
+        })
     }
 
     fn follows_soon(
@@ -741,7 +751,10 @@ impl Attempt<'_> {
         let Some(condition) = self.execution.symbols.turn(&question.more) else {
             // There is nothing easier left to ask, so this one gets all its time.
             let time = options.limits.time;
-            return self.of_all(question, small).is_some_and(|(of_all, near)| {
+            if self.is_compared(question, small, options) {
+                return true;
+            }
+            return self.of_all(question, small, false).is_some_and(|(of_all, near)| {
                 near.is_some_and(|near| self.follows_soon(&near, question, small, options, time))
                     || self.follows_soon(&of_all, question, small, options, time)
             });
@@ -752,10 +765,11 @@ impl Attempt<'_> {
             let more = question.more.iter().cloned().chain([case]).collect();
             let question = &Question { more, ..question.clone() };
             // What is still too large takes long, and its parts do not.
-            let soon = self.of_all(question, small).is_some_and(|(of_all, near)| {
+            let soon = self.of_all(question, small, false).is_some_and(|(of_all, near)| {
                 self.follows_soon(&near.unwrap_or(of_all), question, small, options, SHORT)
             });
-            soon || self.is_in_cases(question, small, options, left)
+            soon || self.is_compared(question, small, options)
+                || self.is_in_cases(question, small, options, left)
         })
     }
 
@@ -822,8 +836,8 @@ impl Attempt<'_> {
 
     /// What Z3 says. Where several tasks use an object, the same question can
     /// take a second or forever, by chance, and be easy in another setup. So
-    /// one gets a short try, the other half of the time, and then the first one
-    /// all of it.
+    /// one gets a short try, and then two longer ones that each make other random
+    /// choices.
     fn answer(&self, query: &Query, limits: Limits) -> Answer {
         let answer = self.answer_in_time(query, limits);
         if let Answer::Unknown(_) = answer {
@@ -837,11 +851,11 @@ impl Attempt<'_> {
             let short = Limits { time: SHORT / 2, ..limits };
             let answer = Query::new(&query.assertions()).ask(short);
             let Answer::Unknown(_) = answer else { return answer };
-            // Its examples are often too strange to be run.
-            let answer = query.ask_generally(Limits { time: limits.time / 2, ..limits });
-            if let Answer::Unsatisfiable = answer {
-                return answer;
-            }
+            // Two tries with other random choices solve more than a long one.
+            let limits = Limits { time: limits.time * 3 / 4, ..limits };
+            let answer = query.ask_otherwise(1, limits);
+            let Answer::Unknown(_) = answer else { return answer };
+            return query.ask_otherwise(2, limits);
         }
         query.ask(limits)
     }

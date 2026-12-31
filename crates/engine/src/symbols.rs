@@ -41,6 +41,9 @@ pub struct Symbols<'a> {
     learned_on: RefCell<Vec<Option<usize>>>,
     /// Which of them only matter for a single place in memory.
     single: RefCell<Vec<bool>>,
+    /// Those that say when two claims are the same. There are many, and they only
+    /// help where something is about the same bytes as before.
+    compared: RefCell<HashSet<Bool>>,
     matters: RefCell<Vec<Matter>>,
     /// Those that are being learned about, the innermost one last.
     current: RefCell<Vec<usize>>,
@@ -278,6 +281,7 @@ impl<'a> Symbols<'a> {
             known: RefCell::default(),
             learned_on: RefCell::default(),
             single: RefCell::default(),
+            compared: RefCell::default(),
             matters: RefCell::default(),
             current: RefCell::default(),
             paths: RefCell::default(),
@@ -405,16 +409,26 @@ impl<'a> Symbols<'a> {
 
     /// The first facts, without those that were learned on a path that cannot be
     /// taken if all of this is so, and maybe without those that only matter for a
-    /// single place in memory.
-    pub(crate) fn facts_for(&self, count: usize, said: &[Bool], single: bool) -> Vec<Bool> {
+    /// `single` place in memory, or that say when claims are the same (`compared`).
+    pub(crate) fn facts_for(
+        &self,
+        count: usize,
+        said: &[Bool],
+        single: bool,
+        compared: bool,
+    ) -> Vec<Bool> {
         let mut settled = Settled::default();
         let possible = settled.add(said);
         let excluded = |path: &Bool| possible && !settled.clone().add(std::slice::from_ref(path));
         let others: Vec<bool> = self.paths.borrow().iter().map(excluded).collect();
         let (facts, on) = (self.facts.borrow(), self.learned_on.borrow());
         let is_single = self.single.borrow();
-        let fits =
-            |n: &usize| (single || !is_single[*n]) && on[*n].is_none_or(|path| !others[path]);
+        let compares = self.compared.borrow();
+        let fits = |n: &usize| {
+            (single || !is_single[*n])
+                && (compared || !compares.contains(&facts[*n]))
+                && on[*n].is_none_or(|path| !others[path])
+        };
         (0..count).filter(fits).map(|n| facts[n].clone()).collect()
     }
 
@@ -1084,7 +1098,9 @@ impl<'a> Symbols<'a> {
             let differ = numbers.into_iter().filter(|(a, b)| a != b).map(|(a, b)| a.eq(b).not());
             let mut all: Vec<Bool> = differ.chain(needs.iter().map(|n| n.not())).collect();
             all.push(other.holds.eq(&claim.holds));
-            self.learn_for_all([Bool::or(&all)]);
+            let fact = Bool::or(&all);
+            self.compared.borrow_mut().insert(fact.clone());
+            self.learn_for_all([fact]);
         }
         self.here.replace(here);
     }

@@ -76,18 +76,6 @@ impl Query {
         self.solver.get_assertions()
     }
 
-    /// Asks in Z3's general setup, instead of the one that it picks by the look
-    /// of the question. Some questions are only easy in one of the two.
-    pub fn ask_generally(&self, limits: Limits) -> Answer {
-        let general = Query::new(&self.assertions());
-        let mut params = Params::new();
-        params.set_bool("auto_config", false);
-        match general.solver.set_params(&params) {
-            Ok(()) => general.ask(limits),
-            Err(error) => Answer::Unknown(format!("the setup was not accepted: {error:?}")),
-        }
-    }
-
     /// Asks with other random choices. For an example, they can be the difference
     /// between a second and forever.
     pub fn ask_otherwise(&self, seed: u32, limits: Limits) -> Answer {
