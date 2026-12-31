@@ -75,6 +75,7 @@ impl Helpers {
             assumptions: assumptions.collect::<Option<_>>()?,
             relies_on: relies_on.collect::<Option<_>>()?,
             for_valid: answer["for_valid"].as_bool()?,
+            unasked: 0,
             time: Duration::ZERO,
             prepared: Duration::ZERO,
         };

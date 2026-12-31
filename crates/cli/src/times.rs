@@ -33,7 +33,9 @@ impl Times {
             all: report.time,
             prepared: report.prepared,
             gave_up: report.findings.iter().map(|f| f.gave_up).sum(),
-            slowest: slowest.map(|f| (f.time, question(package, report, specs, f))).collect(),
+            slowest: slowest
+                .map(|f| (f.time, question(package, &report.instance, specs, f.asked())))
+                .collect(),
         }
     }
 

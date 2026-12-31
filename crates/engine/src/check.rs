@@ -100,11 +100,33 @@ pub struct Report {
     /// It has no contract, and was checked for valid arguments only: references
     /// lead to objects, and types keep their rules.
     pub for_valid: bool,
+    /// How many questions were left out on purpose.
+    pub unasked: usize,
     /// How long all of it took.
     pub time: Duration,
     /// How much of that was before the first question: to follow the code, and
     /// to find out about its loops.
     pub prepared: Duration,
+}
+
+impl Finding {
+    /// What was asked, in which function, and where.
+    pub fn asked(&self) -> (&What, &str, u32) {
+        (&self.what, &self.instance, self.source)
+    }
+}
+
+impl Report {
+    /// Whether all is well so far, so that the next task is worth a look. If only
+    /// `some` questions were asked, the verdict does not say.
+    fn goes_on(&self, some: bool) -> bool {
+        let proved = |f: &Finding| matches!(f.outcome, Outcome::Proved);
+        let only_unasked = self.verdict == Verdict::Unknown
+            && some
+            && self.unsupported.is_none()
+            && self.findings.iter().all(proved);
+        self.verdict == Verdict::Proved || only_unasked
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,25 +237,43 @@ pub fn check<'a>(
     contracts: &'a Contracts<'a>,
     options: &'a Options,
 ) -> Report {
-    let began = Instant::now();
+    check_some(package, program, contracts, options, None)
+}
+
+/// Says of a question whether to ask it: by what it is about, the function that
+/// it came up in, and where.
+pub type Wanted<'a> = &'a dyn Fn(&What, &str, u32) -> bool;
+
+/// The same, but maybe only with the wanted questions. The report counts the
+/// others, and the verdict is then never `Proved`.
+pub fn check_some<'a>(
+    package: &'a Package,
+    program: &'a Program,
+    contracts: &'a Contracts<'a>,
+    options: &'a Options,
+    wanted: Option<Wanted>,
+) -> Report {
+    let (began, some) = (Instant::now(), wanted.is_some());
     let tasks = contracts.about(&program.instance).map_or(1, |c| c.by.len().max(1));
-    let mut all = check_as(package, program, contracts, options);
+    let mut all = check_as(package, program, contracts, options, wanted);
     for acting in 1..tasks {
-        if all.verdict != Verdict::Proved {
+        if !all.goes_on(some) {
             break;
         }
-        let one = check_as(package, program, &contracts.acted_by(acting), options);
+        let one = check_as(package, program, &contracts.acted_by(acting), options, wanted);
+        let goes_on = one.goes_on(some);
         let new = |a: &(AssumeReason, String, u32)| !all.assumptions.contains(a);
         let assumptions: Vec<_> = one.assumptions.into_iter().filter(new).collect();
         all.assumptions.extend(assumptions);
         all.relies_on.extend(one.relies_on);
         all.relies_on.sort_unstable();
         all.relies_on.dedup();
-        if one.verdict == Verdict::Proved {
+        if goes_on {
             all.findings.extend(one.findings);
         } else {
             all.findings = one.findings;
         }
+        all.unasked += one.unasked;
         (all.verdict, all.unsupported) = (one.verdict, one.unsupported);
         all.prepared += one.prepared;
     }
@@ -247,6 +287,7 @@ fn check_as<'a>(
     program: &'a Program,
     contracts: &'a Contracts<'a>,
     options: &'a Options,
+    wanted: Option<Wanted>,
 ) -> Report {
     let mut report = Report {
         instance: program.instance.clone(),
@@ -256,6 +297,7 @@ fn check_as<'a>(
         assumptions: vec![],
         relies_on: vec![],
         for_valid: false,
+        unasked: 0,
         time: Duration::ZERO,
         prepared: Duration::ZERO,
     };
@@ -319,10 +361,14 @@ fn check_as<'a>(
     let mut group = 0;
     let mut searches = SEARCHES;
     for (n, question) in attempt.questions.iter().enumerate() {
+        if wanted.is_some_and(|w| !w(&question.what, &question.instance, question.source)) {
+            report.unasked += 1;
+            continue;
+        }
         let late = options.limits.left().is_none();
         let began = Instant::now();
         attempt.gave_up.set(0);
-        if n == group && n < attempt.asserted && !late {
+        if wanted.is_none() && n == group && n < attempt.asserted && !late {
             group = attempt.settle(n, &mut settled, options);
         }
         let answered = match settled[n] {
@@ -395,7 +441,7 @@ fn check_as<'a>(
     let any = |test: fn(&Outcome) -> bool| report.findings.iter().any(|f| test(&f.outcome));
     report.verdict = if any(|o| matches!(o, Outcome::Refuted(_))) {
         Verdict::Refuted
-    } else if any(|o| matches!(o, Outcome::Unknown(_))) {
+    } else if wanted.is_some() || any(|o| matches!(o, Outcome::Unknown(_))) {
         Verdict::Unknown
     } else {
         Verdict::Proved

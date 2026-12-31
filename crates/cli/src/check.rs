@@ -10,6 +10,7 @@ use clap::Args;
 use stemma_core::ast::{Package, Program};
 use stemma_engine::{
     Contracts, Counterexample, Finding, Free, Options, Outcome, Report, Verdict, What, check,
+    check_some,
 };
 use stemma_spec::checked;
 use stemma_spec::syntax::Met;
@@ -38,6 +39,9 @@ pub struct Check {
     /// Do not check the functions whose contracts the proofs rely on. The result counts only if those are proved too
     #[arg(long, requires = "function")]
     only: bool,
+    /// Only ask what has this in its line of the report, such as `chapter.md:31:`. Implies --only, and never proves a function
+    #[arg(long, value_name = "TEXT", requires = "function")]
+    question: Option<String>,
     /// Give each function so many seconds. What is open by then is unknown
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     within: Option<u64>,
@@ -107,8 +111,10 @@ impl Check {
         let check_all = |programs: &[&Program]| {
             // To start helpers takes a moment too.
             // They know nothing of a limit.
-            let helped =
-                !self.specs.is_empty() && self.within.is_none() && programs.len() >= HELPED;
+            let helped = !self.specs.is_empty()
+                && self.within.is_none()
+                && self.question.is_none()
+                && programs.len() >= HELPED;
             in_parallel(programs, |program| {
                 if helped && let Some(settled) = helpers.check(&program.instance) {
                     return settled;
@@ -116,7 +122,16 @@ impl Check {
                 let mut options = options.clone();
                 options.limits.until =
                     self.within.map(|seconds| Instant::now() + Duration::from_secs(seconds));
-                let report = check(&package, program, &contracts, &options);
+                let report = match &self.question {
+                    None => check(&package, program, &contracts, &options),
+                    Some(text) => {
+                        let wanted = |what: &What, instance: &str, source| {
+                            let asked = (what, instance, source);
+                            question(&package, &program.instance, &specs, asked).contains(text)
+                        };
+                        check_some(&package, program, &contracts, &options, Some(&wanted))
+                    }
+                };
                 let times = Times::of(&package, &specs, &report);
                 (report, times)
             })
@@ -136,7 +151,7 @@ impl Check {
             if more.is_empty() {
                 break;
             }
-            if self.only {
+            if self.only || self.question.is_some() {
                 left = more.iter().map(|p| p.instance.as_str()).collect();
                 break;
             }
@@ -173,6 +188,19 @@ impl Check {
             println!("{:<12} {}", word(report.verdict), display_name(&package, program));
             if report.for_valid {
                 println!("    has no contract, so this is about all valid arguments");
+            }
+            if self.question.is_some() {
+                for f in &report.findings {
+                    let how = match f.outcome {
+                        Outcome::Proved => "holds",
+                        Outcome::Refuted(_) => "is wrong",
+                        Outcome::Unknown(_) => "is open",
+                    };
+                    let asked = question(&package, &report.instance, &specs, f.asked());
+                    println!("    {how} after {:.1} s: {asked}", f.time.as_secs_f64());
+                }
+                let (asked, others) = (report.findings.len(), report.unasked);
+                println!("    asked {asked} of {} questions, so it is not proved", asked + others);
             }
             for line in describe(&package, report, &specs) {
                 println!("    {line}");
@@ -482,7 +510,7 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
     }
     for finding in &report.findings {
         let Finding { what, outcome, .. } = finding;
-        let head = || question(package, report, specs, finding);
+        let head = || question(package, &report.instance, specs, finding.asked());
         match outcome {
             Outcome::Proved => {}
             Outcome::Refuted(c) => {
@@ -502,16 +530,20 @@ fn describe(package: &Package, report: &Report, specs: &Specs) -> Vec<String> {
 }
 
 /// What was asked, and where.
-pub fn question(package: &Package, report: &Report, specs: &Specs, finding: &Finding) -> String {
+pub fn question(
+    package: &Package,
+    function: &str,
+    specs: &Specs,
+    (what, instance, source): (&What, &str, u32),
+) -> String {
     let contracts = specs.by_instance();
-    let Finding { what, instance, source, .. } = finding;
-    let mut at = place(package, *source);
+    let mut at = place(package, source);
     let text = match what {
         What::Check(id) => {
             let check = package.checks.iter().find(|c| c.id == *id);
             format!("{} ({id})", check.map_or("", |c| &c.description))
         }
-        What::Raises(kind) if contracts.contains_key(report.instance.as_str()) => {
+        What::Raises(kind) if contracts.contains_key(function) => {
             format!("Only what the contract allows is raised ({kind})")
         }
         What::Raises(kind) => format!("No exception leaves the function ({kind})"),
@@ -558,11 +590,11 @@ pub fn question(package: &Package, report: &Report, specs: &Specs, finding: &Fin
             format!("The ring of {ty} keeps all bytes that were at their places in it")
         }
         What::Case(i) => {
-            at = specs.place(instance, contracts[instance.as_str()].cases[*i].at);
+            at = specs.place(instance, contracts[instance].cases[*i].at);
             "The function does what this case says".to_string()
         }
     };
-    let within = match *instance == report.instance {
+    let within = match instance == function {
         true => String::new(),
         false => format!(", in {instance}"),
     };

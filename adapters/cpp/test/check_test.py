@@ -282,6 +282,18 @@ def quick(scratch):
         expect(re.search(rf"^times:\n +\d+\.\d s  {space}::caller$", only.stdout, re.MULTILINE), only.stdout)
     # The code of a wrong function is no better in a hurry.
     expect(run(*check, "--only", "broken::half", ok=False).returncode == 1, "broken::half passed")
+    # One question alone gets the same answer, but proves nothing about the function.
+    promise = "The function does what this case says"
+    for space, how in [("broken", "is wrong"), ("fixed", "holds")]:
+        one = run(*check, "--question", promise, f"{space}::half", ok=False)
+        expect(one.returncode == 1, f"{space}\n{one.stdout}")
+        expect(verdicts(one) == {f"{space}::half": "refuted" if space == "broken" else "unknown"}, one.stdout)
+        expect(re.search(rf"^    {how} after \d+\.\d s: .*{promise}$", one.stdout, re.MULTILINE), one.stdout)
+        expect(re.search(r"asked 1 of \d+ questions, so it is not proved", one.stdout), one.stdout)
+    # Nor does a text that is in none of them.
+    none = run(*check, "--question", "no such thing", "fixed::half", ok=False)
+    expect(none.returncode == 1 and verdicts(none) == {"fixed::half": "unknown"}, none.stdout)
+    expect("asked 0 of " in none.stdout, none.stdout)
     print("quick: a proof says what was not checked")
 
 

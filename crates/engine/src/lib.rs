@@ -23,7 +23,9 @@ mod symbols;
 pub mod value;
 mod whole;
 
-pub use check::{Counterexample, Finding, Options, Outcome, Report, Verdict, check};
+pub use check::{
+    Counterexample, Finding, Options, Outcome, Report, Verdict, Wanted, check, check_some,
+};
 pub use contract::Contracts;
 pub use diff::{Difference, diff};
 pub use execute::{Free, Unsupported, What};
