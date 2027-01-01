@@ -172,7 +172,7 @@ def ring(scratch):
     _, _, package = ingest(scratch / "ring", {"ring.cpp": (directory / "ring.cpp").read_text()})
     result = run(STEMMA, "check", package, "--all", "--cross-check", "--spec", directory / "ring.md", ok=False)
     found = verdicts(result)
-    names = ["put", "fill", "take", "shift", "fit", "first", "name", "Fresh::Fresh", "climb", "lend_names",
+    names = ["put", "fill", "join", "take", "shift", "fit", "first", "name", "Fresh::Fresh", "climb", "lend_names",
              "hand_on"]
     for name in names:
         expect(found.get(f"broken::{name}") == "refuted", f"broken::{name}\n{result.stdout}")

@@ -40,6 +40,23 @@ contract fixed::fill(r: shared::Ring&, from: const u8*)
   returns some n where r.end == old r.end + uint32(n) and uint32(n) <= 1
 ```
 
+Bytes can also come out of order. Then one of them may be in the ring already, past a gap. Once the gap is filled, the end moves past both of them at once.
+
+```stemma
+contract broken::join(r: shared::Ring&, from: const u8*)
+  by writer
+  changes r
+  requires apart(r, from, 1) and memory(from, 1) == r.data[r.end .. r.end + 1]
+  requires r.end + 2 <= r.start + uint32(r.size) and holds(r.data[r.end + 1 .. r.end + 2])
+  leaves r.end == old r.end + 2
+contract fixed::join(r: shared::Ring&, from: const u8*)
+  by writer
+  changes r
+  requires apart(r, from, 1) and memory(from, 1) == r.data[r.end .. r.end + 1]
+  requires r.end + 2 <= r.start + uint32(r.size) and holds(r.data[r.end + 1 .. r.end + 2])
+  leaves r.end == old r.end + 2
+```
+
 The reader takes a byte if there is one. It must not give up the place before it has read it.
 
 ```stemma

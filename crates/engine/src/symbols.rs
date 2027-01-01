@@ -101,6 +101,10 @@ pub struct Symbols<'a> {
     spelled: RefCell<HashSet<Bool>>,
     /// Facts that say what a claim means for one byte, each with the claim.
     used: RefCell<HashMap<Bool, Bool>>,
+    /// Those about streams, in the order in which they were learned.
+    streamed: RefCell<Vec<Streamed>>,
+    /// For claims about streams, what is so if one is wrong: some byte is.
+    wrong: RefCell<HashMap<Bool, Streamed>>,
     /// Where a position is in a ring of some size.
     pub(crate) places: OnceCell<FuncDecl>,
     /// Which regions are constants, by their number.
@@ -181,6 +185,19 @@ struct AllWritten {
     part: Option<Part>,
 }
 
+/// What a claim says about one byte that is a part of a stream.
+#[derive(Clone)]
+pub(crate) struct Streamed {
+    /// The byte that this was learned for.
+    byte: Int,
+    of: Rc<Common>,
+    /// Which one of the stream it should be.
+    pub index: Int,
+    /// When the claim says so.
+    pub when: Bool,
+    pub fact: Bool,
+}
+
 /// What a call or other tasks that may change the bytes in a ring do not do to
 /// them.
 pub(crate) struct Carried {
@@ -237,6 +254,18 @@ impl AllWritten {
             None => inside,
             Some(part) => Bool::and(&[&inside, &part.reaches(&(at - &self.from), &self.count)]),
         }
+    }
+
+    /// The same place as one in a stream, for a fact that was learned for a byte.
+    fn streamed(&self, at: &Int, byte: Int, fact: &Bool) -> Option<Streamed> {
+        let part = self.part.as_ref()?;
+        Some(Streamed {
+            byte,
+            of: part.of.clone(),
+            index: part.index(&(at - &self.from), &self.count),
+            when: Bool::and(&[&self.holds, &self.covers(at)]),
+            fact: fact.clone(),
+        })
     }
 
     /// What it says about a place that it covers.
@@ -312,6 +341,8 @@ impl<'a> Symbols<'a> {
             defined: RefCell::default(),
             spelled: RefCell::default(),
             used: RefCell::default(),
+            streamed: RefCell::default(),
+            wrong: RefCell::default(),
             places: OnceCell::new(),
             constants: OnceCell::new(),
             next: Cell::new(0),
@@ -503,6 +534,28 @@ impl<'a> Symbols<'a> {
         let (doubted, doubts) = (self.doubted.borrow(), self.doubts.borrow());
         let of = doubted.get(fact).and_then(|at| doubts.get(at));
         of.is_some_and(|of| of.is_disjoint(claims))
+    }
+
+    /// What is known about the byte that is wrong if the last one of these claims
+    /// is, and what other claims say about the same byte of the same stream.
+    pub(crate) fn same_byte(
+        &self,
+        claims: &HashSet<Bool>,
+        facts: &[Bool],
+    ) -> Option<(Streamed, Vec<Streamed>)> {
+        let facts: HashMap<&Bool, usize> = facts.iter().enumerate().map(|(n, f)| (f, n)).collect();
+        let wrong = self.wrong.borrow();
+        let known = claims.iter().filter_map(|c| wrong.get(c));
+        let (_, wrong) =
+            known.filter_map(|w| Some((facts.get(&w.fact)?, w))).max_by_key(|k| k.0)?;
+        let others = self.streamed.borrow();
+        let same = |o: &&Streamed| {
+            o.byte == wrong.byte && Rc::ptr_eq(&o.of, &wrong.of) && facts.contains_key(&o.fact)
+        };
+        // What the claim itself would say is of no use.
+        let own = |o: &&Streamed| o.when != wrong.when;
+        let others: Vec<Streamed> = others.iter().filter(same).filter(own).cloned().collect();
+        (!others.is_empty()).then(|| (wrong.clone(), others))
     }
 
     /// A name for a number that some bytes are, if they are in an object that
@@ -900,6 +953,8 @@ impl<'a> Symbols<'a> {
             self.using.set(self.using.get() - 1);
             let fact = Bool::and(&[&claim.holds, &claim.covers(at)]).implies(&written);
             self.used.borrow_mut().insert(fact.clone(), claim.holds.clone());
+            let byte = self.doubt().unwrap_or_else(|| at.clone());
+            self.streamed.borrow_mut().extend(claim.streamed(at, byte, &fact));
             self.learn(fact);
         });
     }
@@ -1065,7 +1120,11 @@ impl<'a> Symbols<'a> {
         self.at_place(&missing, || {
             let written = claim.says(region, &missing, self);
             let absent = Bool::and(&[&claim.covers(&missing), &written.not()]);
-            self.learn(Bool::or(&[&claim.holds, &absent]));
+            let fact = Bool::or(&[&claim.holds, &absent]);
+            if let Some(wrong) = claim.streamed(&missing, missing.clone(), &fact) {
+                self.wrong.borrow_mut().insert(claim.holds.clone(), wrong);
+            }
+            self.learn(fact);
             // Other claims have to say something about this place too.
             self.written(region, &missing);
         });

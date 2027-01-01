@@ -681,7 +681,47 @@ impl Attempt<'_> {
         let few = symbols.without_idle(few, &said);
         let connected = symbols.names.choose(&few, said.into_iter(), usize::MAX).unwrap_or(few);
         connected.len() < own.len() + facts.len()
-            && self.follows(&connected, question, small, options)
+            && (self.follows(&connected, question, small, options)
+                || self.is_at_same_place(&connected, question, small, options))
+    }
+
+    /// If a claim about a stream is wrong, some byte is. Most earlier claims are
+    /// about the same byte, but may count its place in the stream in another way.
+    /// Where the two are easily seen to be the same place, that claim cannot have
+    /// covered the byte. With both of this known, the rest is much easier.
+    fn is_at_same_place(
+        &self,
+        facts: &[Bool],
+        question: &Question,
+        small: &[Bool],
+        options: &Options,
+    ) -> bool {
+        if self.execution.tracked.is_empty() {
+            return false;
+        }
+        let symbols = self.execution.symbols;
+        let claims = symbols.names.truths(question.more.iter().chain(small));
+        let Some((wrong, others)) = symbols.same_byte(&claims, facts) else { return false };
+        let with = |new: &[&Bool]| {
+            let more = question.more.iter().chain(new.iter().copied()).cloned().collect();
+            Question { more, ..question.clone() }
+        };
+        let mut learned = vec![];
+        for other in others {
+            if options.limits.left().is_none() {
+                return false;
+            }
+            let same = other.index.eq(&wrong.index);
+            // Neither is used unless it is proved.
+            let covered = [other.fact.clone(), wrong.fact.clone()];
+            if self.follows_soon(&covered, &with(&[&same, &other.when]), small, options, SHORT)
+                && self.follows_soon(facts, &with(&[&same.not()]), small, options, SHORT / 2)
+            {
+                learned.extend([same, other.when.not()]);
+            }
+        }
+        !learned.is_empty()
+            && self.follows(facts, &with(&learned.iter().collect::<Vec<_>>()), small, options)
     }
 
     /// Often, all the bytes that something is said about are known to be the same

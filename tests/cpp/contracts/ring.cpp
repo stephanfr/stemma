@@ -78,6 +78,13 @@ u32 fill(Ring &r, const u8 *from) {
   return 1;
 }
 
+// The second byte is there already, but it forgets the first one.
+void join(Ring &r, const u8 *from) {
+  (void)from;
+  const u32 at = r.after(r.next.load());
+  r.next.store(r.after(at));
+}
+
 // The writer may already have put another byte there. Returns how many bytes it took.
 u32 take(Ring &r, Cell &to) {
   if (r.length() == 0)
@@ -148,6 +155,12 @@ u32 fill(Ring &r, const u8 *from) {
   r.bytes[r.slot(at)] = *from;
   r.next.store(r.after(at));
   return 1;
+}
+
+void join(Ring &r, const u8 *from) {
+  const u32 at = r.next.load();
+  r.bytes[r.slot(at)] = *from;
+  r.next.store(r.after(r.after(at)));
 }
 
 u32 take(Ring &r, Cell &to) {
